@@ -464,6 +464,7 @@ class GrievanceDB:
         resolution_text: str | None,
         audit_reasoning: str,
         total_latency_ms: float,
+        model_name: str = "gemini-decision-1",
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
@@ -572,10 +573,11 @@ class GrievanceDB:
             """
             INSERT INTO audit_logs (
                 grievance_id, actor, model, confidence, action, policy_rule, reasoning, latency_ms, timestamp
-            ) VALUES (?, 'AI_SYSTEM', 'gemini-decision-1', ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, 'AI_SYSTEM', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 grievance_id,
+                model_name,
                 confidence,
                 "AUTO_RESOLVE" if is_auto else "ROUTE_HUMAN_REVIEW",
                 " | ".join(policy_reasons),

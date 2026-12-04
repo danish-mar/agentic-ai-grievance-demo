@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import statistics
 import time
+from dataclasses import replace
 from typing import Any
 
 from rich.console import Console
@@ -12,7 +13,7 @@ from rich.table import Table
 
 from .config import DEMO_ROOT, Settings
 from .db import GrievanceDB
-from .decision import GeminiDecisionEngine
+from .decision import DecisionEngine, build_decision_engine
 from .intake import IntakeResult, XKiroIntake
 from .policy import (
     assess_sla_risk,
@@ -61,7 +62,7 @@ def run_pipeline(
     *,
     db: GrievanceDB,
     intake_client: XKiroIntake | None,
-    decision_engine: GeminiDecisionEngine,
+    decision_engine: DecisionEngine,
     settings: Settings,
     raw_text: str,
     use_intake: bool = True,
@@ -99,14 +100,19 @@ def run_pipeline(
             intake.broad_location_locality = loc.strip()
             intake.normalized_english = norm.strip()
 
-    # Pass normalized + area context to Gemini Decision 1 (System One)
-    decision_input = (
-        f"Normalized Complaint: {intake.normalized_english}\n"
-        f"Original Text: {intake.raw_text}\n"
-        f"Detected Zone/Taluka: {intake.broad_location_taluka or 'unspecified'}\n"
-        f"Detected Locality: {intake.broad_location_locality or 'unspecified'}"
-    )
+    # Pass clean natural complaint text to System One (avoid synthetic headers/duplication that inflate tokens).
+    decision_input = intake.normalized_english
+    area_parts = [
+        p
+        for p in (intake.broad_location_locality, intake.broad_location_taluka)
+        if p and p.lower() not in decision_input.lower()
+    ]
+    if area_parts:
+        decision_input = f"{decision_input} (Location: {', '.join(area_parts)})"
     dec = decision_engine.evaluate(decision_input)
+    if scrub_pii(intake.raw_text) != intake.raw_text and not dec.contains_pii:
+        dec.contains_pii = True
+        dec.contains_pii_prob = max(dec.contains_pii_prob, 0.90)
 
     t_post0 = time.perf_counter()
     category = db.get_category(dec.category_id)
@@ -161,7 +167,7 @@ def run_pipeline(
             if cat_match
             else f"Service request logged in {department['department_name']}."
         )
-        resolution_text = f"{base_res} ({policy_note})"
+        resolution_text = base_res if policy_note in base_res else f"{base_res} ({policy_note})"
 
     total_ai_ms = intake.latency_ms + dec.latency_ms + post_ms
     grievance_id = db.next_grievance_id()
@@ -198,6 +204,7 @@ def run_pipeline(
             f"Precedents={[p['grievance_id'] for p in precedents]}; Reasons={reasons}"
         ),
         total_latency_ms=total_ai_ms,
+        model_name=dec.model,
     )
     db_ms = (time.perf_counter() - t_db0) * 1000.0
     total_ms = total_ai_ms + db_ms
@@ -280,12 +287,12 @@ def render_result(res: dict[str, Any]) -> None:
 def run_benchmark(
     db: GrievanceDB,
     intake_client: XKiroIntake | None,
-    decision_engine: GeminiDecisionEngine,
+    decision_engine: DecisionEngine,
     settings: Settings,
     use_intake: bool = True,
 ) -> None:
     console.print("\n[bold cyan]Running latency benchmark across 4 scenarios...[/]\n")
-    summary = Table(title="JEV / Gemini Decision 1 Benchmark")
+    summary = Table(title=f"System One Benchmark · {decision_engine.MODEL_NAME}")
     summary.add_column("Scenario")
     summary.add_column("Category", justify="center")
     summary.add_column("Conf", justify="right")
@@ -323,7 +330,7 @@ def run_benchmark(
     console.print(summary)
     if d1_latencies:
         console.print(
-            f"[bold yellow]Gemini Decision 1 stats:[/] "
+            f"[bold yellow]{decision_engine.MODEL_NAME} stats:[/] "
             f"min={min(d1_latencies):.1f} ms | "
             f"avg={statistics.mean(d1_latencies):.1f} ms | "
             f"max={max(d1_latencies):.1f} ms\n"
@@ -394,19 +401,44 @@ def print_audits(db: GrievanceDB) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="HackFusion demo_zero: xKiro + Gemini Decision 1 + SQLite")
+    parser = argparse.ArgumentParser(description="HackFusion demo_zero: xKiro + Laya / Gemini Decision 1 + SQLite")
     parser.add_argument("--bench", action="store_true", help="Run 4-scenario latency benchmark and exit")
-    parser.add_argument("--direct", type=str, default=None, help="Skip xKiro intake and run Gemini Decision 1 directly on text")
+    parser.add_argument("--direct", type=str, default=None, help="Skip xKiro intake and run System One directly on text")
     parser.add_argument("--no-intake", action="store_true", help="Skip xKiro intake during --bench")
+    parser.add_argument("--backend", choices=["laya", "gemini"], default=None, help="Override DECISION_BACKEND (laya or gemini)")
+    parser.add_argument("--preload", action="store_true", help="Preload Laya checkpoints into memory at startup")
     parser.add_argument("--reseed", action="store_true", help="Force reload CSVs into SQLite")
     parser.add_argument("--check", action="store_true", help="Seed SQLite from CSVs and print SLA stats (no API calls)")
     args = parser.parse_args()
 
     settings = Settings.from_env()
+    if args.backend:
+        settings = replace(settings, decision_backend=args.backend)
+    if args.preload:
+        settings = replace(settings, laya_preload=True)
+
     t0 = time.perf_counter()
     db = GrievanceDB(settings.db_path)
-    seeded = db.seed_from_csvs(settings.csv_dir, force=args.reseed)
+    try:
+        seeded = db.seed_from_csvs(settings.csv_dir, force=args.reseed)
+    except FileNotFoundError as exc:
+        console.print(
+            f"[bold red]Missing seed CSV file:[/] {exc.filename}\n"
+            "Place `department_directory.csv`, `grievance_category_master.csv`, and `mock_grievance_history.csv` "
+            f"in [cyan]{settings.csv_dir}[/] (or `./docs/mock_csvs/`), or set `CSV_DIR` in [cyan]{DEMO_ROOT / '.env'}[/]."
+        )
+        db.close()
+        return
     boot_ms = (time.perf_counter() - t0) * 1000.0
+
+    if settings.decision_backend == "laya":
+        mode = settings.laya_model or "auto: english/multilingual"
+        if settings.laya_serve_url:
+            sys_one_label = f"laya-serve @ {settings.laya_serve_url} ({mode})"
+        else:
+            sys_one_label = f"Laya Router ({mode})"
+    else:
+        sys_one_label = "gemini-decision-1 (v1beta Decisions API)"
 
     console.print(
         Panel(
@@ -414,8 +446,8 @@ def main() -> None:
             f"([green]{seeded['categories']}[/] categories, [green]{seeded['departments']}[/] departments, "
             f"[green]{seeded['history']}[/] history rows loaded in [yellow]{boot_ms:.1f} ms[/])\n"
             f"[bold]Intake LLM (xKiro):[/] {settings.xkiro_model} @ {settings.xkiro_base_url}\n"
-            f"[bold]System One:[/] {GeminiDecisionEngine.MODEL_NAME} (v1beta Decisions API)",
-            title="demo_zero · JEV Latency Terminal",
+            f"[bold]System One:[/] {sys_one_label}",
+            title="demo_zero · System One Latency Terminal",
             border_style="blue",
         )
     )
@@ -426,7 +458,7 @@ def main() -> None:
         return
 
     need_xkiro = not (args.direct or args.no_intake)
-    missing = settings.missing_keys(require_xkiro=need_xkiro, require_gemini=True)
+    missing = settings.missing_keys(require_xkiro=need_xkiro)
     if missing:
         console.print(
             f"[bold red]Missing API key(s):[/] {', '.join(missing)}\n"
@@ -438,7 +470,7 @@ def main() -> None:
 
     categories = db.get_categories()
     intake_client = XKiroIntake(settings) if settings.xkiro_api_key else None
-    decision_engine = GeminiDecisionEngine(settings, categories)
+    decision_engine = build_decision_engine(settings, categories)
 
     try:
         if args.direct:
