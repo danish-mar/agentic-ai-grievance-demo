@@ -304,8 +304,8 @@ class GrievanceDB:
         ).fetchall()
         return sorted({r[0] for r in rows if r[0]})
 
-    def find_precedents(self, query_text: str, category_id: str, top_k: int = 3) -> list[dict[str, Any]]:
-        """Fast Bucket-A lookup over resolved history rows."""
+    def find_precedents(self, query_text: str, category_id: str | None = None, top_k: int = 3) -> list[dict[str, Any]]:
+        """Unfiltered Bucket-A similarity lookup across all resolved history rows."""
         q_tokens = tokenize(query_text)
         rows = self.conn.execute(
             """
@@ -315,7 +315,7 @@ class GrievanceDB:
             """
         ).fetchall()
 
-        scored: list[tuple[float, dict[str, Any]]] = []
+        scored: list[tuple[float, int, dict[str, Any]]] = []
         for row in rows:
             d = dict(row)
             r_tokens = tokenize(d["raw_text"])
@@ -323,14 +323,14 @@ class GrievanceDB:
                 jaccard = 0.0
             else:
                 jaccard = len(q_tokens & r_tokens) / len(q_tokens | r_tokens)
-            # Category boost helps tie-break cross-lingual normalized queries
-            cat_boost = 0.35 if d["category_id"] == category_id else 0.0
-            sim = min(0.99, jaccard + cat_boost)
+            sim = min(0.99, jaccard)
             d["similarity"] = round(sim, 3)
-            scored.append((sim, d))
+            # Only break exact similarity ties in favor of the predicted category; never inflate similarity.
+            cat_tie = 1 if (category_id and d["category_id"] == category_id) else 0
+            scored.append((sim, cat_tie, d))
 
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [item[1] for item in scored[:top_k]]
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return [item[2] for item in scored[:top_k]]
 
     def find_duplicate_candidate(
         self,

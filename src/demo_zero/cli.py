@@ -152,9 +152,13 @@ def run_pipeline(
 
     resolution_text = None
     if decision_label == "AUTO_RESOLVED":
+        cat_match = next(
+            (p for p in precedents if p["category_id"] == category["category_id"] and p.get("resolution_text")),
+            None,
+        )
         base_res = (
-            precedents[0]["resolution_text"]
-            if precedents and precedents[0].get("resolution_text")
+            cat_match["resolution_text"]
+            if cat_match
             else f"Service request logged in {department['department_name']}."
         )
         resolution_text = f"{base_res} ({policy_note})"
@@ -247,7 +251,8 @@ def render_result(res: dict[str, Any]) -> None:
     out.add_row("[bold]Top-2 Probs:[/]", top2_str)
     out.add_row("[bold]Signals:[/]", f"Priority={res['priority']} | Urgency={dec.urgency} | Sentiment={dec.sentiment} | Scope={dec.affected_scope}")
     out.add_row("[bold]Flags:[/]", f"sensitive={bool(cat['sensitive'])} | identity_hiding={bool(cat['identity_hiding'])} | pii_detected={dec.contains_pii} ({dec.contains_pii_prob:.2f})")
-    out.add_row("[bold]Policy Gate:[/]", " ; ".join(res["reasons"]))
+    reasons_str = "; ".join(r.rstrip(".") for r in res["reasons"])
+    out.add_row("[bold]Policy Gate:[/]", reasons_str)
     out.add_row("[bold]RAG Precedents:[/]", prec_str or "None")
     out.add_row("[bold]Duplicate Match:[/]", dup_str)
     out.add_row("[bold]SLA Risk:[/]", f"{sla.risk_tier} (alert={sla.alert}) — {sla.reason}")
