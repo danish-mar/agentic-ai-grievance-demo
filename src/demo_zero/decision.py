@@ -85,7 +85,7 @@ def build_decision_questions(category_criteria: dict[str, str]) -> dict[str, Any
         },
         "missing_critical_info": {
             "type": "noul",
-            "instructions": "Does the complaint lack essential details needed to locate or act on it (such as missing area/location or unclear problem)?",
+            "instructions": "Is the complaint too vague to route because it lacks either a clear problem description OR any location/area/facility name?",
         },
         "contains_pii": {
             "type": "noul",
@@ -160,7 +160,7 @@ class GeminiDecisionEngine:
             urgency_confidence=float(urg_ans.confidence),
             sentiment=str(sent_ans.choice),
             affected_scope=str(scope_ans.choice),
-            missing_critical_info=miss_prob >= 0.55,
+            missing_critical_info=miss_prob >= 0.70,
             missing_info_prob=miss_prob,
             contains_pii=pii_prob >= 0.55,
             contains_pii_prob=pii_prob,
@@ -315,7 +315,7 @@ class LayaDecisionEngine:
             urgency_confidence=float(urg_conf),
             sentiment=str(sent_ans["choice"]),
             affected_scope=str(scope_ans["choice"]),
-            missing_critical_info=miss_prob >= 0.55,
+            missing_critical_info=miss_prob >= 0.70,
             missing_info_prob=miss_prob,
             contains_pii=pii_prob >= 0.55,
             contains_pii_prob=pii_prob,

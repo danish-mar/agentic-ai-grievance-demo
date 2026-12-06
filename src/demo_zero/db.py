@@ -42,7 +42,7 @@ class SLAStats:
 class GrievanceDB:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        self.conn = sqlite3.connect(str(db_path))
+        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self._init_schema()
@@ -636,3 +636,164 @@ class GrievanceDB:
             (limit,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_grievance(self, grievance_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            """
+            SELECT g.*, c.category, c.subcategory, d.department_name, d.mock_webhook_id,
+                   ig.status AS group_status
+            FROM grievances g
+            JOIN categories c ON g.category_id = c.category_id
+            JOIN departments d ON g.department_id = d.department_id
+            LEFT JOIN incident_groups ig ON g.incident_group_id = ig.group_id
+            WHERE g.grievance_id = ?
+            """,
+            (grievance_id,),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        if d.get("identity_hiding"):
+            d["raw_text"] = "[IDENTITY_HIDDEN]"
+        notifs = self.conn.execute(
+            "SELECT * FROM notifications WHERE grievance_id = ? ORDER BY created_at DESC",
+            (grievance_id,),
+        ).fetchall()
+        audits = self.conn.execute(
+            "SELECT * FROM audit_logs WHERE grievance_id = ? ORDER BY log_id DESC",
+            (grievance_id,),
+        ).fetchall()
+        d["notifications"] = [dict(n) for n in notifs]
+        d["audit_logs"] = [dict(a) for a in audits]
+        return d
+
+    def confirm_grievance(self, grievance_id: str) -> dict[str, Any] | None:
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        cur = self.conn.execute(
+            "UPDATE grievances SET status = 'Closed', citizen_feedback = 'Confirmed by citizen' WHERE grievance_id = ?",
+            (grievance_id,),
+        )
+        if cur.rowcount == 0:
+            return None
+        self.conn.execute(
+            """
+            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+            VALUES (?, 'CITIZEN', NULL, NULL, 'CITIZEN_CONFIRM', 'Citizen Confirmation Loop', 'Citizen confirmed resolution.', ?)
+            """,
+            (grievance_id, now_iso),
+        )
+        self.conn.commit()
+        return self.get_grievance(grievance_id)
+
+    def dispute_grievance(self, grievance_id: str, reason: str = "Citizen disputed auto-resolution") -> dict[str, Any] | None:
+        row = self.get_grievance(grievance_id)
+        if not row:
+            return None
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.conn.execute(
+            """
+            UPDATE grievances
+            SET status = 'In Progress', review_queue = 'HUMAN_REVIEW', disputed = 1,
+                ai_auto_closed = 0, citizen_feedback = ?
+            WHERE grievance_id = ?
+            """,
+            (f"Disputed: {reason}", grievance_id),
+        )
+        self.conn.execute(
+            "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, 'REOPEN', ?, ?)",
+            (
+                f"WO-REOPEN-{grievance_id}-{int(datetime.now(timezone.utc).timestamp())}",
+                grievance_id,
+                row["department_id"],
+                row["mock_webhook_id"],
+                json.dumps({"grievance_id": grievance_id, "event": "DISPUTE_REOPEN", "reason": reason}),
+                now_iso,
+            ),
+        )
+        self.conn.execute(
+            """
+            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+            VALUES (?, 'CITIZEN', NULL, NULL, 'DISPUTE_REOPEN', 'Dispute Loop', ?, ?)
+            """,
+            (grievance_id, f"Reopened to HUMAN_REVIEW: {reason}", now_iso),
+        )
+        self.conn.commit()
+        return self.get_grievance(grievance_id)
+
+    def list_queue_enriched(self, limit: int = 25) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT g.grievance_id, g.category_id, c.subcategory, g.department_id, d.department_name,
+                   g.priority, g.urgency, g.sentiment, g.confidence, g.status, g.review_queue,
+                   g.ai_summary, g.policy_rule_applied, g.sla_alert, g.sla_risk_tier, g.sla_risk_reason,
+                   g.incident_group_id, ig.status AS group_status, g.sensitive, g.identity_hiding,
+                   g.masked_text, g.disputed, g.broad_location_taluka, g.broad_location_locality, g.data_origin
+            FROM grievances g
+            JOIN categories c ON g.category_id = c.category_id
+            JOIN departments d ON g.department_id = d.department_id
+            LEFT JOIN incident_groups ig ON g.incident_group_id = ig.group_id
+            WHERE g.status IN ('Submitted', 'In Progress')
+            ORDER BY CASE g.data_origin WHEN 'LIVE_DEMO' THEN 0 ELSE 1 END,
+                     g.disputed DESC, g.sla_alert DESC, g.sensitive DESC, g.submission_date DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def officer_update_status(self, grievance_id: str, status: str, resolution_text: str) -> dict[str, Any] | None:
+        row = self.get_grievance(grievance_id)
+        if not row:
+            return None
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat(timespec="seconds")
+        res_date = now.date().isoformat() if status in {"Resolved", "Closed"} else None
+        self.conn.execute(
+            """
+            UPDATE grievances
+            SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
+                resolution_date = COALESCE(?, resolution_date)
+            WHERE grievance_id = ?
+            """,
+            (status, resolution_text, res_date, grievance_id),
+        )
+        self.conn.execute(
+            """
+            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+            VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'OFFICER_UPDATE', 'Human Officer Review', ?, ?)
+            """,
+            (grievance_id, f"Officer updated status to {status}: {resolution_text}", now_iso),
+        )
+
+        # Fan-out notifications to all linked tickets if part of an APPROVED duplicate group
+        if row.get("incident_group_id") and row.get("group_status") == "APPROVED":
+            linked = self.conn.execute(
+                "SELECT grievance_id FROM grievances WHERE incident_group_id = ?",
+                (row["incident_group_id"],),
+            ).fetchall()
+            for idx, lr in enumerate(linked):
+                gid = lr["grievance_id"]
+                self.conn.execute(
+                    "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
+                    (
+                        f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}",
+                        gid,
+                        f"[{gid}] Group {row['incident_group_id']} update ({status}): {resolution_text}",
+                        now_iso,
+                    ),
+                )
+        self.conn.commit()
+        return self.get_grievance(grievance_id)
+
+    def update_group_status(self, group_id: str, action: str) -> dict[str, Any] | None:
+        status = "APPROVED" if action.upper() == "APPROVE" else "SPLIT"
+        cur = self.conn.execute(
+            "UPDATE incident_groups SET status = ? WHERE group_id = ?",
+            (status, group_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        if status == "SPLIT":
+            self.conn.execute("UPDATE grievances SET incident_group_id = NULL WHERE incident_group_id = ?", (group_id,))
+        self.conn.commit()
+        return {"group_id": group_id, "status": status}

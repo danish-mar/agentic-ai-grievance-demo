@@ -100,15 +100,17 @@ def run_pipeline(
             intake.broad_location_locality = loc.strip()
             intake.normalized_english = norm.strip()
 
-    # Pass clean natural complaint text to System One (avoid synthetic headers/duplication that inflate tokens).
+    # Keep normalized meaning plus original text (when different) so System One reads user mood/tone accurately.
     decision_input = intake.normalized_english
+    if intake.raw_text and intake.raw_text.lower() != intake.normalized_english.lower():
+        decision_input = f"{intake.normalized_english}\nOriginal user message (for tone/mood): {intake.raw_text}"
     area_parts = [
         p
         for p in (intake.broad_location_locality, intake.broad_location_taluka)
         if p and p.lower() not in decision_input.lower()
     ]
     if area_parts:
-        decision_input = f"{decision_input} (Location: {', '.join(area_parts)})"
+        decision_input = f"{decision_input}\nLocation: {', '.join(area_parts)}"
     dec = decision_engine.evaluate(decision_input)
     if scrub_pii(intake.raw_text) != intake.raw_text and not dec.contains_pii:
         dec.contains_pii = True

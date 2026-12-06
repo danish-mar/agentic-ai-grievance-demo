@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>System One · Speed Demo</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+      color-scheme: light;
+    }
+
+    body {
+      background: #f5f5f7;
+      color: #1d1d1f;
+      min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+
+    /* Apple translucent navigation chrome */
+    .apple-nav {
+      background: rgba(255, 255, 255, 0.72);
+      backdrop-filter: saturate(180%) blur(20px);
+      -webkit-backdrop-filter: saturate(180%) blur(20px);
+      border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+    }
+
+    /* Elevated surface card */
+    .apple-card {
+      background: #ffffff;
+      border: 1px solid rgba(0, 0, 0, 0.06);
+      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.03);
+    }
+
+    /* Tactile press feedback on pointer-down */
+    .tap-btn {
+      transition: transform 100ms ease-out, background-color 180ms ease, opacity 180ms ease, box-shadow 180ms ease;
+    }
+    .tap-btn:active:not(:disabled) {
+      transform: scale(0.97);
+    }
+
+    /* Critically damped spring entrance (no overshoot) */
+    @keyframes springIn {
+      from { opacity: 0; transform: translateY(10px) scale(0.992); }
+      to   { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .spring-in {
+      animation: springIn 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+
+    .bar-fill {
+      transition: width 650ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    /* Segmented control sliding pill */
+    .seg-wrap {
+      position: relative;
+      background: rgba(118, 118, 128, 0.12);
+      border-radius: 9999px;
+      padding: 3px;
+      display: inline-grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .seg-pill {
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      left: 3px;
+      width: calc((100% - 6px) / 3);
+      border-radius: 9999px;
+      background: #ffffff;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12), 0 0 1px rgba(0, 0, 0, 0.08);
+      transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
+      pointer-events: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .spring-in { animation: none; }
+      .bar-fill, .seg-pill, .tap-btn { transition: opacity 180ms ease !important; transform: none !important; }
+    }
+    @media (prefers-reduced-transparency: reduce) {
+      .apple-nav { background: #ffffff; backdrop-filter: none; }
+    }
+  </style>
+</head>
+<body class="selection:bg-blue-500/20">
+
+  <!-- Translucent Top Bar -->
+  <header class="sticky top-0 z-20 apple-nav">
+    <div class="max-w-5xl mx-auto px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-8 h-8 rounded-xl bg-[#0071e3] flex items-center justify-center text-white text-xs font-semibold tracking-tight shadow-sm">
+          S1
+        </div>
+        <div>
+          <h1 class="text-[15px] font-semibold tracking-[-0.015em] text-[#1d1d1f]">Grievance System One</h1>
+          <p id="metaLine" class="text-[12px] text-[#6e6e73] tabular">Loading engines…</p>
+        </div>
+      </div>
+
+      <!-- Segmented Control -->
+      <div class="seg-wrap" role="tablist">
+        <div id="segPill" class="seg-pill"></div>
+        <button onclick="switchTab('demo', 0)" id="tab-demo" class="relative z-10 px-4 py-1 text-[12px] font-semibold text-[#1d1d1f] transition-colors">
+          Live Demo
+        </button>
+        <button onclick="switchTab('bench', 1)" id="tab-bench" class="relative z-10 px-4 py-1 text-[12px] font-medium text-[#6e6e73] transition-colors">
+          Speed Benchmark
+        </button>
+        <button onclick="switchTab('queue', 2)" id="tab-queue" class="relative z-10 px-4 py-1 text-[12px] font-medium text-[#6e6e73] transition-colors">
+          Queue & Audit
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-5xl mx-auto px-5 py-7 space-y-5">
+
+    <!-- TAB 1: LIVE DEMO -->
+    <section id="panel-demo" class="space-y-5 spring-in">
+
+      <!-- Complaint Input -->
+      <div class="apple-card rounded-2xl p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-[17px] font-semibold tracking-[-0.015em]">Submit Complaint</h2>
+            <p class="text-[12px] text-[#6e6e73]">Marathi, Hindi, Minglish, or English · live latency measured at every stage</p>
+          </div>
+          <label class="inline-flex items-center gap-2 text-[12px] text-[#6e6e73] cursor-pointer select-none">
+            <input type="checkbox" id="useIntake" checked class="accent-[#0071e3] w-3.5 h-3.5 rounded" />
+            <span>xKiro Intake Parser</span>
+          </label>
+        </div>
+
+        <textarea id="complaintInput" rows="3" placeholder="e.g. Station Road javal light 3 divas pasun band ahe..."
+          class="w-full rounded-xl bg-[#f5f5f7] border border-black/10 px-4 py-3 text-[14px] text-[#1d1d1f] placeholder-[#86868b] focus:outline-none focus:bg-white focus:border-[#0071e3] focus:ring-4 focus:ring-[#0071e3]/15 transition-all"></textarea>
+
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap gap-1.5">
+            <button onclick="fillSample('The streetlights in City Sector 500 have not worked for 3 nights.')" class="tap-btn text-[12px] px-3 py-1.5 rounded-full bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] font-medium">
+              Routine Streetlight
+            </button>
+            <button onclick="fillSample('Vazirabad madhe maza caste certificate 3 aathavdyanpasun pending ahe.')" class="tap-btn text-[12px] px-3 py-1.5 rounded-full bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] font-medium">
+              Minglish Certificate
+            </button>
+            <button onclick="fillSample('My name is Ayaka, phone 9876543210. Exposed live electric wire sparking outside Narukami School!')" class="tap-btn text-[12px] px-3 py-1.5 rounded-full bg-red-50 hover:bg-red-100 text-[#d70015] font-medium">
+              Sensitive + PII
+            </button>
+            <button onclick="fillSample('Station Road Bhokar javal nali purna jam zali ahe, ghan pani rastavar yetay.')" class="tap-btn text-[12px] px-3 py-1.5 rounded-full bg-amber-50 hover:bg-amber-100 text-[#b25000] font-medium">
+              Blocked Drain (SLA)
+            </button>
+          </div>
+
+          <div class="flex items-center gap-3">
+            <span id="liveTimer" class="hidden text-[12px] font-mono tabular text-[#6e6e73]">0 ms</span>
+            <button id="btnParse" onclick="runIntake()" class="tap-btn px-5 py-2 rounded-full bg-[#0071e3] hover:bg-[#0077ed] text-white font-semibold text-[13px] shadow-sm disabled:opacity-50">
+              Analyze
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Citizen Confirmation Card -->
+      <div id="confirmCard" class="hidden apple-card rounded-2xl p-6 space-y-4 spring-in">
+        <div class="flex items-center justify-between">
+          <div>
+            <h3 class="text-[15px] font-semibold tracking-[-0.01em]">Confirm Details</h3>
+            <p class="text-[12px] text-[#6e6e73]">Review extracted fields before creating ticket</p>
+          </div>
+          <span id="intakeSpeedBadge" class="tabular text-[12px] font-mono px-2.5 py-1 rounded-full bg-[#f5f5f7] text-[#1d1d1f]"></span>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div class="md:col-span-3">
+            <label class="text-[11px] font-medium text-[#6e6e73]">Normalized Complaint</label>
+            <input id="editNorm" class="mt-1 w-full rounded-xl bg-[#f5f5f7] border border-black/10 px-3 py-2 text-[13px] focus:outline-none focus:bg-white focus:border-[#0071e3]" />
+          </div>
+          <div>
+            <label class="text-[11px] font-medium text-[#6e6e73]">Zone / Taluka</label>
+            <input id="editTaluka" class="mt-1 w-full rounded-xl bg-[#f5f5f7] border border-black/10 px-3 py-2 text-[13px] focus:outline-none focus:bg-white focus:border-[#0071e3]" />
+          </div>
+          <div>
+            <label class="text-[11px] font-medium text-[#6e6e73]">Locality / Block</label>
+            <input id="editLocality" class="mt-1 w-full rounded-xl bg-[#f5f5f7] border border-black/10 px-3 py-2 text-[13px] focus:outline-none focus:bg-white focus:border-[#0071e3]" />
+          </div>
+          <div>
+            <label class="text-[11px] font-medium text-[#6e6e73]">Language & Missing</label>
+            <div id="metaExtracted" class="mt-1 rounded-xl bg-[#f5f5f7] px-3 py-2 text-[13px] text-[#6e6e73]"></div>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-end gap-2.5 pt-1">
+          <button onclick="document.getElementById('confirmCard').classList.add('hidden')" class="tap-btn px-4 py-2 rounded-full text-[13px] font-medium text-[#6e6e73] hover:text-[#1d1d1f]">
+            Cancel
+          </button>
+          <span id="submitTimer" class="hidden text-[12px] font-mono tabular text-[#6e6e73]">0 ms</span>
+          <button id="btnSubmit" onclick="submitConfirmed()" class="tap-btn px-5 py-2 rounded-full bg-[#1d1d1f] hover:bg-black text-white font-semibold text-[13px] disabled:opacity-50">
+            Confirm & Run System One
+          </button>
+        </div>
+      </div>
+
+      <!-- Result + Timing Breakdown -->
+      <div id="resultCard" class="hidden space-y-5 spring-in">
+        <div class="grid grid-cols-1 lg:grid-cols-5 gap-5">
+
+          <!-- Left: Classification & Policy Result -->
+          <div class="lg:col-span-3 apple-card rounded-2xl p-6 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span id="resId" class="font-mono tabular text-[13px] font-semibold px-2.5 py-1 rounded-lg bg-[#f5f5f7] text-[#1d1d1f]"></span>
+                <span id="resBadge" class="text-[12px] font-semibold px-3 py-1 rounded-full"></span>
+              </div>
+              <span id="resTimestamp" class="text-[11px] tabular text-[#86868b]"></span>
+            </div>
+
+            <div>
+              <p id="resCatDept" class="text-[17px] font-semibold tracking-[-0.015em] text-[#1d1d1f]"></p>
+              <div id="resSignalPills" class="flex flex-wrap gap-1.5 mt-2"></div>
+              <p id="resSummary" class="text-[12px] text-[#424245] mt-2 leading-relaxed"></p>
+            </div>
+
+            <!-- Top-2 Probability Bars -->
+            <div class="rounded-xl bg-[#f5f5f7] p-3.5 space-y-2.5">
+              <div class="flex justify-between text-[11px] font-semibold uppercase tracking-wider text-[#6e6e73]">
+                <span>Top-2 Category Probabilities</span>
+                <span id="resConf" class="tabular text-[#1d1d1f]"></span>
+              </div>
+              <div id="top2Bars" class="space-y-2"></div>
+            </div>
+
+            <div class="space-y-1.5 text-[12px] text-[#424245] divide-y divide-black/5">
+              <div class="pt-1.5"><span class="text-[#6e6e73] font-medium">Policy Gate:</span> <span id="resPolicy"></span></div>
+              <div class="pt-1.5"><span class="text-[#6e6e73] font-medium">RAG Precedents:</span> <span id="resPrec" class="font-mono"></span></div>
+              <div class="pt-1.5"><span class="text-[#6e6e73] font-medium">Duplicate Group:</span> <span id="resDup"></span></div>
+              <div class="pt-1.5"><span class="text-[#6e6e73] font-medium">Demo SLA Risk:</span> <span id="resSla" class="tabular"></span></div>
+              <div class="pt-1.5"><span class="text-[#6e6e73] font-medium">Mock Webhook:</span> <span id="resWebhook" class="font-mono text-[#0071e3]"></span></div>
+            </div>
+
+            <div id="resReplyBox" class="hidden rounded-xl bg-emerald-50/80 border border-emerald-200 p-4 text-[13px] text-[#1d1d1f] space-y-2.5">
+              <div class="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Grounded Auto-Reply</div>
+              <p id="resReply" class="text-[#1d1d1f]/90 leading-relaxed"></p>
+              <div class="flex gap-2 pt-1">
+                <button onclick="confirmResolution()" class="tap-btn px-3.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold">
+                  Confirm Fixed
+                </button>
+                <button onclick="disputeResolution()" class="tap-btn px-3.5 py-1.5 rounded-full bg-white border border-red-200 hover:bg-red-50 text-[#d70015] text-[12px] font-semibold">
+                  Dispute (Reopen)
+                </button>
+              </div>
+            </div>
+
+            <!-- Per-Ticket Audit Trail -->
+            <div class="rounded-xl bg-[#f5f5f7] p-3.5 space-y-2">
+              <div class="text-[11px] font-semibold uppercase tracking-wider text-[#6e6e73]">Complaint Audit Trail</div>
+              <div id="resAuditTrail" class="space-y-1.5 text-[11px] tabular"></div>
+            </div>
+          </div>
+
+          <!-- Right: Timing & Speed Breakdown -->
+          <div class="lg:col-span-2 apple-card rounded-2xl p-6 flex flex-col justify-between space-y-5">
+            <div class="space-y-4">
+              <div class="flex items-baseline justify-between">
+                <span class="text-[12px] font-semibold uppercase tracking-wider text-[#6e6e73]">Timing Breakdown</span>
+                <span id="totalMsBadge" class="tabular font-mono text-[22px] font-bold tracking-[-0.02em] text-[#1d1d1f]"></span>
+              </div>
+              <div id="latencyBars" class="space-y-3.5"></div>
+            </div>
+
+            <div class="rounded-xl bg-[#f5f5f7] p-3.5 text-[12px] text-[#424245] space-y-1.5 tabular">
+              <div class="flex justify-between"><span class="text-[#6e6e73]">System One</span><span id="latModel" class="font-mono font-medium text-[#1d1d1f]"></span></div>
+              <div class="flex justify-between"><span class="text-[#6e6e73]">Token Budget</span><span id="latTokens" class="font-mono text-[#1d1d1f]"></span></div>
+              <div class="flex justify-between"><span class="text-[#6e6e73]">Local RAG + Gate + DB</span><span id="latLocal" class="font-mono font-semibold text-emerald-600"></span></div>
+              <div class="flex justify-between"><span class="text-[#6e6e73]">Demo SLA Due Date</span><span id="latDue" class="font-mono text-[#1d1d1f]"></span></div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: SPEED BENCHMARK -->
+    <section id="panel-bench" class="hidden space-y-5 spring-in">
+      <div class="apple-card rounded-2xl p-6 space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-[17px] font-semibold tracking-[-0.015em]">4-Scenario Speed Benchmark</h2>
+            <p class="text-[12px] text-[#6e6e73]">Measures Intake vs. System One (0 output tokens) vs. Local Python/SQLite</p>
+          </div>
+          <div class="flex items-center gap-3">
+            <label class="inline-flex items-center gap-2 text-[12px] text-[#6e6e73] cursor-pointer">
+              <input type="checkbox" id="benchIntake" checked class="accent-[#0071e3] w-3.5 h-3.5 rounded" />
+              <span>Include xKiro Intake</span>
+            </label>
+            <span id="benchTimer" class="hidden text-[12px] font-mono tabular text-[#6e6e73]">0.0 s</span>
+            <button id="btnBench" onclick="runBench()" class="tap-btn px-5 py-2 rounded-full bg-[#0071e3] hover:bg-[#0077ed] text-white font-semibold text-[13px] disabled:opacity-50">
+              Run Benchmark
+            </button>
+          </div>
+        </div>
+
+        <div id="benchStats" class="hidden grid grid-cols-3 gap-3">
+          <div class="rounded-xl bg-[#f5f5f7] p-4">
+            <div class="text-[11px] font-medium text-[#6e6e73]">System One Min</div>
+            <div id="bMin" class="tabular font-mono text-[20px] font-bold text-emerald-600 mt-0.5"></div>
+          </div>
+          <div class="rounded-xl bg-[#f5f5f7] p-4">
+            <div class="text-[11px] font-medium text-[#6e6e73]">System One Avg</div>
+            <div id="bAvg" class="tabular font-mono text-[20px] font-bold text-[#0071e3] mt-0.5"></div>
+          </div>
+          <div class="rounded-xl bg-[#f5f5f7] p-4">
+            <div class="text-[11px] font-medium text-[#6e6e73]">System One Max</div>
+            <div id="bMax" class="tabular font-mono text-[20px] font-bold text-[#ff9500] mt-0.5"></div>
+          </div>
+        </div>
+
+        <div id="benchTableWrap" class="hidden overflow-x-auto">
+          <table class="w-full text-left text-[12px] tabular">
+            <thead class="text-[#6e6e73] border-b border-black/10">
+              <tr>
+                <th class="py-2.5 pr-3 font-medium">Scenario</th>
+                <th class="py-2.5 px-2 font-medium">Cat</th>
+                <th class="py-2.5 px-2 font-medium">Conf</th>
+                <th class="py-2.5 px-2 font-medium">Decision</th>
+                <th class="py-2.5 px-2 text-right font-medium">Intake (ms)</th>
+                <th class="py-2.5 px-2 text-right font-medium">System One (ms)</th>
+                <th class="py-2.5 px-2 text-right font-medium">Local (ms)</th>
+                <th class="py-2.5 pl-2 text-right font-medium">Total (ms)</th>
+              </tr>
+            </thead>
+            <tbody id="benchBody" class="divide-y divide-black/5"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: QUEUE & AUDIT -->
+    <section id="panel-queue" class="hidden space-y-5 spring-in">
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <div class="apple-card rounded-2xl p-5 space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-[15px] font-semibold tracking-[-0.01em]">Open Human Queue</h2>
+            <button onclick="loadQueueAndAudit()" class="tap-btn text-[12px] text-[#0071e3] font-medium">Refresh</button>
+          </div>
+          <div id="queueList" class="space-y-2.5 max-h-[480px] overflow-y-auto pr-1"></div>
+        </div>
+
+        <div class="apple-card rounded-2xl p-5 space-y-3">
+          <h2 class="text-[15px] font-semibold tracking-[-0.01em]">Audit Log & Timestamps</h2>
+          <div id="auditList" class="space-y-2 max-h-[480px] overflow-y-auto pr-1"></div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+    let currentDraft = null;
+    let currentTicketId = null;
+
+    function startTicker(elId, inSeconds = false) {
+      const el = document.getElementById(elId);
+      const t0 = performance.now();
+      el.classList.remove('hidden');
+      const id = setInterval(() => {
+        const dt = performance.now() - t0;
+        el.textContent = inSeconds ? `${(dt / 1000).toFixed(1)} s` : `${Math.round(dt)} ms`;
+      }, 45);
+      return () => { clearInterval(id); el.classList.add('hidden'); };
+    }
+
+    async function initMeta() {
+      const res = await fetch('/api/meta');
+      const m = await res.json();
+      document.getElementById('metaLine').textContent =
+        `${m.seeded.categories} categories · ${m.seeded.history} history · Intake: ${m.intake_model} · System One: ${m.decision_backend}`;
+    }
+
+    function switchTab(name, idx) {
+      document.getElementById('segPill').style.transform = `translateX(${idx * 100}%)`;
+      ['demo', 'bench', 'queue'].forEach((t, i) => {
+        document.getElementById('panel-' + t).classList.toggle('hidden', t !== name);
+        const btn = document.getElementById('tab-' + t);
+        btn.className = i === idx
+          ? 'relative z-10 px-4 py-1 text-[12px] font-semibold text-[#1d1d1f] transition-colors'
+          : 'relative z-10 px-4 py-1 text-[12px] font-medium text-[#6e6e73] transition-colors';
+      });
+      if (name === 'queue') loadQueueAndAudit();
+    }
+
+    function fillSample(txt) {
+      document.getElementById('complaintInput').value = txt;
+    }
+
+    async function runIntake() {
+      const text = document.getElementById('complaintInput').value.trim();
+      if (!text) return;
+      const useIntake = document.getElementById('useIntake').checked;
+      document.getElementById('btnParse').disabled = true;
+      const stopTick = startTicker('liveTimer');
+
+      try {
+        const res = await fetch('/api/intake', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, use_intake: useIntake }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Intake failed');
+
+        currentDraft = data;
+        document.getElementById('editNorm').value = data.normalized_english;
+        document.getElementById('editTaluka').value = data.broad_location_taluka || '';
+        document.getElementById('editLocality').value = data.broad_location_locality || '';
+        document.getElementById('metaExtracted').textContent =
+          `${data.language} · missing: ${(data.missing_details || []).join(', ') || 'none'}`;
+        document.getElementById('intakeSpeedBadge').textContent =
+          `${data.latency_ms.toFixed(1)} ms · ${data.model}`;
+        document.getElementById('confirmCard').classList.remove('hidden');
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        stopTick();
+        document.getElementById('btnParse').disabled = false;
+      }
+    }
+
+    async function submitConfirmed() {
+      if (!currentDraft) return;
+      document.getElementById('btnSubmit').disabled = true;
+      const stopTick = startTicker('submitTimer');
+
+      try {
+        const payload = {
+          raw_text: currentDraft.raw_text,
+          normalized_english: document.getElementById('editNorm').value.trim(),
+          language: currentDraft.language,
+          broad_location_taluka: document.getElementById('editTaluka').value.trim(),
+          broad_location_locality: document.getElementById('editLocality').value.trim(),
+          ai_summary: currentDraft.ai_summary,
+          intake_model: currentDraft.model,
+          intake_ms: currentDraft.latency_ms,
+        };
+        const res = await fetch('/api/grievances', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Submission failed');
+        renderResult(out);
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        stopTick();
+        document.getElementById('btnSubmit').disabled = false;
+      }
+    }
+
+    function renderResult(out) {
+      currentTicketId = out.grievance_id;
+      const isAuto = out.decision === 'AUTO_RESOLVED';
+      document.getElementById('resId').textContent = out.grievance_id;
+      document.getElementById('resTimestamp').textContent = new Date().toLocaleTimeString();
+
+      const badge = document.getElementById('resBadge');
+      badge.textContent = `${out.status} · ${out.decision}`;
+      badge.className = isAuto
+        ? 'text-[12px] font-semibold px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200'
+        : 'text-[12px] font-semibold px-3 py-1 rounded-full bg-red-50 text-[#d70015] border border-red-200';
+
+      document.getElementById('resConf').textContent = `Confidence: ${(out.signals.confidence * 100).toFixed(1)}%`;
+      document.getElementById('resCatDept').textContent =
+        `${out.category.category_id} (${out.category.subcategory}) → ${out.department.department_id} (${out.department.department_name})`;
+
+      const moodColors = {
+        CALM: 'bg-[#f5f5f7] text-[#1d1d1f]',
+        FRUSTRATED: 'bg-amber-50 text-amber-800 border border-amber-200',
+        DISTRESSED: 'bg-purple-50 text-purple-800 border border-purple-200',
+        URGENT: 'bg-red-50 text-[#d70015] border border-red-200',
+      };
+      const mCls = moodColors[out.signals.sentiment] || 'bg-[#f5f5f7] text-[#1d1d1f]';
+      document.getElementById('resSignalPills').innerHTML = `
+        <span class="text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${mCls}">Mood: ${out.signals.sentiment}</span>
+        <span class="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#f5f5f7] text-[#424245]">Priority: ${out.signals.priority}</span>
+        <span class="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#f5f5f7] text-[#424245]">Urgency: ${out.signals.urgency}</span>
+        <span class="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#f5f5f7] text-[#424245]">Scope: ${out.signals.affected_scope}</span>
+        ${out.signals.contains_pii ? '<span class="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-purple-50 text-purple-800 border border-purple-200">PII Detected</span>' : ''}
+      `;
+      document.getElementById('resSummary').textContent = out.ai_summary || '';
+      renderAuditTrail(out.audit_logs || []);
+
+      document.getElementById('top2Bars').innerHTML = out.signals.top2.map(c => {
+        const pct = Math.max(2, Math.round(c.prob * 100));
+        const col = c.sensitive ? 'bg-[#ff3b30]' : 'bg-[#0071e3]';
+        return `
+          <div class="space-y-1">
+            <div class="flex justify-between text-[12px] font-mono tabular">
+              <span>${c.category_id} ${c.sensitive ? '(sensitive)' : ''}</span>
+              <span>${(c.prob * 100).toFixed(1)}%</span>
+            </div>
+            <div class="h-1.5 rounded-full bg-black/5 overflow-hidden">
+              <div class="h-full ${col} bar-fill" style="width:${pct}%"></div>
+            </div>
+          </div>`;
+      }).join('');
+
+      document.getElementById('resPolicy').textContent = out.policy_reasons.join(' | ');
+      document.getElementById('resPrec').textContent =
+        out.precedents.map(p => `${p.grievance_id} (${p.similarity})`).join(', ') || 'None';
+      document.getElementById('resDup').textContent = out.duplicate
+        ? `${out.duplicate.matched_id} → Group ${out.duplicate.group_id} (SUGGESTED)`
+        : 'None';
+      document.getElementById('resSla').textContent = `${out.sla.risk_tier} — ${out.sla.reason}`;
+      document.getElementById('resWebhook').textContent =
+        `${out.work_order.work_order_id} → ${out.work_order.mock_webhook_id}`;
+
+      const replyBox = document.getElementById('resReplyBox');
+      if (out.resolution_text) {
+        document.getElementById('resReply').textContent = out.resolution_text;
+        replyBox.classList.remove('hidden');
+      } else {
+        replyBox.classList.add('hidden');
+      }
+
+      const t = out.timings;
+      document.getElementById('totalMsBadge').textContent = `${t.total_ms.toFixed(1)} ms`;
+      const maxT = Math.max(t.total_ms, 1);
+      const stages = [
+        { label: '1. xKiro Intake', ms: t.intake_ms, col: 'bg-[#ff9500]' },
+        { label: '2. System One', ms: t.decision1_ms, col: 'bg-[#0071e3]' },
+        { label: '3. RAG + Policy Gate', ms: t.post_ms, col: 'bg-[#34c759]' },
+        { label: '4. SQLite + Webhook', ms: t.db_ms, col: 'bg-[#5856d6]' },
+      ];
+      document.getElementById('latencyBars').innerHTML = stages.map(s => {
+        const w = Math.max(3, Math.round((s.ms / maxT) * 100));
+        return `
+          <div class="space-y-1">
+            <div class="flex justify-between text-[12px] tabular">
+              <span class="text-[#424245]">${s.label}</span>
+              <span class="font-mono font-semibold text-[#1d1d1f]">${s.ms.toFixed(1)} ms</span>
+            </div>
+            <div class="h-2 rounded-full bg-[#f5f5f7] overflow-hidden">
+              <div class="h-full ${s.col} bar-fill rounded-full" style="width:${w}%"></div>
+            </div>
+          </div>`;
+      }).join('');
+
+      document.getElementById('latModel').textContent = t.decision_model;
+      document.getElementById('latTokens').textContent = t.input_tokens ? `${t.input_tokens} in / 0 out` : '0 out tokens';
+      document.getElementById('latLocal').textContent = `${(t.post_ms + t.db_ms).toFixed(1)} ms`;
+      document.getElementById('latDue').textContent = out.sla.due_date;
+
+      document.getElementById('resultCard').classList.remove('hidden');
+    }
+
+    function renderAuditTrail(logs) {
+      document.getElementById('resAuditTrail').innerHTML = logs.map(a => `
+        <div class="rounded-lg bg-white px-3 py-2 border border-black/5 space-y-0.5">
+          <div class="flex justify-between font-mono">
+            <span class="font-semibold text-[#1d1d1f]">${a.actor} · ${a.action}</span>
+            <span class="text-[#86868b]">${a.timestamp || ''}</span>
+          </div>
+          <div class="text-[#6e6e73]">${a.model || 'human'}${a.confidence != null ? ' · conf ' + Number(a.confidence).toFixed(2) : ''}${a.latency_ms != null ? ' · ' + Number(a.latency_ms).toFixed(1) + ' ms' : ''}</div>
+          <div class="text-[#424245] break-words">${a.reasoning}</div>
+        </div>
+      `).join('') || '<div class="text-[#86868b]">No audit entries yet.</div>';
+    }
+
+    async function confirmResolution() {
+      if (!currentTicketId) return;
+      const res = await fetch(`/api/grievances/${currentTicketId}/confirm`, { method: 'POST' });
+      const data = await res.json();
+      document.getElementById('resBadge').textContent = `${data.status} · Confirmed`;
+      renderAuditTrail(data.audit_logs || []);
+    }
+
+    async function disputeResolution() {
+      if (!currentTicketId) return;
+      const res = await fetch(`/api/grievances/${currentTicketId}/dispute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Citizen reported issue still unresolved' }),
+      });
+      const data = await res.json();
+      const badge = document.getElementById('resBadge');
+      badge.textContent = `${data.status} · DISPUTED → HUMAN_REVIEW`;
+      badge.className = 'text-[12px] font-semibold px-3 py-1 rounded-full bg-red-50 text-[#d70015] border border-red-200';
+      renderAuditTrail(data.audit_logs || []);
+    }
+
+    async function runBench() {
+      document.getElementById('btnBench').disabled = true;
+      const stopTick = startTicker('benchTimer', true);
+      try {
+        const useIntake = document.getElementById('benchIntake').checked;
+        const res = await fetch('/api/bench', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ use_intake: useIntake }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Benchmark failed');
+
+        document.getElementById('bMin').textContent = `${data.stats.min_ms} ms`;
+        document.getElementById('bAvg').textContent = `${data.stats.avg_ms} ms`;
+        document.getElementById('bMax').textContent = `${data.stats.max_ms} ms`;
+        document.getElementById('benchStats').classList.remove('hidden');
+
+        document.getElementById('benchBody').innerHTML = data.results.map(r => `
+          <tr class="hover:bg-[#f5f5f7]/70 transition-colors">
+            <td class="py-2.5 pr-3 font-medium text-[#1d1d1f]">${r.label} <span class="text-[#86868b] font-mono">(${r.grievance_id})</span></td>
+            <td class="py-2.5 px-2 font-mono text-[#0071e3] font-medium">${r.category_id}</td>
+            <td class="py-2.5 px-2 font-mono">${r.confidence.toFixed(2)}</td>
+            <td class="py-2.5 px-2">
+              <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${r.decision === 'AUTO_RESOLVED' ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-[#d70015]'}">${r.decision}</span>
+            </td>
+            <td class="py-2.5 px-2 text-right font-mono">${r.timings.intake_ms.toFixed(1)}</td>
+            <td class="py-2.5 px-2 text-right font-mono text-[#0071e3] font-semibold">${r.timings.decision1_ms.toFixed(1)}</td>
+            <td class="py-2.5 px-2 text-right font-mono text-emerald-600">${(r.timings.post_ms + r.timings.db_ms).toFixed(1)}</td>
+            <td class="py-2.5 pl-2 text-right font-mono font-semibold">${r.timings.total_ms.toFixed(1)}</td>
+          </tr>
+        `).join('');
+        document.getElementById('benchTableWrap').classList.remove('hidden');
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        stopTick();
+        document.getElementById('btnBench').disabled = false;
+      }
+    }
+
+    async function loadQueueAndAudit() {
+      const [qRes, aRes] = await Promise.all([fetch('/api/queue'), fetch('/api/audits')]);
+      const qData = await qRes.json();
+      const aData = await aRes.json();
+
+      document.getElementById('queueList').innerHTML = qData.items.slice(0, 12).map(q => `
+        <div class="rounded-xl bg-[#f5f5f7] p-3.5 text-[12px] space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-mono font-semibold text-[#1d1d1f]">${q.grievance_id} · ${q.category_id}</span>
+            <div class="flex gap-1">
+              ${q.disputed ? '<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-semibold">DISPUTED</span>' : ''}
+              ${q.sla_alert ? '<span class="px-2 py-0.5 rounded-full bg-red-100 text-[#d70015] text-[10px] font-semibold">SLA ALERT</span>' : ''}
+              ${q.identity_hiding ? '<span class="px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 text-[10px] font-semibold">MASKED</span>' : ''}
+            </div>
+          </div>
+          <p class="text-[#424245]">${q.masked_text || ''}</p>
+          <div class="flex items-center justify-between text-[11px] text-[#6e6e73]">
+            <span>${q.department_name} · ${q.priority}</span>
+            ${q.data_origin === 'LIVE_DEMO' ? `<button onclick="resolveItem('${q.grievance_id}')" class="tap-btn px-2.5 py-1 rounded-full bg-[#1d1d1f] text-white font-semibold">Resolve</button>` : '<span>SEED</span>'}
+          </div>
+        </div>
+      `).join('');
+
+      document.getElementById('auditList').innerHTML = aData.items.slice(0, 12).map(a => `
+        <div class="rounded-xl bg-[#f5f5f7] p-3 text-[12px] space-y-1 tabular">
+          <div class="flex justify-between font-mono">
+            <span class="font-semibold text-[#1d1d1f]">${a.grievance_id} · ${a.actor}</span>
+            <span class="text-[#0071e3] font-semibold">${a.latency_ms ? a.latency_ms.toFixed(1) + ' ms' : '-'}</span>
+          </div>
+          <div class="flex justify-between text-[#424245]">
+            <span>${a.action} (${a.model || 'human'}) ${a.confidence ? '· ' + a.confidence.toFixed(2) : ''}</span>
+            <span class="text-[11px] text-[#86868b]">${a.timestamp || ''}</span>
+          </div>
+          <div class="text-[11px] text-[#6e6e73] truncate">${a.reasoning}</div>
+        </div>
+      `).join('');
+    }
+
+    async function resolveItem(id) {
+      await fetch(`/api/grievances/${id}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'Resolved', resolution_text: 'Resolved by duty officer in queue.' }),
+      });
+      loadQueueAndAudit();
+    }
+
+    initMeta();
+  </script>
+</body>
+</html>
