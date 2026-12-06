@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
@@ -439,27 +439,32 @@ name = "demo-zero"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "fastapi" },
     { name = "google-genai" },
-    { name = "laya", extra = ["serve"] },
     { name = "openai" },
     { name = "python-dotenv" },
     { name = "rich" },
+]
+
+[package.optional-dependencies]
+laya = [
+    { name = "fastapi" },
+    { name = "laya", extra = ["serve"] },
     { name = "torch", version = "2.11.0+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" }, marker = "sys_platform == 'win32'" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'win32'" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "fastapi", specifier = ">=0.115,<0.135" },
+    { name = "fastapi", marker = "extra == 'laya'", specifier = ">=0.115,<0.135" },
     { name = "google-genai", specifier = ">=3.7.0" },
-    { name = "laya", extras = ["serve"], specifier = ">=0.5.12" },
+    { name = "laya", extras = ["serve"], marker = "extra == 'laya'", specifier = ">=0.5.12" },
     { name = "openai", specifier = ">=3.63.0" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "rich", specifier = ">=15.0.0" },
-    { name = "torch", marker = "sys_platform != 'win32'", specifier = ">=2.6.0" },
-    { name = "torch", marker = "sys_platform == 'win32'", specifier = ">=2.6.0", index = "https://download.pytorch.org/whl/cu128" },
+    { name = "torch", marker = "sys_platform == 'win32' and extra == 'laya'", specifier = ">=2.6.0", index = "https://download.pytorch.org/whl/cu128" },
+    { name = "torch", marker = "sys_platform != 'win32' and extra == 'laya'", specifier = ">=2.6.0" },
 ]
+provides-extras = ["laya"]
 
 [[package]]
 name = "distro"

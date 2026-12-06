@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from google import genai
-from laya import Router, jev_confidence
 
 from .config import Settings
 
@@ -186,7 +185,7 @@ class LayaDecisionEngine:
         self.force_model = settings.laya_model
         self.serve_url = settings.laya_serve_url
         self.api_key = settings.laya_api_key
-        self.router: Router | None = None
+        self.router: Any = None
         host = (urllib.parse.urlparse(self.serve_url).hostname or "").lower()
         # Bypass Windows/env HTTP proxies for local loopback sockets.
         self._opener = (
@@ -204,12 +203,29 @@ class LayaDecisionEngine:
                     file=sys.stderr,
                 )
                 self.serve_url = ""
+            try:
+                from laya import Router
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Local Laya dependencies are not installed. "
+                    "Use DECISION_BACKEND=gemini, point LAYA_SERVE_URL to a running server, "
+                    "or install optional GPU deps with: uv sync --extra laya"
+                ) from exc
             self.router = Router(
                 device=settings.laya_device,
                 preload=settings.laya_preload,
             )
             mode_label = self.force_model or "auto: english/multilingual"
             self.MODEL_NAME = f"laya ({mode_label})"
+
+    @staticmethod
+    def _jev_conf(ans: dict[str, Any]) -> float | None:
+        try:
+            from laya import jev_confidence
+
+            return jev_confidence(ans)
+        except ImportError:
+            return None
 
     def _server_healthy(self) -> bool:
         try:
@@ -273,13 +289,13 @@ class LayaDecisionEngine:
         # Use Jev-formula confidence so threshold=0.80 transfers directly from Gemini Decision 1.
         cat_conf = cat_ans.get("x_jev_confidence")
         if cat_conf is None:
-            cat_conf = jev_confidence(cat_ans)
+            cat_conf = self._jev_conf(cat_ans)
         if cat_conf is None:
             cat_conf = cat_ans.get("confidence", 0.0)
 
         urg_conf = urg_ans.get("x_jev_confidence")
         if urg_conf is None:
-            urg_conf = jev_confidence(urg_ans)
+            urg_conf = self._jev_conf(urg_ans)
         if urg_conf is None:
             urg_conf = urg_ans.get("confidence", 0.0)
 

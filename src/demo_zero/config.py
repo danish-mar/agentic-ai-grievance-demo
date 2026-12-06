@@ -55,7 +55,19 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        backend = os.getenv("DECISION_BACKEND", "laya").strip().lower() or "laya"
+        explicit_backend = os.getenv("DECISION_BACKEND", "").strip().lower()
+        serve_url = os.getenv("LAYA_SERVE_URL", "").strip().rstrip("/")
+        if explicit_backend:
+            backend = explicit_backend
+        elif serve_url:
+            backend = "laya"
+        else:
+            try:
+                import laya  # noqa: F401
+
+                backend = "laya"
+            except ImportError:
+                backend = "gemini"
         laya_model = os.getenv("LAYA_MODEL", "").strip() or None
         laya_device = os.getenv("LAYA_DEVICE", "").strip() or None
         laya_preload = os.getenv("LAYA_PRELOAD", "false").strip().lower() in {"1", "true", "yes"}
@@ -69,7 +81,7 @@ class Settings:
             laya_model=laya_model,
             laya_device=laya_device,
             laya_preload=laya_preload,
-            laya_serve_url=os.getenv("LAYA_SERVE_URL", "").strip().rstrip("/"),
+            laya_serve_url=serve_url,
             laya_api_key=os.getenv("LAYA_API_KEY", "").strip(),
             confidence_threshold=float(os.getenv("CONFIDENCE_THRESHOLD", "0.80")),
             top2_sensitive_floor=float(os.getenv("TOP2_SENSITIVE_FLOOR", "0.15")),

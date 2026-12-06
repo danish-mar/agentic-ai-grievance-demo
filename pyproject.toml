@@ -8,12 +8,16 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.115,<0.135",
     "google-genai>=3.7.0",
-    "laya[serve]>=0.5.12",
     "openai>=3.63.0",
     "python-dotenv>=1.2.4",
     "rich>=15.0.0",
+]
+
+[project.optional-dependencies]
+laya = [
+    "fastapi>=0.115,<0.135",
+    "laya[serve]>=0.5.12",
     "torch>=2.6.0",
 ]
 
