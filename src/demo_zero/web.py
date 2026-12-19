@@ -345,7 +345,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             audio_bytes = audio_file.read()
             if not audio_bytes:
                 return jsonify({"error": "Uploaded audio is empty."}), 400
-            if not settings.gemini_api_key:
+            if not settings.gemini_api_key and not settings.sarvam_api_key:
                 return jsonify({"error": "GEMINI_API_KEY is required for voice note transcription."}), 400
             parser = intake_client or XKiroIntake(settings)
             try:
@@ -355,6 +355,8 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                     gemini_api_key=settings.gemini_api_key,
                     known_localities=known_areas,
                     stt_model=settings.voice_stt_model,
+                    sarvam_api_key=settings.sarvam_api_key,
+                    sarvam_stt_model=settings.sarvam_stt_model,
                 )
             except Exception as exc:
                 req_id = uuid.uuid4().hex[:8]

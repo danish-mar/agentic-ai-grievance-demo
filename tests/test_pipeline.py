@@ -879,3 +879,82 @@ def test_red_team_no_cross_citizen_leak_query_token_or_raw_payload(tmp_path: Pat
     assert "do-not-store" not in wo_json
     assert "1234 5678 9012" not in wo_json
 
+
+def test_unseen_csv_aliases_indic_lang_pan_pii_and_sarvam_fallback(tmp_path: Path, monkeypatch) -> None:
+    """Finale-readiness checks: alias-safe CSV bootloader + Devanagari language detection,
+    PAN/honorific/call-name PII scrubbing without mangling civic terms, and Sarvam ASR failover."""
+    # 1. Alias-safe unseen CSV pack with minimal optional columns & Marathi history text
+    pack = tmp_path / "alias_csvs"
+    pack.mkdir()
+    (pack / "department_directory.csv").write_text(
+        "dept_id,department,scope\n"
+        "X1,Water Cell,Campus water supply\n",
+        encoding="utf-8-sig",
+    )
+    (pack / "grievance_category_master.csv").write_text(
+        "cat_id,domain,category_name,dept_id,department,sla,priority,auto_resolve,policy\n"
+        "K01,Water,Cooler fault,X1,Water Cell,2,MEDIUM,True,Inspect cooler.\n",
+        encoding="utf-8-sig",
+    )
+    (pack / "mock_grievance_history.csv").write_text(
+        "id,raw_text,cat_id,dept_id,area,status,created_at\n"
+        "T-01,वसतिगृहात पाणी फिल्टर बंद आहे.,K01,X1,Hostel A,Resolved,2026-10-01\n",
+        encoding="utf-8-sig",
+    )
+    db = GrievanceDB(tmp_path / "alias.db")
+    try:
+        seeded = db.seed_from_csvs(pack, force=True)
+        assert seeded["departments"] == 1
+        assert seeded["categories"] == 1
+        assert seeded["history"] == 1
+        dept = db.get_department("X1")
+        assert dept is not None and dept["mock_webhook_id"] == "MOCK-WEBHOOK-X1"
+        row = db.conn.execute("SELECT language, broad_location_locality FROM grievances WHERE grievance_id='T-01'").fetchone()
+        assert row["language"] == "indic"
+        assert row["broad_location_locality"] == "Hostel A"
+    finally:
+        db.close()
+
+    # 2. Enhanced PII scrubbing (PAN, honorifics, Call Name) without breaking civic terms
+    raw = "Mr. Rahul Sharma submitted PAN ABCDE1234F. Call Alice at 9876543210 near Station Road Bhokar Town."
+    cleaned = scrub_pii(raw)
+    assert "Rahul Sharma" not in cleaned
+    assert "ABCDE1234F" not in cleaned
+    assert "Alice" not in cleaned
+    assert "9876543210" not in cleaned
+    assert "Station Road" in cleaned
+    assert "Bhokar Town" in cleaned
+    # Lowercase civic phrases must NOT be falsely scrubbed
+    assert scrub_pii("Please call the clerk or contact office tomorrow.") == "Please call the clerk or contact office tomorrow."
+
+    # 3. Sarvam ASR fallback triggers cleanly when Gemini key is absent or fails
+    import io
+    import json as _json
+    import urllib.request
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return _json.dumps({"transcript": "Water leaking in Bhokar Town phone 9876543210", "language_code": "mr-IN"}).encode("utf-8")
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: _FakeResp())
+    s = _test_settings(tmp_path)
+    ik = XKiroIntake(s)
+    res = ik.parse_audio(
+        audio_bytes=b"fake-audio",
+        mime_type="audio/wav",
+        gemini_api_key="",
+        known_localities=["Bhokar Town"],
+        sarvam_api_key="test-sarvam-key",
+        sarvam_stt_model="saaras:v4",
+    )
+    assert res.model == "sarvam:saaras:v4 (voice-fallback)"
+    assert res.broad_location_locality == "Bhokar Town"
+    assert "9876543210" not in res.normalized_english
+    assert res.pii_scrubbed_upstream is True
+

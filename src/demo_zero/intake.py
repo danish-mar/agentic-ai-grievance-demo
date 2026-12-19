@@ -80,11 +80,15 @@ class XKiroIntake:
     def __init__(self, settings: Settings) -> None:
         self.model = settings.xkiro_model
         self._use_native_gemini = "generativelanguage.googleapis.com" in settings.xkiro_base_url
-        self.client = OpenAI(
-            api_key=settings.xkiro_api_key,
-            base_url=settings.xkiro_base_url,
-            timeout=8.0,
-            max_retries=0,
+        self.client = (
+            OpenAI(
+                api_key=settings.xkiro_api_key,
+                base_url=settings.xkiro_base_url,
+                timeout=8.0,
+                max_retries=0,
+            )
+            if settings.xkiro_api_key
+            else None
         )
         self._gemini_client = None
         gemini_key = settings.gemini_api_key or (settings.xkiro_api_key if self._use_native_gemini else "")
@@ -192,6 +196,68 @@ class XKiroIntake:
             pii_scrubbed_upstream=pii_scrubbed_upstream,
         )
 
+    def _parse_audio_sarvam(
+        self,
+        *,
+        audio_bytes: bytes,
+        mime_type: str,
+        sarvam_api_key: str,
+        known_localities: list[str] | None = None,
+        sarvam_model: str = "saaras:v4",
+    ) -> IntakeResult:
+        """Optional Sarvam AI Indic ASR fallback when Gemini STT is unavailable or hits 429."""
+        import urllib.request
+        import uuid as _uuid
+
+        ext = {"audio/wav": "wav", "audio/x-wav": "wav", "audio/mpeg": "mp3", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/m4a": "m4a"}.get(mime_type, "webm")
+        boundary = f"----AxiomZero{_uuid.uuid4().hex}"
+        body = bytearray()
+        for field_name, val in (("model", sarvam_model or "saaras:v4"), ("mode", "translate")):
+            body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"\r\n\r\n{val}\r\n".encode("utf-8"))
+        body.extend(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.{ext}\"\r\n"
+            f"Content-Type: {mime_type or 'audio/webm'}\r\n\r\n".encode("utf-8")
+        )
+        body.extend(audio_bytes)
+        body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+        req = urllib.request.Request(
+            "https://api.sarvam.ai/speech-to-text",
+            data=bytes(body),
+            headers={
+                "api-subscription-key": sarvam_api_key,
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+            method="POST",
+        )
+        t0 = time.perf_counter()
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        transcript = str(payload.get("transcript") or "").strip()
+        safe = scrub_pii(transcript)
+        lang = str(payload.get("language_code") or "indic").strip()
+        locality = ""
+        if known_localities:
+            low = safe.lower()
+            for area in known_localities:
+                if area and area.lower() in low:
+                    locality = area
+                    break
+        return IntakeResult(
+            raw_text=transcript,
+            normalized_english=safe,
+            language=lang,
+            broad_location_taluka="",
+            broad_location_locality=locality,
+            ai_summary=safe,
+            missing_details=[] if locality else ["location"],
+            model=f"sarvam:{sarvam_model or 'saaras:v4'} (voice-fallback)",
+            latency_ms=round(latency_ms, 2),
+            pii_scrubbed_upstream=safe != transcript,
+        )
+
     def parse_audio(
         self,
         *,
@@ -200,10 +266,20 @@ class XKiroIntake:
         gemini_api_key: str,
         known_localities: list[str] | None = None,
         stt_model: str = "gemini-3.1-flash-lite",
+        sarvam_api_key: str = "",
+        sarvam_stt_model: str = "saaras:v4",
     ) -> IntakeResult:
-        """Transcribe and normalize a voice note in a single fast multimodal pass."""
-        if not gemini_api_key:
-            raise RuntimeError("GEMINI_API_KEY is required for server-side voice note transcription.")
+        """Transcribe and normalize a voice note via Gemini STT with optional Sarvam Indic ASR fallback."""
+        if not gemini_api_key and not sarvam_api_key:
+            raise RuntimeError("GEMINI_API_KEY (or SARVAM_API_KEY fallback) is required for voice note transcription.")
+        if not gemini_api_key and sarvam_api_key:
+            return self._parse_audio_sarvam(
+                audio_bytes=audio_bytes,
+                mime_type=mime_type,
+                sarvam_api_key=sarvam_api_key,
+                known_localities=known_localities,
+                sarvam_model=sarvam_stt_model,
+            )
         from google import genai
         from google.genai import types
 
@@ -215,19 +291,30 @@ class XKiroIntake:
             'Also include key "x":"<verbatim spoken complaint transcript, redacting phone/email/IDs>".'
         )
         t0 = time.perf_counter()
-        resp = self._gemini_client.models.generate_content(
-            model=stt_model or "gemini-3.1-flash-lite",
-            contents=[
-                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/webm"),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=160,
-                response_mime_type="application/json",
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
-            ),
-        )
+        try:
+            resp = self._gemini_client.models.generate_content(
+                model=stt_model or "gemini-3.1-flash-lite",
+                contents=[
+                    types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/webm"),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    max_output_tokens=160,
+                    response_mime_type="application/json",
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                ),
+            )
+        except Exception:
+            if sarvam_api_key:
+                return self._parse_audio_sarvam(
+                    audio_bytes=audio_bytes,
+                    mime_type=mime_type,
+                    sarvam_api_key=sarvam_api_key,
+                    known_localities=known_localities,
+                    sarvam_model=sarvam_stt_model,
+                )
+            raise
         latency_ms = (time.perf_counter() - t0) * 1000.0
         content = (resp.text or "").strip()
         parsed = self._extract_json(content, fallback_text="(voice note)")

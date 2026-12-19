@@ -218,6 +218,21 @@ class GrievanceDB:
         cat_csv = csv_dir / "grievance_category_master.csv"
         hist_csv = csv_dir / "mock_grievance_history.csv"
 
+        def _pick(row: dict[str, Any], *keys: str, default: str = "") -> str:
+            for k in keys:
+                if k in row and row[k] is not None:
+                    val = str(row[k]).strip()
+                    if val != "":
+                        return val
+            return default
+
+        def _detect_lang(text: str, explicit: str = "") -> str:
+            if explicit:
+                return explicit.lower()
+            if any("\u0900" <= ch <= "\u097f" for ch in text):
+                return "indic"
+            return "en"
+
         with dept_csv.open("r", encoding="utf-8-sig", newline="") as f:
             depts = list(csv.DictReader(f))
         self.conn.executemany(
@@ -230,16 +245,21 @@ class GrievanceDB:
             """,
             [
                 (
-                    r["department_id"].strip(),
-                    r["department_name"].strip(),
-                    r["service_scope"].strip(),
-                    r["jurisdiction_type"].strip(),
-                    r["jurisdiction_mapping"].strip(),
-                    r["contact_email_demo"].strip(),
-                    r["contact_channel"].strip(),
-                    r["mock_webhook_id"].strip(),
-                    parse_bool(r["is_real_contact"]),
-                    r.get("notes", "").strip(),
+                    _pick(r, "department_id", "dept_id"),
+                    _pick(r, "department_name", "department", "name"),
+                    _pick(r, "service_scope", "scope"),
+                    _pick(r, "jurisdiction_type", default="District"),
+                    _pick(r, "jurisdiction_mapping", "jurisdiction"),
+                    _pick(r, "contact_email_demo", "contact_email", "email"),
+                    _pick(r, "contact_channel", "channel", default="Mock webhook"),
+                    _pick(
+                        r,
+                        "mock_webhook_id",
+                        "webhook_id",
+                        default=f"MOCK-WEBHOOK-{_pick(r, 'department_id', 'dept_id')}",
+                    ),
+                    parse_bool(_pick(r, "is_real_contact", default="False")),
+                    _pick(r, "notes"),
                 )
                 for r in depts
             ],
@@ -257,18 +277,18 @@ class GrievanceDB:
             """,
             [
                 (
-                    r["category_id"].strip(),
-                    r["category"].strip(),
-                    r["subcategory"].strip(),
-                    r["responsible_department_id"].strip(),
-                    r["responsible_department"].strip(),
-                    r["default_assignee"].strip(),
-                    int(r["sla_days"]),
-                    parse_bool(r["sensitive"]),
-                    parse_bool(r["identity_hiding"]),
-                    r["default_priority"].strip(),
-                    parse_bool(r["auto_resolution_allowed"]),
-                    r["policy_note"].strip(),
+                    _pick(r, "category_id", "cat_id"),
+                    _pick(r, "category", "domain"),
+                    _pick(r, "subcategory", "category_name", "name"),
+                    _pick(r, "responsible_department_id", "department_id", "dept_id"),
+                    _pick(r, "responsible_department", "department_name", "department"),
+                    _pick(r, "default_assignee", "assignee", default="Duty Officer"),
+                    max(1, int(_pick(r, "sla_days", "sla", default="3"))),
+                    parse_bool(_pick(r, "sensitive", default="False")),
+                    parse_bool(_pick(r, "identity_hiding", "hide_identity", default="False")),
+                    _pick(r, "default_priority", "priority", default="MEDIUM").upper(),
+                    parse_bool(_pick(r, "auto_resolution_allowed", "auto_resolve", default="False")),
+                    _pick(r, "policy_note", "policy", default="Follow configured department policy."),
                 )
                 for r in cats
             ],
@@ -288,29 +308,36 @@ class GrievanceDB:
             """,
             [
                 (
-                    r["grievance_id"].strip(),
-                    r["complaint_text"].strip(),
-                    r["complaint_text"].strip(),
-                    r["complaint_text"].strip(),
-                    "en",
-                    "SEED_HISTORY",
-                    r["category_id"].strip(),
-                    r["department_id"].strip(),
-                    r["broad_location_taluka"].strip(),
-                    r["broad_location_locality"].strip(),
-                    r["status"].strip(),
-                    "AUTO_RESOLVED" if parse_bool(r["ai_auto_closed"]) else "HUMAN_REVIEW",
-                    r["priority"].strip(),
-                    int(r["sla_days"]),
-                    parse_bool(r["sensitive"]),
-                    parse_bool(r["identity_hiding"]),
-                    r["resolution_text"].strip() or None,
-                    r["resolution_actor"].strip() or None,
-                    parse_bool(r["ai_auto_closed"]),
-                    r["citizen_feedback"].strip() or None,
-                    r["submission_date"].strip(),
-                    r["resolution_date"].strip() or None,
-                    r.get("data_origin", "SYNTHETIC_DEMO").strip(),
+                    _pick(r, "grievance_id", "ticket_id", "id"),
+                    _pick(r, "complaint_text", "raw_text", "description", "text"),
+                    _pick(r, "normalized_text", "complaint_text", "raw_text", "description", "text"),
+                    _pick(r, "masked_text", "complaint_text", "raw_text", "description", "text"),
+                    _detect_lang(
+                        _pick(r, "complaint_text", "raw_text", "description", "text"),
+                        _pick(r, "language"),
+                    ),
+                    _pick(r, "intake_channel", default="SEED_HISTORY"),
+                    _pick(r, "category_id", "cat_id"),
+                    _pick(r, "department_id", "dept_id"),
+                    _pick(r, "broad_location_taluka", "taluka", "zone"),
+                    _pick(r, "broad_location_locality", "locality", "area", "ward"),
+                    _pick(r, "status", default="Submitted"),
+                    _pick(
+                        r,
+                        "review_queue",
+                        default="AUTO_RESOLVED" if parse_bool(_pick(r, "ai_auto_closed", default="False")) else "HUMAN_REVIEW",
+                    ),
+                    _pick(r, "priority", default="MEDIUM").upper(),
+                    max(1, int(_pick(r, "sla_days", "sla", default="3"))),
+                    parse_bool(_pick(r, "sensitive", default="False")),
+                    parse_bool(_pick(r, "identity_hiding", default="False")),
+                    _pick(r, "resolution_text", "resolution") or None,
+                    _pick(r, "resolution_actor", "actor") or None,
+                    parse_bool(_pick(r, "ai_auto_closed", default="False")),
+                    _pick(r, "citizen_feedback", "feedback") or None,
+                    _pick(r, "submission_date", "created_at"),
+                    _pick(r, "resolution_date", "closed_at") or None,
+                    _pick(r, "data_origin", default="SYNTHETIC_DEMO"),
                 )
                 for r in hist
             ],

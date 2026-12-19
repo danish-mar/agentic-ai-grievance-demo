@@ -10,6 +10,7 @@ from .decision import DecisionResult
 PHONE_RE = re.compile(r"(?:\+?91[\s-]?)?\b[6-9]\d{9}\b|\b\d{10,12}\b")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 AADHAAR_RE = re.compile(r"\b\d{4}[\s-]\d{4}[\s-]\d{4}\b")
+PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
 VEHICLE_RE = re.compile(r"\b[A-Z]{2}[\s-]?\d{1,2}[\s-]?[A-Z]{1,3}[\s-]?\d{4}\b", re.I)
 ADDRESS_RE = re.compile(
     r"\b(?:house|flat|room|plot|door|apt)\s*(?:no\.?|number|#)?\s*[:\-]?\s*[A-Z0-9][A-Z0-9\-\/]*\b",
@@ -19,8 +20,11 @@ NAME_INTRO_RE = re.compile(
     r"\b(?:i am|i'm|my name is|name\s*[:\-]|mera naam|mazha nav|majhe nav)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)",
     re.I,
 )
+HONORIFIC_NAME_RE = re.compile(
+    r"\b(?:[Mm]r\.?|[Mm]rs\.?|[Mm]s\.?|[Dd]r\.?|[Ss]hri|[Ss]mt\.?|[Cc]all|[Cc]ontact)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)"
+)
 DEVANAGARI_NAME_INTRO_RE = re.compile(
-    r"(?:मेरा\s+नाम|माझे\s+नाव|माझं\s+नाव|नाम\s*[:\-]|नाव\s*[:\-])\s*([^\s,।.!?]+(?:\s+[^\s,।.!?]+)?)",
+    r"(?:मेरा\s+नाम|माझे\s+नाव|माझं\s+नाव|नाम\s*[:\-]|नाव\s*[:\-]|श्री\.?|श्रीमती\.?|संपर्क\s*[:\-]?)\s*([^\s,।.!?]+(?:\s+[^\s,।.!?]+)?)",
 )
 
 # Independent escalate-only multilingual safety screen (defense-in-depth alongside System 1 + RAG).
@@ -40,13 +44,15 @@ RANK_TO_PRIORITY = {1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "CRITICAL"}
 
 
 def scrub_pii(text: str) -> str:
-    """Redact emails, Aadhaar/IDs, phone numbers, vehicle plates, house/plot IDs, and Latin/Devanagari names."""
+    """Redact emails, Aadhaar/PAN IDs, phones, vehicle plates, house/plot IDs, and Latin/Devanagari names."""
     cleaned = EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     cleaned = AADHAAR_RE.sub("[REDACTED_ID]", cleaned)
+    cleaned = PAN_RE.sub("[REDACTED_ID]", cleaned)
     cleaned = PHONE_RE.sub("[REDACTED_PHONE]", cleaned)
     cleaned = VEHICLE_RE.sub("[REDACTED_VEHICLE]", cleaned)
     cleaned = ADDRESS_RE.sub("[REDACTED_ADDRESS]", cleaned)
     cleaned = NAME_INTRO_RE.sub(lambda m: m.group(0).replace(m.group(1), "[REDACTED_NAME]"), cleaned)
+    cleaned = HONORIFIC_NAME_RE.sub(lambda m: m.group(0).replace(m.group(1), "[REDACTED_NAME]"), cleaned)
     cleaned = DEVANAGARI_NAME_INTRO_RE.sub(lambda m: m.group(0).replace(m.group(1), "[REDACTED_NAME]"), cleaned)
     return cleaned
 

@@ -87,6 +87,8 @@ class Settings:
     sla_open_load_floor: float
     csv_dir: Path
     db_path: Path
+    sarvam_api_key: str = ""
+    sarvam_stt_model: str = "saaras:v4"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -128,6 +130,8 @@ class Settings:
             langfuse_host=langfuse_host,
             embedding_model=os.getenv("EMBEDDING_MODEL", "bge-small").strip(),
             voice_stt_model=os.getenv("VOICE_STT_MODEL", "gemini-3.1-flash-lite").strip(),
+            sarvam_api_key=os.getenv("SARVAM_API_KEY", "").strip(),
+            sarvam_stt_model=os.getenv("SARVAM_STT_MODEL", "saaras:v4").strip(),
             officer_api_token=os.getenv("OFFICER_API_TOKEN", "").strip(),
             officer_tokens=parse_officer_tokens(
                 os.getenv("OFFICER_TOKENS", ""),
