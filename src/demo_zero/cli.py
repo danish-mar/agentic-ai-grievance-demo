@@ -14,13 +14,10 @@ from rich.table import Table
 from .config import DEMO_ROOT, Settings
 from .db import GrievanceDB
 from .decision import DecisionEngine, build_decision_engine
+from .embeddings import EmbeddingProvider
 from .intake import IntakeResult, XKiroIntake
-from .policy import (
-    assess_sla_risk,
-    compute_holistic_priority,
-    evaluate_policy_gate,
-    scrub_pii,
-)
+from .observability import TraceRecorder
+from .pipeline import process_confirmed_grievance
 
 console = Console()
 
@@ -67,6 +64,7 @@ def run_pipeline(
     raw_text: str,
     use_intake: bool = True,
     interactive_confirm: bool = True,
+    tracer: TraceRecorder | None = None,
 ) -> dict[str, Any] | None:
     known_areas = db.get_known_localities()
 
@@ -100,139 +98,23 @@ def run_pipeline(
             intake.broad_location_locality = loc.strip()
             intake.normalized_english = norm.strip()
 
-    # Keep normalized meaning plus original text (when different) so System One reads user mood/tone accurately.
-    decision_input = intake.normalized_english
-    if intake.raw_text and intake.raw_text.lower() != intake.normalized_english.lower():
-        decision_input = f"{intake.normalized_english}\nOriginal user message (for tone/mood): {intake.raw_text}"
-    area_parts = [
-        p
-        for p in (intake.broad_location_locality, intake.broad_location_taluka)
-        if p and p.lower() not in decision_input.lower()
-    ]
-    if area_parts:
-        decision_input = f"{decision_input}\nLocation: {', '.join(area_parts)}"
-    dec = decision_engine.evaluate(decision_input)
-    if scrub_pii(intake.raw_text) != intake.raw_text and not dec.contains_pii:
-        dec.contains_pii = True
-        dec.contains_pii_prob = max(dec.contains_pii_prob, 0.90)
-
-    t_post0 = time.perf_counter()
-    category = db.get_category(dec.category_id)
-    if not category:
-        raise RuntimeError(f"Unknown category_id returned by Decision 1: {dec.category_id}")
-    department = db.get_department(category["responsible_department_id"])
-    if not department:
-        raise RuntimeError(f"Unknown department_id: {category['responsible_department_id']}")
-
-    # Bucket A (RAG Precedents) + Bucket B (Duplicate Active Tickets) + SLA
-    precedents = db.find_precedents(intake.normalized_english, category["category_id"], top_k=3)
-    dup_match = db.find_duplicate_candidate(
-        intake.normalized_english,
-        category["category_id"],
-        intake.broad_location_taluka,
-        intake.broad_location_locality,
-    )
-    sla_stats = db.compute_sla_stats(
-        category["category_id"], department["department_id"], int(category["sla_days"])
-    )
-    recurrence = db.count_recent_recurrence(
-        category["category_id"],
-        intake.broad_location_locality or intake.broad_location_taluka,
-    )
-    sla_risk = assess_sla_risk(category, sla_stats, recurrence)
-    priority = compute_holistic_priority(
-        category["default_priority"], dec.urgency, dec.affected_scope
-    )
-
-    # Policy Gate (Deterministic Python)
-    decision_label, reasons, policy_note = evaluate_policy_gate(
-        category,
-        dec,
-        precedents,
-        conf_threshold=settings.confidence_threshold,
-        top2_prob_floor=settings.top2_sensitive_floor,
-    )
-    post_ms = (time.perf_counter() - t_post0) * 1000.0
-
-    masked = scrub_pii(intake.normalized_english)
-    if category["identity_hiding"] or dec.contains_pii:
-        masked = scrub_pii(masked)
-
-    resolution_text = None
-    if decision_label == "AUTO_RESOLVED":
-        cat_match = next(
-            (p for p in precedents if p["category_id"] == category["category_id"] and p.get("resolution_text")),
-            None,
-        )
-        base_res = (
-            cat_match["resolution_text"]
-            if cat_match
-            else f"Service request logged in {department['department_name']}."
-        )
-        resolution_text = base_res if policy_note in base_res else f"{base_res} ({policy_note})"
-
-    total_ai_ms = intake.latency_ms + dec.latency_ms + post_ms
-    grievance_id = db.next_grievance_id()
-
-    t_db0 = time.perf_counter()
-    saved = db.save_ticket_bundle(
-        grievance_id=grievance_id,
+    out = process_confirmed_grievance(
+        db=db,
+        decision_engine=decision_engine,
+        settings=settings,
+        tracer=tracer,
         raw_text=intake.raw_text,
-        normalized_text=intake.normalized_english,
-        masked_text=masked,
+        normalized_english=intake.normalized_english,
         language=intake.language,
-        intake_channel="TERMINAL_CLI" if use_intake else "TERMINAL_DIRECT",
-        category=category,
-        department=department,
         taluka=intake.broad_location_taluka,
         locality=intake.broad_location_locality,
-        decision=decision_label,
-        priority=priority,
-        urgency=dec.urgency,
-        affected_scope=dec.affected_scope,
-        sentiment=dec.sentiment,
-        confidence=dec.confidence,
-        ai_summary=f"[AI-Assisted Estimate] {intake.ai_summary}",
-        policy_reasons=reasons,
-        precedent_ids=[p["grievance_id"] for p in precedents],
-        duplicate_match=dup_match,
-        sla_risk_tier=sla_risk.risk_tier,
-        sla_risk_reason=sla_risk.reason,
-        sla_alert=sla_risk.alert,
-        resolution_text=resolution_text,
-        audit_reasoning=(
-            f"Decision={decision_label}; Category={category['category_id']} ({dec.confidence:.2f}); "
-            f"Top2={[f'{c.category_id}:{c.prob:.2f}' for c in dec.top2_candidates]}; "
-            f"Precedents={[p['grievance_id'] for p in precedents]}; Reasons={reasons}"
-        ),
-        total_latency_ms=total_ai_ms,
-        model_name=dec.model,
+        ai_summary=intake.ai_summary,
+        intake_model=intake.model,
+        intake_ms=intake.latency_ms,
+        intake_channel="TERMINAL_CLI" if use_intake else "TERMINAL_DIRECT",
     )
-    db_ms = (time.perf_counter() - t_db0) * 1000.0
-    total_ms = total_ai_ms + db_ms
-
-    return {
-        "saved": saved,
-        "intake": intake,
-        "decision": dec,
-        "category": category,
-        "department": department,
-        "precedents": precedents,
-        "duplicate": dup_match,
-        "sla": sla_risk,
-        "priority": priority,
-        "decision_label": decision_label,
-        "reasons": reasons,
-        "resolution_text": resolution_text,
-        "masked_text": masked,
-        "timings": {
-            "intake_ms": round(intake.latency_ms, 2),
-            "decision1_ms": round(dec.latency_ms, 2),
-            "post_ms": round(post_ms, 2),
-            "db_ms": round(db_ms, 2),
-            "total_ms": round(total_ms, 2),
-        },
-    }
+    out["intake"] = intake
+    return out
 
 
 def render_result(res: dict[str, Any]) -> None:
@@ -256,6 +138,8 @@ def render_result(res: dict[str, Any]) -> None:
 
     out = Table(show_header=False, box=None, padding=(0, 1))
     out.add_row("[bold]Ticket ID:[/]", f"{saved['grievance_id']}  |  Status: [bold {color}]{saved['status']} ({res['decision_label']})[/]")
+    if saved.get("access_token"):
+        out.add_row("[bold]Access Token:[/]", saved["access_token"])
     out.add_row("[bold]Category -> Dept:[/]", f"{cat['category_id']} ({cat['subcategory']}) -> {dept['department_id']} ({dept['department_name']})")
     out.add_row("[bold]Top-2 Probs:[/]", top2_str)
     out.add_row("[bold]Signals:[/]", f"Priority={res['priority']} | Urgency={dec.urgency} | Sentiment={dec.sentiment} | Scope={dec.affected_scope}")
@@ -266,10 +150,12 @@ def render_result(res: dict[str, Any]) -> None:
     out.add_row("[bold]Duplicate Match:[/]", dup_str)
     out.add_row("[bold]SLA Risk:[/]", f"{sla.risk_tier} (alert={sla.alert}) — {sla.reason}")
     out.add_row("[bold]Mock Webhook:[/]", f"{saved['work_order_id']} -> {saved['mock_webhook_id']}")
+    if saved.get("langfuse_trace_url"):
+        out.add_row("[bold]Langfuse Trace:[/]", saved["langfuse_trace_url"])
     if cat["identity_hiding"]:
         out.add_row("[bold]Masked Text:[/]", res["masked_text"])
     if res["resolution_text"]:
-        out.add_row("[bold green]Auto-Reply:[/]", res["resolution_text"])
+        out.add_row("[bold green]Dispatch Note:[/]", res["resolution_text"])
 
     console.print(Panel(out, title=f"Pipeline Result · {saved['grievance_id']}", border_style=color))
 
@@ -292,6 +178,7 @@ def run_benchmark(
     decision_engine: DecisionEngine,
     settings: Settings,
     use_intake: bool = True,
+    tracer: TraceRecorder | None = None,
 ) -> None:
     console.print("\n[bold cyan]Running latency benchmark across 4 scenarios...[/]\n")
     summary = Table(title=f"System One Benchmark · {decision_engine.MODEL_NAME}")
@@ -314,6 +201,7 @@ def run_benchmark(
             raw_text=text,
             use_intake=use_intake,
             interactive_confirm=False,
+            tracer=tracer,
         )
         assert res is not None
         t = res["timings"]
@@ -420,7 +308,12 @@ def main() -> None:
         settings = replace(settings, laya_preload=True)
 
     t0 = time.perf_counter()
-    db = GrievanceDB(settings.db_path)
+    embedder = (
+        EmbeddingProvider()
+        if args.check
+        else EmbeddingProvider(gemini_api_key=settings.gemini_api_key, model=settings.embedding_model)
+    )
+    db = GrievanceDB(settings.db_path, embedder=embedder)
     try:
         seeded = db.seed_from_csvs(settings.csv_dir, force=args.reseed)
     except FileNotFoundError as exc:
@@ -459,6 +352,8 @@ def main() -> None:
         db.close()
         return
 
+    db.ensure_embeddings()
+
     need_xkiro = not (args.direct or args.no_intake)
     missing = settings.missing_keys(require_xkiro=need_xkiro)
     if missing:
@@ -473,6 +368,7 @@ def main() -> None:
     categories = db.get_categories()
     intake_client = XKiroIntake(settings) if settings.xkiro_api_key else None
     decision_engine = build_decision_engine(settings, categories)
+    tracer = TraceRecorder(settings)
 
     try:
         if args.direct:
@@ -484,13 +380,14 @@ def main() -> None:
                 raw_text=args.direct,
                 use_intake=False,
                 interactive_confirm=False,
+                tracer=tracer,
             )
             if res:
                 render_result(res)
             return
 
         if args.bench:
-            run_benchmark(db, intake_client, decision_engine, settings, use_intake=not args.no_intake)
+            run_benchmark(db, intake_client, decision_engine, settings, use_intake=not args.no_intake, tracer=tracer)
             return
 
         console.print(
@@ -520,7 +417,7 @@ def main() -> None:
                 console.print(f"[green]Reseeded SQLite:[/] {info}")
                 continue
             if raw == "/bench":
-                run_benchmark(db, intake_client, decision_engine, settings, use_intake=True)
+                run_benchmark(db, intake_client, decision_engine, settings, use_intake=True, tracer=tracer)
                 continue
             if raw.startswith("/direct "):
                 res = run_pipeline(
@@ -531,6 +428,7 @@ def main() -> None:
                     raw_text=raw[len("/direct "):].strip(),
                     use_intake=False,
                     interactive_confirm=False,
+                    tracer=tracer,
                 )
                 if res:
                     render_result(res)
@@ -544,6 +442,7 @@ def main() -> None:
                 raw_text=raw,
                 use_intake=intake_client is not None,
                 interactive_confirm=True,
+                tracer=tracer,
             )
             if res:
                 render_result(res)

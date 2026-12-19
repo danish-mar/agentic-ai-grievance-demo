@@ -1,0 +1,478 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+from types import MappingProxyType
+
+from langfuse.types import MaskOtelSpansParams, OtelSpanData, OtelSpanIdentifier
+
+from demo_zero.config import Settings
+from demo_zero.db import GrievanceDB, SLAStats
+from demo_zero.decision import CandidateScore, DecisionResult
+from demo_zero.intake import XKiroIntake
+from demo_zero.observability import extract_trace_id, mask_otel_spans, mask_value
+from demo_zero.pipeline import process_confirmed_grievance
+from demo_zero.policy import assess_sla_risk, evaluate_policy_gate, screen_sensitive_terms, scrub_pii
+from demo_zero.web import create_app
+
+
+def _test_settings(tmp_path: Path) -> Settings:
+    base = Settings.from_env()
+    return replace(
+        base,
+        xkiro_api_key="",
+        gemini_api_key="",
+        decision_backend="gemini",
+        langfuse_public_key="",
+        langfuse_secret_key="",
+        officer_api_token="test-officer-secret",
+        db_path=tmp_path / "test_demo.db",
+        confidence_threshold=0.80,
+        top2_sensitive_floor=0.15,
+        rag_sim_floor=0.72,
+        grounding_floor=0.55,
+        pii_prob_floor=0.55,
+        missing_info_threshold=0.55,
+        sla_open_load_floor=2.0,
+    )
+
+
+def _decision(
+    *,
+    category_id: str,
+    confidence: float = 0.95,
+    top2: list[CandidateScore] | None = None,
+    urgency: str = "MEDIUM",
+    sentiment: str = "CALM",
+    scope: str = "INDIVIDUAL",
+    missing_prob: float = 0.05,
+    pii_prob: float = 0.05,
+) -> DecisionResult:
+    return DecisionResult(
+        category_id=category_id,
+        confidence=confidence,
+        top2_candidates=top2
+        or [CandidateScore(category_id=category_id, prob=confidence, sensitive=False)],
+        all_probabilities={category_id: confidence},
+        urgency=urgency,
+        urgency_confidence=0.95,
+        sentiment=sentiment,
+        affected_scope=scope,
+        missing_critical_info=missing_prob >= 0.55,
+        missing_info_prob=missing_prob,
+        contains_pii=pii_prob >= 0.55,
+        contains_pii_prob=pii_prob,
+        model="stub-system-one",
+        latency_ms=12.3,
+        input_tokens=100,
+    )
+
+
+def _grounding(category_id: str, sim: float = 0.78) -> list[dict]:
+    return [
+        {
+            "grievance_id": "GRV-00010",
+            "category_id": category_id,
+            "sensitive": 0,
+            "similarity": sim,
+            "resolution_text": "Verified service ticket processed by department desk.",
+        }
+    ]
+
+
+def test_csv_seed_integrity(tmp_path: Path) -> None:
+    s = _test_settings(tmp_path)
+    db = GrievanceDB(s.db_path)
+    try:
+        seeded = db.seed_from_csvs(s.csv_dir)
+        assert seeded["categories"] == 30
+        assert seeded["departments"] == 20
+        assert seeded["history"] == 800
+    finally:
+        db.close()
+
+
+def test_pii_scrubbing_and_trace_masking() -> None:
+    raw = (
+        "My name is Ayaka Kamisato, phone 9876543210, email ayaka@example.com, "
+        "Aadhaar 1234 5678 9012, Flat No. B-402, car MH-26-AB-1234 near Nanded."
+    )
+    cleaned = scrub_pii(raw)
+    assert "Ayaka" not in cleaned
+    assert "9876543210" not in cleaned
+    assert "ayaka@example.com" not in cleaned
+    assert "1234 5678 9012" not in cleaned
+    assert "B-402" not in cleaned
+    assert "MH-26-AB-1234" not in cleaned
+
+    dev_raw = "माझे नाव प्रिया कुलकर्णी आहे, मोबाईल 9876543211."
+    dev_cleaned = scrub_pii(dev_raw)
+    assert "प्रिया" not in dev_cleaned
+    assert "9876543211" not in dev_cleaned
+
+    masked_obj = mask_value(
+        {
+            "text": raw,
+            "nested": [raw],
+            "api_key": "secret-123",
+            "access_token": "tok-xyz",
+            "x-officer-token": "off-xyz",
+        }
+    )
+    assert "9876543210" not in masked_obj["text"]
+    assert "ayaka@example.com" not in masked_obj["nested"][0]
+    assert masked_obj["api_key"] == "[REDACTED_SECRET]"
+    assert masked_obj["access_token"] == "[REDACTED_SECRET]"
+    assert masked_obj["x-officer-token"] == "[REDACTED_SECRET]"
+
+    span_id = OtelSpanIdentifier(trace_id="0" * 32, span_id="1" * 16)
+    span_data = OtelSpanData(
+        trace_id="0" * 32,
+        span_id="1" * 16,
+        parent_span_id=None,
+        name="grievance_pipeline",
+        instrumentation_scope_name="langfuse-sdk",
+        instrumentation_scope_version="5.3.0",
+        attributes=MappingProxyType(
+            {"input": raw, "authorization": "Bearer xyz", "access_token": "tok-secret"}
+        ),
+        resource_attributes=MappingProxyType({}),
+    )
+    res = mask_otel_spans(params=MaskOtelSpansParams(spans=MappingProxyType({span_id: span_data})))
+    patch = res.span_patches[span_id]
+    assert patch is not None
+    assert "9876543210" not in patch.set_attributes["input"]
+    assert "MH-26-AB-1234" not in patch.set_attributes["input"]
+    assert "authorization" in patch.delete_attributes
+    assert "access_token" in patch.delete_attributes
+    assert extract_trace_id("https://cloud.langfuse.com/project/p1/traces/" + ("a" * 32)) == "a" * 32
+
+
+def test_xkiro_scrubs_pii_before_remote_call(tmp_path: Path) -> None:
+    s = replace(_test_settings(tmp_path), xkiro_api_key="sk-test", xkiro_model="stub-model")
+    intake = XKiroIntake(s)
+    captured: list[str] = []
+
+    class FakeMsg:
+        content = '{"normalized_english": "Sparking wire near school.", "language": "en", "broad_location_taluka": "Nanded", "broad_location_locality": "School", "summary": "Sparking wire", "missing_details": []}'
+
+    class FakeChoice:
+        message = FakeMsg()
+
+    class FakeResp:
+        choices = [FakeChoice()]
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured.append(kwargs["messages"][1]["content"])
+            return FakeResp()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        chat = FakeChat()
+
+    intake.client = FakeClient()
+    res = intake.parse("My name is Ayaka, phone 9876543210. Sparking wire near school.")
+    assert len(captured) == 1
+    assert "9876543210" not in captured[0]
+    assert "Ayaka" not in captured[0]
+    assert res.pii_scrubbed_upstream is True
+
+
+def test_sensitive_recall_100_percent_across_master(tmp_path: Path) -> None:
+    s = _test_settings(tmp_path)
+    db = GrievanceDB(s.db_path)
+    try:
+        db.seed_from_csvs(s.csv_dir)
+        cats = db.get_categories()
+        sensitive_cats = [c for c in cats if bool(c["sensitive"])]
+        assert len(sensitive_cats) >= 5
+        for cat in sensitive_cats:
+            dec = _decision(category_id=cat["category_id"], confidence=0.99)
+            label, reasons, _ = evaluate_policy_gate(cat, dec, _grounding(cat["category_id"]))
+            assert label == "HUMAN_REVIEW", f"Sensitive category {cat['category_id']} leaked to auto-resolve!"
+            assert any(r.startswith("SENSITIVE_FLAG:") for r in reasons)
+    finally:
+        db.close()
+
+
+def test_policy_gate_guards_and_fail_closed_checks(tmp_path: Path) -> None:
+    s = _test_settings(tmp_path)
+    db = GrievanceDB(s.db_path)
+    try:
+        db.seed_from_csvs(s.csv_dir)
+        routine_cat = db.get_category("C013")
+        assert routine_cat is not None
+
+        # Routine high confidence WITH matching-category grounding passes
+        label, reasons, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id="C013", confidence=0.92),
+            _grounding("C013", sim=0.75),
+        )
+        assert label == "AUTO_RESOLVED"
+        assert reasons[0].startswith("ROUTINE_PASS:")
+
+        # Missing grounding precedent forces HUMAN_REVIEW (fail-closed)
+        label, reasons, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id="C013", confidence=0.95),
+            [],
+        )
+        assert label == "HUMAN_REVIEW"
+        assert any("NO_GROUNDING_PRECEDENT" in r for r in reasons)
+
+        # CRITICAL urgency or LOCALITY_OR_CAMPUS scope forces HUMAN_REVIEW
+        label, reasons, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id="C013", confidence=0.95, urgency="CRITICAL"),
+            _grounding("C013"),
+        )
+        assert label == "HUMAN_REVIEW"
+        assert any("CRITICAL_OR_WIDE_SCOPE" in r for r in reasons)
+
+        label, reasons, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id="C013", confidence=0.95, scope="LOCALITY_OR_CAMPUS"),
+            _grounding("C013"),
+        )
+        assert label == "HUMAN_REVIEW"
+        assert any("CRITICAL_OR_WIDE_SCOPE" in r for r in reasons)
+
+        # Independent multilingual sensitive term screen escalates even on routine class
+        assert screen_sensitive_terms("Office clerk asked for laach / लाच")
+        label, reasons, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id="C013", confidence=0.95),
+            _grounding("C013"),
+            has_sensitive_term_hit=True,
+        )
+        assert label == "HUMAN_REVIEW"
+        assert any("MULTILINGUAL_TERM_SCREEN" in r for r in reasons)
+
+        # High PII probability forces HUMAN_REVIEW
+        label, reasons, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id="C013", confidence=0.95, pii_prob=0.80),
+            _grounding("C013"),
+        )
+        assert label == "HUMAN_REVIEW"
+        assert any("PII_REVIEW_GUARD" in r for r in reasons)
+
+        # Runner-up sensitive neighbor >= 0.15 forces HUMAN_REVIEW
+        dec_neighbor = _decision(
+            category_id="C009",
+            confidence=0.84,
+            top2=[
+                CandidateScore("C009", 0.84, False),
+                CandidateScore("C010", 0.16, True),
+            ],
+        )
+        label, reasons, _ = evaluate_policy_gate(db.get_category("C009"), dec_neighbor, _grounding("C009"))
+        assert label == "HUMAN_REVIEW"
+        assert any("SENSITIVE_NEIGHBOR_GUARD" in r for r in reasons)
+
+        # Cross-category RAG sensitive precedent >= 0.72 forces HUMAN_REVIEW
+        label, reasons, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id="C013", confidence=0.95),
+            [{"grievance_id": "GRV-00110", "category_id": "C010", "sensitive": 1, "similarity": 0.76}],
+            rag_sim_floor=0.72,
+        )
+        assert label == "HUMAN_REVIEW"
+        assert any("RAG_SENSITIVE_GUARD" in r for r in reasons)
+
+        # Backlog-aware SLA high-load trigger
+        sla_out = assess_sla_risk(
+            routine_cat,
+            SLAStats(tier="CATEGORY", sample_size=15, breach_rate=0.20, p75_days=5.0, overdue_open_count=4, open_load_ratio=2.5),
+            recurrence_count=0,
+            open_load_floor=2.0,
+        )
+        assert sla_out.risk_tier == "HIGH"
+        assert sla_out.alert is True
+        assert "open_load=2.50x" in sla_out.reason
+    finally:
+        db.close()
+
+
+def test_rag_cross_category_and_dispute_and_group_fanout(tmp_path: Path) -> None:
+    s = replace(_test_settings(tmp_path), grounding_floor=0.10)
+    db = GrievanceDB(s.db_path)
+    try:
+        db.seed_from_csvs(s.csv_dir)
+        precs = db.find_precedents("exposed wire sparking near school", category_id="C028", top_k=3)
+        assert any(p["category_id"] == "C010" and p["sensitive"] == 1 for p in precs)
+
+        class StubEngine:
+            MODEL_NAME = "stub-system-one"
+
+            def evaluate(self, complaint_input: str) -> DecisionResult:
+                if "certificate" in complaint_input.lower():
+                    return _decision(category_id="C013", confidence=0.95)
+                return _decision(category_id="C008", confidence=0.95, urgency="HIGH", scope="STREET_OR_BUILDING")
+
+        # 1. Routine auto-dispatch -> Pending Citizen Confirmation (NOT Resolved) -> Confirm/Dispute
+        out1 = process_confirmed_grievance(
+            db=db,
+            decision_engine=StubEngine(),
+            settings=s,
+            raw_text="My caste certificate is pending in Vazirabad.",
+            normalized_english="My caste certificate is pending in Vazirabad.",
+            language="en",
+            taluka="Nanded",
+            locality="Vazirabad",
+            ai_summary="Certificate delay",
+            intake_model="direct",
+            intake_ms=0.0,
+            intake_channel="TEST",
+        )
+        if out1["decision_label"] == "AUTO_RESOLVED":
+            assert out1["saved"]["status"] == "Pending Citizen Confirmation"
+            assert "dispatched" in (out1["resolution_text"] or "").lower()
+        assert out1["saved"].get("access_token")
+        assert db.verify_ticket_token(out1["saved"]["grievance_id"], out1["saved"]["access_token"]) is True
+        assert db.verify_ticket_token(out1["saved"]["grievance_id"], "wrong-token") is False
+
+        disputed = db.dispute_grievance(out1["saved"]["grievance_id"], reason="Still pending")
+        assert disputed is not None
+        assert disputed["status"] == "In Progress"
+        assert disputed["review_queue"] == "HUMAN_REVIEW"
+        assert disputed["disputed"] == 1
+        assert "access_token_hash" not in disputed
+
+        # 2. Duplicate grouping + Approve fan-out notifications
+        d1 = process_confirmed_grievance(
+            db=db,
+            decision_engine=StubEngine(),
+            settings=s,
+            raw_text="Drain blocked on Station Road Bhokar.",
+            normalized_english="Drain blocked on Station Road Bhokar.",
+            language="en",
+            taluka="Bhokar",
+            locality="Station Road Bhokar",
+            ai_summary="Blocked drain",
+            intake_model="direct",
+            intake_ms=0.0,
+            intake_channel="TEST",
+        )
+        db.dispute_grievance(d1["saved"]["grievance_id"], reason="Still blocked")
+        d2 = process_confirmed_grievance(
+            db=db,
+            decision_engine=StubEngine(),
+            settings=s,
+            raw_text="Drainage overflowing near Station Road Bhokar.",
+            normalized_english="Drainage overflowing near Station Road Bhokar.",
+            language="en",
+            taluka="Bhokar",
+            locality="Station Road Bhokar",
+            ai_summary="Overflowing drain",
+            intake_model="direct",
+            intake_ms=0.0,
+            intake_channel="TEST",
+        )
+        assert d2["duplicate"] is not None
+        grp_id = d2["saved"]["group_id"]
+        assert grp_id is not None
+
+        res_grp = db.update_group_status(grp_id, "APPROVE")
+        assert res_grp == {"group_id": grp_id, "status": "APPROVED"}
+        db.officer_update_status(d2["saved"]["grievance_id"], "Resolved", "Drain cleared.")
+
+        t1 = db.get_grievance(d1["saved"]["grievance_id"])
+        t2 = db.get_grievance(d2["saved"]["grievance_id"])
+        assert t1 is not None and any("Group" in n["message"] for n in t1["notifications"])
+        assert t2 is not None and any("Group" in n["message"] for n in t2["notifications"])
+
+        # Backlog-aware SLA stats check
+        sla_stats = db.compute_sla_stats("C008", "D003", 2)
+        assert sla_stats.overdue_open_count >= 0
+        assert sla_stats.open_load_ratio >= 0.0
+    finally:
+        db.close()
+
+
+def test_web_ui_endpoints_and_auth(tmp_path: Path) -> None:
+    s = _test_settings(tmp_path)
+    officer_hdr = {"X-Officer-Token": s.officer_api_token}
+
+    class StubEngine:
+        MODEL_NAME = "stub-system-one"
+
+        def evaluate(self, complaint_input: str) -> DecisionResult:
+            return _decision(category_id="C013", confidence=0.96)
+
+    app = create_app(settings=s, decision_engine_override=StubEngine())
+    client = app.test_client()
+
+    assert client.get("/").status_code == 200
+    meta = client.get("/api/meta").get_json()
+    assert meta["seeded"]["categories"] == 30
+    assert meta["officer_auth_required"] is True
+    assert client.get("/api/categories").status_code == 200
+    assert client.get("/api/departments").status_code == 200
+
+    # Officer endpoints reject unauthenticated requests
+    assert client.get("/api/queue").status_code == 401
+    assert client.get("/api/grievances").status_code == 401
+    assert client.get("/api/grievances/history").status_code == 401
+    assert client.get("/api/audits").status_code == 401
+    assert client.get("/api/audit-logs").status_code == 401
+
+    draft = client.post("/api/intake/draft", json={"text": "Caste certificate delay in Vazirabad", "use_intake": False})
+    assert draft.status_code == 200
+    d_json = draft.get_json()
+
+    created = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": d_json["raw_text"],
+            "normalized_english": d_json["normalized_english"],
+            "language": "en",
+            "broad_location_taluka": "Nanded",
+            "broad_location_locality": "Vazirabad",
+            "ai_summary": d_json["ai_summary"],
+        },
+    )
+    assert created.status_code == 201
+    c_json = created.get_json()
+    assert "langfuse_trace_url" in c_json
+    gid = c_json["grievance_id"]
+    tok = c_json["access_token"]
+    assert tok
+
+    # Citizen endpoint requires ticket token (or officer for read)
+    assert client.get(f"/api/grievances/{gid}").status_code == 401
+    assert client.get(f"/api/grievances/{gid}", headers={"X-Ticket-Token": "bad"}).status_code == 401
+    assert client.get(f"/api/grievances/{gid}", headers={"X-Ticket-Token": tok}).status_code == 200
+    assert client.get(f"/api/grievances/{gid}", headers=officer_hdr).status_code == 200
+
+    # Confirm/dispute require citizen token
+    assert client.post(f"/api/grievances/{gid}/dispute", json={"reason": "Not fixed"}).status_code == 401
+    dispute = client.post(
+        f"/api/grievances/{gid}/dispute",
+        headers={"X-Ticket-Token": tok},
+        json={"reason": "Not fixed"},
+    )
+    assert dispute.status_code == 200
+    assert dispute.get_json()["disputed"] == 1
+
+    # Officer endpoints work with X-Officer-Token
+    assert client.get("/api/queue", headers=officer_hdr).status_code == 200
+    assert client.get("/api/grievances/history?limit=5", headers=officer_hdr).status_code == 200
+    assert client.get("/api/audit-logs?limit=5", headers=officer_hdr).status_code == 200
+    assigned = client.patch(
+        f"/api/grievances/{gid}/assign",
+        headers=officer_hdr,
+        json={"department_id": "D006", "assignee": "Senior Clerk"},
+    )
+    assert assigned.status_code == 200
+    assert assigned.get_json()["assignee"] == "Senior Clerk"
+    wo = client.post(
+        "/api/work-orders",
+        headers=officer_hdr,
+        json={"grievance_id": gid, "department_id": "D006", "event_type": "ESCALATION"},
+    )
+    assert wo.status_code == 201

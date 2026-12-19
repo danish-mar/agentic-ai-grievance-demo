@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hmac
 import os
+import secrets
 import statistics
 import threading
 import time
@@ -12,28 +14,61 @@ from .cli import BENCH_CASES, build_direct_intake
 from .config import Settings
 from .db import GrievanceDB
 from .decision import DecisionEngine, build_decision_engine
+from .embeddings import EmbeddingProvider
 from .intake import XKiroIntake
-from .policy import (
-    assess_sla_risk,
-    compute_holistic_priority,
-    evaluate_policy_gate,
-    scrub_pii,
-)
+from .observability import TraceRecorder
+from .pipeline import process_confirmed_grievance
 
 
-def create_app() -> Flask:
+def create_app(settings: Settings | None = None, decision_engine_override: DecisionEngine | None = None) -> Flask:
     app = Flask(__name__, template_folder="templates")
-    settings = Settings.from_env()
-    db = GrievanceDB(settings.db_path)
+    settings = settings or Settings.from_env()
+    embedder = EmbeddingProvider(gemini_api_key=settings.gemini_api_key, model=settings.embedding_model)
+    db = GrievanceDB(settings.db_path, embedder=embedder)
     seeded = db.seed_from_csvs(settings.csv_dir)
+    db.ensure_embeddings()
     categories = db.get_categories()
     known_areas = db.get_known_localities()
     lock = threading.Lock()
+    tracer = TraceRecorder(settings)
+    officer_token = settings.officer_api_token or secrets.token_urlsafe(16)
+    if not settings.officer_api_token:
+        print(f"[auth] Generated OFFICER_API_TOKEN for this session: {officer_token}", flush=True)
+
+    def _is_officer() -> bool:
+        provided = (request.headers.get("X-Officer-Token") or "").strip()
+        return bool(provided) and hmac.compare_digest(provided, officer_token)
+
+    def _require_officer():
+        if not _is_officer():
+            return jsonify({"error": "Valid X-Officer-Token header required."}), 401
+        return None
+
+    def _ticket_token_from_req() -> str:
+        return (
+            request.headers.get("X-Ticket-Token")
+            or request.args.get("token")
+            or ""
+        ).strip()
+
+    def _require_ticket_or_officer(grievance_id: str, *, allow_officer: bool = True):
+        if allow_officer and _is_officer():
+            return None
+        tok = _ticket_token_from_req()
+        with lock:
+            ok = db.verify_ticket_token(grievance_id, tok)
+        if not ok:
+            return jsonify({"error": "Valid X-Ticket-Token (or ?token=) required for this ticket."}), 401
+        return None
 
     intake_client: XKiroIntake | None = XKiroIntake(settings) if settings.xkiro_api_key else None
+    if intake_client is not None:
+        threading.Thread(target=intake_client.warmup, daemon=True).start()
     missing_gemini = settings.missing_keys(require_xkiro=False)
     decision_engine: DecisionEngine | None = (
-        None if missing_gemini else build_decision_engine(settings, categories)
+        decision_engine_override
+        if decision_engine_override is not None
+        else (None if missing_gemini else build_decision_engine(settings, categories))
     )
 
     def _process_confirmed(
@@ -51,112 +86,37 @@ def create_app() -> Flask:
         if decision_engine is None:
             raise RuntimeError("GEMINI_API_KEY is missing in .env for gemini-decision-1.")
 
-        decision_input = normalized_english
-        if raw_text and raw_text.lower() != normalized_english.lower():
-            decision_input = f"{normalized_english}\nOriginal user message (for tone/mood): {raw_text}"
-        area_parts = [p for p in (locality, taluka) if p and p.lower() not in decision_input.lower()]
-        if area_parts:
-            decision_input = f"{decision_input}\nLocation: {', '.join(area_parts)}"
-
-        dec = decision_engine.evaluate(decision_input)
-        if scrub_pii(raw_text) != raw_text and not dec.contains_pii:
-            dec.contains_pii = True
-            dec.contains_pii_prob = max(dec.contains_pii_prob, 0.90)
-
-        t_post0 = time.perf_counter()
+        out = process_confirmed_grievance(
+            db=db,
+            decision_engine=decision_engine,
+            settings=settings,
+            tracer=tracer,
+            db_lock=lock,
+            raw_text=raw_text,
+            normalized_english=normalized_english,
+            language=language,
+            taluka=taluka,
+            locality=locality,
+            ai_summary=ai_summary,
+            intake_model=intake_model,
+            intake_ms=intake_ms,
+            intake_channel=intake_channel,
+        )
+        saved = out["saved"]
+        dec = out["decision"]
+        category = out["category"]
+        department = out["department"]
+        sla_risk = out["sla"]
+        dup_match = out["duplicate"]
         with lock:
-            category = db.get_category(dec.category_id)
-            if not category:
-                raise RuntimeError(f"Unknown category_id: {dec.category_id}")
-            department = db.get_department(category["responsible_department_id"])
-            if not department:
-                raise RuntimeError(f"Unknown department_id: {category['responsible_department_id']}")
-
-            precedents = db.find_precedents(normalized_english, category["category_id"], top_k=3)
-            dup_match = db.find_duplicate_candidate(
-                normalized_english, category["category_id"], taluka, locality
-            )
-            sla_stats = db.compute_sla_stats(
-                category["category_id"], department["department_id"], int(category["sla_days"])
-            )
-            recurrence = db.count_recent_recurrence(category["category_id"], locality or taluka)
-            sla_risk = assess_sla_risk(category, sla_stats, recurrence)
-            priority = compute_holistic_priority(
-                category["default_priority"], dec.urgency, dec.affected_scope
-            )
-            decision_label, reasons, policy_note = evaluate_policy_gate(
-                category,
-                dec,
-                precedents,
-                conf_threshold=settings.confidence_threshold,
-                top2_prob_floor=settings.top2_sensitive_floor,
-            )
-            post_ms = (time.perf_counter() - t_post0) * 1000.0
-
-            masked = scrub_pii(normalized_english)
-            if category["identity_hiding"] or dec.contains_pii:
-                masked = scrub_pii(masked)
-
-            resolution_text = None
-            if decision_label == "AUTO_RESOLVED":
-                cat_match = next(
-                    (
-                        p
-                        for p in precedents
-                        if p["category_id"] == category["category_id"] and p.get("resolution_text")
-                    ),
-                    None,
-                )
-                base_res = (
-                    cat_match["resolution_text"]
-                    if cat_match
-                    else f"Service request logged in {department['department_name']}."
-                )
-                resolution_text = base_res if policy_note in base_res else f"{base_res} ({policy_note})"
-
-            total_ai_ms = intake_ms + dec.latency_ms + post_ms
-            grievance_id = db.next_grievance_id()
-
-            t_db0 = time.perf_counter()
-            saved = db.save_ticket_bundle(
-                grievance_id=grievance_id,
-                raw_text=raw_text,
-                normalized_text=normalized_english,
-                masked_text=masked,
-                language=language,
-                intake_channel=intake_channel,
-                category=category,
-                department=department,
-                taluka=taluka,
-                locality=locality,
-                decision=decision_label,
-                priority=priority,
-                urgency=dec.urgency,
-                affected_scope=dec.affected_scope,
-                sentiment=dec.sentiment,
-                confidence=dec.confidence,
-                ai_summary=f"[AI-Assisted Estimate] {ai_summary}",
-                policy_reasons=reasons,
-                precedent_ids=[p["grievance_id"] for p in precedents],
-                duplicate_match=dup_match,
-                sla_risk_tier=sla_risk.risk_tier,
-                sla_risk_reason=sla_risk.reason,
-                sla_alert=sla_risk.alert,
-                resolution_text=resolution_text,
-                audit_reasoning=(
-                    f"Decision={decision_label}; Category={category['category_id']} ({dec.confidence:.2f}); "
-                    f"Top2={[f'{c.category_id}:{c.prob:.2f}' for c in dec.top2_candidates]}; "
-                    f"Precedents={[p['grievance_id'] for p in precedents]}; Reasons={reasons}"
-                ),
-                total_latency_ms=total_ai_ms,
-                model_name=dec.model,
-            )
-            db_ms = (time.perf_counter() - t_db0) * 1000.0
+            g_row = db.get_grievance(saved["grievance_id"])
+            audit_logs = g_row["audit_logs"] if g_row else []
 
         return {
             "grievance_id": saved["grievance_id"],
+            "access_token": saved.get("access_token"),
             "status": saved["status"],
-            "decision": decision_label,
+            "decision": out["decision_label"],
             "category": {
                 "category_id": category["category_id"],
                 "category": category["category"],
@@ -172,7 +132,7 @@ def create_app() -> Flask:
             },
             "signals": {
                 "confidence": round(dec.confidence, 4),
-                "priority": priority,
+                "priority": out["priority"],
                 "urgency": dec.urgency,
                 "sentiment": dec.sentiment,
                 "affected_scope": dec.affected_scope,
@@ -183,8 +143,8 @@ def create_app() -> Flask:
                     for c in dec.top2_candidates
                 ],
             },
-            "policy_reasons": reasons,
-            "precedents": precedents,
+            "policy_reasons": out["reasons"],
+            "precedents": out["precedents"],
             "duplicate": {
                 "matched_id": dup_match["grievance_id"],
                 "group_id": saved["group_id"],
@@ -202,20 +162,12 @@ def create_app() -> Flask:
                 "work_order_id": saved["work_order_id"],
                 "mock_webhook_id": saved["mock_webhook_id"],
             },
-            "masked_text": masked,
+            "masked_text": out["masked_text"],
             "ai_summary": f"[AI-Assisted Estimate] {ai_summary}",
-            "audit_logs": db.get_grievance(saved["grievance_id"])["audit_logs"],
-            "resolution_text": resolution_text,
-            "timings": {
-                "intake_ms": round(intake_ms, 2),
-                "intake_model": intake_model,
-                "decision1_ms": round(dec.latency_ms, 2),
-                "decision_model": dec.model,
-                "input_tokens": dec.input_tokens,
-                "post_ms": round(post_ms, 2),
-                "db_ms": round(db_ms, 2),
-                "total_ms": round(total_ai_ms + db_ms, 2),
-            },
+            "audit_logs": audit_logs,
+            "langfuse_trace_url": out["langfuse_trace_url"],
+            "resolution_text": out["resolution_text"],
+            "timings": out["timings"],
         }
 
     @app.get("/")
@@ -233,22 +185,53 @@ def create_app() -> Flask:
                 "decision_backend": decision_engine.MODEL_NAME if decision_engine else "missing GEMINI_API_KEY",
                 "has_xkiro": intake_client is not None,
                 "has_gemini": decision_engine is not None,
+                "has_langfuse": tracer.enabled,
+                "embedding_backend": db.embedder.model_name,
+                "embedding_error": db.embedder.last_error,
+                "officer_auth_required": True,
                 "top_breaches": breaches,
             }
         )
 
-    @app.post("/api/intake")
-    def api_intake():
-        body = request.get_json(silent=True) or {}
-        raw_text = str(body.get("text", "")).strip()
-        use_intake = bool(body.get("use_intake", True))
-        if not raw_text:
-            return jsonify({"error": "Complaint text is required."}), 400
+    @app.get("/api/categories")
+    def api_categories():
+        with lock:
+            return jsonify({"items": db.get_categories()})
 
-        if use_intake and intake_client is not None:
-            res = intake_client.parse(raw_text, known_localities=known_areas)
+    @app.get("/api/departments")
+    def api_departments():
+        with lock:
+            return jsonify({"items": db.list_departments()})
+
+    @app.post("/api/intake")
+    @app.post("/api/intake/draft")
+    def api_intake():
+        if request.files and "audio" in request.files:
+            audio_file = request.files["audio"]
+            audio_bytes = audio_file.read()
+            if not audio_bytes:
+                return jsonify({"error": "Uploaded audio is empty."}), 400
+            if not settings.gemini_api_key:
+                return jsonify({"error": "GEMINI_API_KEY is required for voice note transcription."}), 400
+            parser = intake_client or XKiroIntake(settings)
+            res = parser.parse_audio(
+                audio_bytes=audio_bytes,
+                mime_type=audio_file.mimetype or "audio/webm",
+                gemini_api_key=settings.gemini_api_key,
+                known_localities=known_areas,
+                stt_model=settings.voice_stt_model,
+            )
         else:
-            res = build_direct_intake(raw_text)
+            body = request.get_json(silent=True) or {}
+            raw_text = str(body.get("text", "")).strip()
+            use_intake = bool(body.get("use_intake", True))
+            if not raw_text:
+                return jsonify({"error": "Complaint text is required."}), 400
+
+            if use_intake and intake_client is not None:
+                res = intake_client.parse(raw_text, known_localities=known_areas)
+            else:
+                res = build_direct_intake(raw_text)
 
         return jsonify(
             {
@@ -288,40 +271,107 @@ def create_app() -> Flask:
         except Exception as exc:
             return jsonify({"error": str(exc)}), 500
 
+    @app.get("/api/grievances/history")
+    def api_grievance_history():
+        denied = _require_officer()
+        if denied:
+            return denied
+        with lock:
+            rows = db.list_history(
+                query=str(request.args.get("q") or "").strip(),
+                category_id=str(request.args.get("category_id") or "").strip(),
+                status=str(request.args.get("status") or "").strip(),
+                limit=int(request.args.get("limit") or 50),
+            )
+        return jsonify({"items": rows})
+
+    @app.get("/api/grievances")
+    @app.get("/api/queue")
+    def api_queue():
+        denied = _require_officer()
+        if denied:
+            return denied
+        with lock:
+            rows = db.list_queue_enriched(
+                int(request.args.get("limit") or 25),
+                status=str(request.args.get("status") or "").strip(),
+                review_queue=str(request.args.get("review_queue") or "").strip(),
+                sla_alert=str(request.args.get("sla_alert") or "").strip(),
+                group_id=str(request.args.get("group_id") or "").strip(),
+            )
+        return jsonify({"items": rows})
+
     @app.get("/api/grievances/<grievance_id>")
     def api_get_grievance(grievance_id: str):
+        gid = grievance_id.strip().upper()
+        denied = _require_ticket_or_officer(gid, allow_officer=True)
+        if denied:
+            return denied
         with lock:
-            g = db.get_grievance(grievance_id.strip().upper())
+            g = db.get_grievance(gid)
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
         return jsonify(g)
 
     @app.post("/api/grievances/<grievance_id>/confirm")
     def api_confirm_grievance(grievance_id: str):
+        gid = grievance_id.strip().upper()
+        denied = _require_ticket_or_officer(gid, allow_officer=False)
+        if denied:
+            return denied
         with lock:
-            g = db.confirm_grievance(grievance_id.strip().upper())
+            g = db.confirm_grievance(gid)
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
+        tracer.score_trace(
+            trace_url_or_id=g.get("langfuse_trace_url"),
+            name="citizen_confirmed",
+            value=1.0,
+            comment="Citizen confirmed auto-resolution",
+        )
         return jsonify(g)
 
     @app.post("/api/grievances/<grievance_id>/dispute")
     def api_dispute_grievance(grievance_id: str):
+        gid = grievance_id.strip().upper()
+        denied = _require_ticket_or_officer(gid, allow_officer=False)
+        if denied:
+            return denied
         body = request.get_json(silent=True) or {}
         reason = str(body.get("reason") or "Issue still unresolved").strip()
         with lock:
-            g = db.dispute_grievance(grievance_id.strip().upper(), reason=reason)
+            g = db.dispute_grievance(gid, reason=reason)
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
+        tracer.score_trace(
+            trace_url_or_id=g.get("langfuse_trace_url"),
+            name="citizen_confirmed",
+            value=0.0,
+            comment=f"Citizen disputed: {reason}",
+        )
         return jsonify(g)
 
-    @app.get("/api/queue")
-    def api_queue():
+    @app.patch("/api/grievances/<grievance_id>/assign")
+    def api_officer_assign(grievance_id: str):
+        denied = _require_officer()
+        if denied:
+            return denied
+        body = request.get_json(silent=True) or {}
+        dept_id = str(body.get("department_id") or "").strip().upper()
+        assignee = str(body.get("assignee") or "").strip()
+        if not dept_id:
+            return jsonify({"error": "department_id is required."}), 400
         with lock:
-            rows = db.list_queue_enriched(25)
-        return jsonify({"items": rows})
+            g = db.officer_assign(grievance_id.strip().upper(), dept_id, assignee)
+        if not g:
+            return jsonify({"error": f"Ticket or department not found."}), 404
+        return jsonify(g)
 
     @app.patch("/api/grievances/<grievance_id>/status")
     def api_officer_status(grievance_id: str):
+        denied = _require_officer()
+        if denied:
+            return denied
         body = request.get_json(silent=True) or {}
         status = str(body.get("status") or "Resolved").strip()
         resolution_text = str(body.get("resolution_text") or "Resolved by duty officer.").strip()
@@ -333,6 +383,9 @@ def create_app() -> Flask:
 
     @app.patch("/api/groups/<group_id>")
     def api_group_action(group_id: str):
+        denied = _require_officer()
+        if denied:
+            return denied
         body = request.get_json(silent=True) or {}
         action = str(body.get("action") or "APPROVE").strip().upper()
         with lock:
@@ -341,10 +394,38 @@ def create_app() -> Flask:
             return jsonify({"error": f"Group {group_id} not found."}), 404
         return jsonify(res)
 
-    @app.get("/api/audits")
-    def api_audits():
+    @app.post("/api/work-orders")
+    def api_work_orders():
+        denied = _require_officer()
+        if denied:
+            return denied
+        body = request.get_json(silent=True) or {}
+        gid = str(body.get("grievance_id") or "").strip().upper()
+        dept_id = str(body.get("department_id") or "").strip().upper()
+        event_type = str(body.get("event_type") or "ROUTING").strip().upper()
+        if not gid or not dept_id:
+            return jsonify({"error": "grievance_id and department_id are required."}), 400
         with lock:
-            rows = db.list_recent_audits(20)
+            dept = db.get_department(dept_id)
+            if not dept:
+                return jsonify({"error": f"Department {dept_id} not found."}), 404
+            wo = db.record_work_order(
+                grievance_id=gid,
+                department_id=dept_id,
+                mock_webhook_id=dept["mock_webhook_id"],
+                event_type=event_type,
+                payload=body.get("payload") if isinstance(body.get("payload"), dict) else body,
+            )
+        return jsonify(wo), 201
+
+    @app.get("/api/audits")
+    @app.get("/api/audit-logs")
+    def api_audits():
+        denied = _require_officer()
+        if denied:
+            return denied
+        with lock:
+            rows = db.list_recent_audits(int(request.args.get("limit") or 20))
         return jsonify({"items": rows})
 
     @app.post("/api/bench")

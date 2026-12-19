@@ -1,131 +1,122 @@
-# `demo_zero` — Terminal System-One Grievance Pipeline & Latency Demo
+# AXIOM ZERO (`demo_zero`) — Policy-Gated Multilingual Agentic Grievance Officer
 
-Minimal terminal prototype for **HackFusion 4.0** demonstrating an end-to-end grievance triage pipeline:
+HackFusion 4.0 grievance redressal system featuring a **Rich Terminal CLI (`demo-zero`)** and a **Flask + Tailwind Web Dashboard (`demo-zero-web`)**, aligned with `../arch.md` and repository rules in [AGENTS.md](AGENTS.md).
 
-1. **SQLite Seeding (`src/demo_zero/db.py`):** Loads `categories` (30), `departments` (20), and `mock_grievance_history` (800) dynamically from the three CSV datasets (`../docs/mock_csvs/`, `./docs/mock_csvs/`, `../`, `./`, or `CSV_DIR`).
-2. **Multilingual Intake (`src/demo_zero/intake.py`):** Uses an OpenAI-compatible LLM (**xKiro**, e.g. `qwen/qwen3.8-omni-flash:free`) to normalize Marathi, Hindi, Minglish/Hinglish, or English complaints into structured English + broad location (`taluka`, `locality`), followed by an interactive Citizen Confirmation Card (`[y/e/n]`).
-3. **Zero-Output-Token System-One Classification (`src/demo_zero/decision.py`):** Evaluates 6 structured questions in a single pass across all 30 CSV categories (`category`, `urgency`, `sentiment`, `affected_scope`, `missing_critical_info`, `contains_pii`) using either:
-   - **Laya (`DECISION_BACKEND=laya`, default):** Local in-process `laya.Router` or self-hosted `laya-serve` HTTP socket (`POST /v1/systemone`), using `x_jev_confidence` / `laya.jev_confidence()` so thresholds transfer directly from Jev, or
-   - **Google `gemini-decision-1` (`DECISION_BACKEND=gemini`):** `v1beta` Decisions API fallback (`--backend gemini`).
-4. **Deterministic Context, SLA & Policy Gate (`src/demo_zero/db.py`, `src/demo_zero/policy.py`):**
-   - **Bucket-A RAG Precedents:** Unfiltered token Jaccard similarity across all resolved history rows (with `category_id` used only as a tie-breaker so cross-category sensitive precedents are never masked by flat boosts).
-   - **Bucket-B Duplicate Grouping:** Matches active `LIVE_DEMO` tickets in the same category and area into `incident_groups` (`SUGGESTED`) while preserving every citizen's unique `GRV-xxxxx` ID.
-   - **Tiered SLA Breach Risk & Holistic Priority:** Hierarchical `CATEGORY` (`n >= 15`) -> `DEPARTMENT` (`n >= 10`) historical P75 & breach-rate lookup + locality recurrence checks.
-   - **Python Policy Gate & PII Scrubbing:** Enforces `sensitive`, `identity_hiding`, `auto_resolution_allowed`, `CONFIDENCE_THRESHOLD` (`0.80`), `TOP2_SENSITIVE_FLOOR` (`0.15`), `RAG_SENSITIVE_GUARD`, and `MISSING_INFO`, writing atomic `grievances`, `work_orders`, `notifications`, and `AI_SYSTEM` `audit_logs` rows to `demo_zero.db`.
+## Core Capabilities
+
+1. **Dynamic 3-CSV Bootloader & Atomic SQLite BLOB Vector Store ([db.py](src/demo_zero/db.py), [embeddings.py](src/demo_zero/embeddings.py)):**
+   - Opens `department_directory.csv` (`20`), `grievance_category_master.csv` (`30`), and `mock_grievance_history.csv` (`800`) using `utf-8-sig` (resolved dynamically from `CSV_DIR`, `../docs/mock_csvs/`, `./docs/mock_csvs/`, `../`, or `./`).
+   - Persists `8` relational SQLite tables including `grievance_embeddings` (`model`, `dim`, `vector_blob`, `updated_at`) and filters cosine queries strictly by `e.model = active_model` so `gemini-embedding-001` and `local-ngram-256` vectors never mix.
+   - Fast-fails cleanly on Gemini Free Tier `429` limits (`100` embed requests/min); set `EMBEDDING_MODEL=local` for instant offline operation.
+
+2. **Pre-LLM PII Scrubbing + Multilingual Text & Voice Intake ([intake.py](src/demo_zero/intake.py), [policy.py](src/demo_zero/policy.py)):**
+   - Redacts emails, Aadhaar/12-digit IDs, phone numbers, Indian vehicle plates (`MH-XX-XX-XXXX`), flat/house/plot IDs, and both **Latin & Devanagari** name introducers locally before any remote call.
+   - Translates/normalizes Marathi, Hindi, Minglish/Hinglish, and English via native `google.genai` **`gemini-3.1-flash-lite`** (`thinking_budget=0`, compact JSON output schema `n/l/t/a/m`) with single-pass voice note transcription (`POST /api/intake/draft`) and TLS `warmup()`.
+
+3. **System-One Classifier (`0` output tokens) ([decision.py](src/demo_zero/decision.py)):**
+   - Evaluates `category`, `urgency`, `sentiment`, `affected_scope`, `missing_critical_info`, and `contains_pii` in a single forward pass via:
+     - **Primary:** Local CUDA GPU **`laya/multilingual`** via persistent `laya-serve` (`http://127.0.0.1:8000`, `~184–248 ms` measured warm on RTX 2050).
+     - **Fallback:** Google **`gemini-decision-1`** (`v1beta` Decisions API via `--backend gemini`).
+
+4. **Fail-Closed Policy Gate, Honest Auto-Dispatch & Backlog-Aware SLA ([policy.py](src/demo_zero/policy.py), [pipeline.py](src/demo_zero/pipeline.py)):**
+   - Pure-Python `evaluate_policy_gate()` enforces `SENSITIVE_FLAG`, `IDENTITY_HIDING`, `AUTO_RES_DISABLED`, `MULTILINGUAL_TERM_SCREEN` (independent escalate-only keyword guard), `CRITICAL_OR_WIDE_SCOPE`, `PII_REVIEW_GUARD`, `LOW_CONFIDENCE (< 0.80)`, `SENSITIVE_NEIGHBOR_GUARD (>= 0.15)`, `RAG_SENSITIVE_GUARD (>= 0.72)`, `NO_GROUNDING_PRECEDENT (>= 0.55)`, and `MISSING_INFO (>= 0.55)` — with **zero** `REJECTED` paths.
+   - Routine cases passing all guards keep `review_queue = "AUTO_RESOLVED"` with honest initial **`status = "Pending Citizen Confirmation"`** and grounded dispatch notes (moving to `Closed` only after citizen confirmation).
+   - `compute_sla_stats()` anchors static historical CSV overdue ages and `open_load_ratio` to the dataset snapshot date (`MAX(COALESCE(resolution_date, submission_date))`), falling back `CATEGORY (n>=15) -> DEPARTMENT (n>=10)`.
+
+5. **Token-Gated Access Control, Duplicates & Langfuse v5 Observability ([web.py](src/demo_zero/web.py), [observability.py](src/demo_zero/observability.py)):**
+   - Mints a per-ticket **`access_token`** (SHA-256 stored as `access_token_hash`, required via `X-Ticket-Token` or `?token=` on `GET /api/grievances/<id>`, `/confirm`, and `/dispute`), paired with a standalone **Track Ticket by ID** panel in the UI.
+   - Protects officer routes (`/api/queue`, `/api/grievances`, `/api/grievances/history`, `/assign`, `/status`, `/api/groups/<id>`, `/api/work-orders`, `/api/audits`, `/api/audit-logs`) with **`X-Officer-Token`** (auto-generated and printed at startup if `OFFICER_API_TOKEN` is blank in `.env`).
+   - Records public, PII-scrubbed **Langfuse v5** traces (`mask_value` + `mask_otel_spans` returning `OtelSpanPatch`, secret/token key stripping, token `usage_details`, clickable trace URLs, and `citizen_confirmed` scores `1.0` / `0.0` on Confirm/Dispute).
 
 ---
 
-## 1. Dependencies & Runtime Notes
+## 1. Setup on a Fresh Clone
 
-Managed with [`uv`](https://docs.astral.sh/uv/) (`Python >= 3.12`, see `pyproject.toml` and `uv.lock`):
+Requires [`uv`](https://docs.astral.sh/uv/) and `Python >= 3.12`:
 
-| Package | Purpose |
-|---|---|
-| `laya[serve]>=0.5.12` | Local / self-hosted System-One classifier (`laya.Router` + `laya-serve` HTTP server) |
-| `torch>=2.6.0` | PyTorch runtime (`win32` resolves to `pytorch-cu128` CUDA 12.8 index in `pyproject.toml`; Linux/macOS use standard PyPI) |
-| `fastapi>=0.115,<0.135` | Pinned below `0.135` (`0.134.0`) to avoid an `opentelemetry-api` `500` error on `laya-serve`'s `/health` route |
-| `google-genai>=3.7.0` | Google `gemini-decision-1` (`v1beta` Decisions API) backend |
-| `openai>=3.63.0` | OpenAI-compatible client for xKiro multilingual intake normalization |
-| `python-dotenv>=1.2.4` | Loads `.env` configuration |
-| `rich>=15.0.0` | Terminal panels, confirmation cards, and latency tables |
-
----
-
-## 2. Setup on a Fresh Clone
-
-### A. Install dependencies
 ```powershell
 git clone <repo-url>
 cd agentic-ai-grievance-demo
+
+# Core install (Gemini fallback + Flask Web UI + Langfuse v5 + RAG)
 uv sync
+
+# Full local GPU Laya install (laya[serve], torch cu128 on Windows, fastapi < 0.135)
+uv sync --extra laya
 ```
 
-*(Note: On Windows, `pyproject.toml` resolves `torch` from the `pytorch-cu128` CUDA 12.8 index so NVIDIA GPUs are accelerated automatically. First-time Laya inference downloads model weights from Hugging Face: `laya-multilingual` is ~647 MB and `laya` English is ~808 MB. If Hugging Face returns `401` due to an old expired local token, run `uv run hf auth logout` or `uv run hf auth login`.)*
-
-### B. Place the 3 Mock CSV Files
-Place `department_directory.csv`, `grievance_category_master.csv`, and `mock_grievance_history.csv` in any of these auto-detected paths (or set `CSV_DIR` in `.env`):
-- `../docs/mock_csvs/` (default layout)
-- `./docs/mock_csvs/`
-- `../` or `./`
-
-### C. Configure `.env`
-Copy `.env.example` to `.env` inside `agentic-ai-grievance-demo/.env` and fill in your key(s):
+Place `department_directory.csv`, `grievance_category_master.csv`, and `mock_grievance_history.csv` in `../docs/mock_csvs/` (or `./docs/mock_csvs/` / `CSV_DIR`), then copy `.env.example` to `.env`:
 
 ```powershell
 cp .env.example .env
 ```
 
-Key variables:
-```env
-# Required for multilingual xKiro intake (skip with --direct or --no-intake)
-XKIRO_API_KEY=sk-xt-...
-XKIRO_BASE_URL=https://api.xkiro.com/v1
-XKIRO_MODEL=qwen/qwen3.8-omni-flash:free
-
-# System One backend: "laya" (default) or "gemini"
-DECISION_BACKEND=laya
-# Recommended for 4 GB GPUs: keeps a single 322M multilingual checkpoint in VRAM (~2.2 GB total)
-LAYA_MODEL=multilingual
-LAYA_PRELOAD=false
-# Set when running laya-serve as a persistent background socket (leave blank for in-process Router)
-LAYA_SERVE_URL=http://127.0.0.1:8000
-
-# Required only when DECISION_BACKEND=gemini (or --backend gemini)
-GEMINI_API_KEY=AIza...
-```
-
 ---
 
-## 3. Running with Background GPU Socket (`laya-serve`)
+## 2. Running the System (Startup Order Matters)
 
-Running `laya-serve` in a persistent background terminal eliminates the ~8s per-process model load from disk. On an **RTX 2050 (4 GB VRAM)**, loading `multilingual` (`322M` `mmBERT-base`) alone avoids VRAM spilling and keeps warm System-One inference at **~164–330 ms**:
+### Step 1: Start Persistent Laya GPU Server (`laya-serve`)
+Start `laya-serve` **before** Flask so Flask attaches to `:8000` instead of loading a duplicate model on the GPU:
 
 ```powershell
-# Terminal 1: Start persistent Laya GPU socket server
 $env:LAYA_HOST="127.0.0.1"
 $env:LAYA_PORT="8000"
 $env:LAYA_DEVICE="cuda"
 $env:LAYA_PRELOAD="1"
 $env:LAYA_MODELS="multilingual"
 $env:LAYA_MAX_LOADED="1"
-uv run laya-serve
+uv run --no-sync laya-serve
 ```
 
-*(If `LAYA_SERVE_URL` is set in `.env` and `laya-serve` is not running, `demo-zero` automatically probes `/health` bypassing local system proxies and falls back cleanly to in-process `laya.Router`.)*
+### Step 2: Start Web Dashboard (`demo-zero-web`)
+```powershell
+uv run --no-sync demo-zero-web
+# Open http://127.0.0.1:5050
+# Note the printed OFFICER_API_TOKEN (or pin it in .env) to unlock Tab 3: Queue & Audit
+```
+
+### CLI Commands (`demo-zero`)
+```powershell
+uv run --no-sync demo-zero --check
+uv run --no-sync demo-zero
+uv run --no-sync demo-zero --direct "Near Narukami School in Nanded an exposed electric wire is sparking dangerously!"
+uv run --no-sync demo-zero --backend gemini --direct "Water pipeline leaking near Ardhapur Town"
+uv run --no-sync demo-zero --bench --no-intake
+uv run --no-sync demo-zero --reseed --check
+```
 
 ---
 
-## 4. CLI Usage
+## 3. REST API Summary
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /api/meta`, `/api/categories`, `/api/departments` | Public | Seed counts, backend status, bottlenecks, CSV master tables |
+| `POST /api/intake`, `/api/intake/draft` | Public | Text or voice-note normalization (`audio` multipart) |
+| `POST /api/grievances` | Public | Creates ticket; returns `{grievance_id, access_token, langfuse_trace_url}` |
+| `GET /api/grievances/<id>` | `X-Ticket-Token` or `X-Officer-Token` | Track ticket status, notifications, audit log, trace URL |
+| `POST /api/grievances/<id>/confirm`, `/dispute` | `X-Ticket-Token` | Citizen confirm (`Closed`, score `1.0`) or dispute (`HUMAN_REVIEW`, score `0.0`) |
+| `GET /api/queue`, `/api/grievances`, `/api/grievances/history` | `X-Officer-Token` | Filterable officer queue & seeded historical search |
+| `PATCH /api/grievances/<id>/assign`, `/status` | `X-Officer-Token` | Reassign or resolve (`APPROVED` groups fan out citizen notifications) |
+| `PATCH /api/groups/<group_id>` | `X-Officer-Token` | `APPROVE` or `SPLIT` provisional duplicate group |
+| `POST /api/work-orders`, `GET /api/audits`, `/api/audit-logs` | `X-Officer-Token` | Work-order dispatch webhook & dual-actor audit log |
+
+---
+
+## 4. Verification & Measured Results
 
 ```powershell
-# Offline check: verify CSV -> SQLite loading & SLA breach table (no API keys needed)
-uv run demo-zero --check
+# Unit & integration suite (7 tests)
+.venv\Scripts\python.exe -m pytest -v
 
-# Interactive terminal demo (xKiro intake + System One + confirmation card)
-uv run demo-zero
-
-# Skip xKiro intake on a single complaint
-uv run demo-zero --direct "Near Narukami School in Nanded an exposed electric wire is sparking dangerously!"
-
-# Preload Laya in-process (when not using laya-serve)
-uv run demo-zero --preload
-
-# Override System One backend per run ("laya" or "gemini")
-uv run demo-zero --backend gemini --direct "Water pipeline leaking near Ardhapur Town"
-
-# 4-scenario latency benchmark (with or without xKiro intake)
-uv run demo-zero --bench
-uv run demo-zero --bench --no-intake
-
-# Force reload SQLite from the CSVs
-uv run demo-zero --reseed --check
+# SLA audit + 36-case multilingual hold-out + live Langfuse PII-leak audit
+.venv\Scripts\python.exe tests\eval_calibration.py --live-langfuse
 ```
 
-### Interactive Commands (`Complaint>`)
-- `/bench` — run the 4-scenario benchmark
-- `/direct <text>` — bypass xKiro intake and run System One directly
-- `/queue` — show the top open `HUMAN_REVIEW` queue
-- `/sla` — show historically breaching categories
-- `/audit` — show recent `AI_SYSTEM` audit log rows
-- `/reseed` — reset and re-seed SQLite from CSVs
-- `/quit` — exit
+Latest verified metrics (2026-12-19):
+- **`pytest -v`:** `7 passed in 3.24s`
+- **System One (`laya-serve`, CUDA `multilingual`):** `184.1 ms` avg across 36 eval cases (`223.4–248.3 ms` warm direct)
+- **Intake (`gemini-3.1-flash-lite`, compact JSON, `thinking_budget=0`):** `1313–1471 ms` warm (`40–49` output tokens); `3.8–5.4s` cold first call
+- **Sensitive Recall (36-case EN/MR/HI/mixed hold-out):** `100.0%` (`14/14`), `0` auto-dispatched sensitive leaks
+- **Raw Multilingual Top-1 (without Intake LLM):** `44.4%` (`en: 9/12`, `mixed: 5/12`, `hi: 2/6`, `mr: 0/6`) — validating System 2 Intake normalization for non-English inputs
+- **PII Leak Audit (local + live Langfuse v5 exported spans):** `0` local leaks, `0` Langfuse leaks

@@ -122,6 +122,7 @@ class GeminiDecisionEngine:
         self.categories = categories
         self.cat_map = {c["category_id"]: c for c in categories}
         # Concise subcategory labels keep all 30 options within Laya's option-head token budget.
+        self.missing_info_threshold = settings.missing_info_threshold
         self.questions = build_decision_questions(
             {c["category_id"]: c["subcategory"] for c in categories}
         )
@@ -160,7 +161,7 @@ class GeminiDecisionEngine:
             urgency_confidence=float(urg_ans.confidence),
             sentiment=str(sent_ans.choice),
             affected_scope=str(scope_ans.choice),
-            missing_critical_info=miss_prob >= 0.70,
+            missing_critical_info=miss_prob >= self.missing_info_threshold,
             missing_info_prob=miss_prob,
             contains_pii=pii_prob >= 0.55,
             contains_pii_prob=pii_prob,
@@ -179,9 +180,11 @@ class LayaDecisionEngine:
         self.categories = categories
         self.cat_map = {c["category_id"]: c for c in categories}
         # Concise subcategory labels keep all 30 options within Laya's option-head token budget.
+        self.missing_info_threshold = settings.missing_info_threshold
         self.questions = build_decision_questions(
             {c["category_id"]: c["subcategory"] for c in categories}
         )
+        self.missing_info_threshold = settings.missing_info_threshold
         self.force_model = settings.laya_model
         self.serve_url = settings.laya_serve_url
         self.api_key = settings.laya_api_key
@@ -315,7 +318,7 @@ class LayaDecisionEngine:
             urgency_confidence=float(urg_conf),
             sentiment=str(sent_ans["choice"]),
             affected_scope=str(scope_ans["choice"]),
-            missing_critical_info=miss_prob >= 0.70,
+            missing_critical_info=miss_prob >= self.missing_info_threshold,
             missing_info_prob=miss_prob,
             contains_pii=pii_prob >= 0.55,
             contains_pii_prob=pii_prob,

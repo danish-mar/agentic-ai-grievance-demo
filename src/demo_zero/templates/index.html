@@ -155,8 +155,15 @@
             </button>
           </div>
 
-          <div class="flex items-center gap-3">
+          <div class="flex items-center gap-2.5">
             <span id="liveTimer" class="hidden text-[12px] font-mono tabular text-[#6e6e73]">0 ms</span>
+            <input type="file" id="audioUpload" accept="audio/*" class="hidden" onchange="uploadAudioFile(this)" />
+            <button id="btnRecord" onclick="toggleVoiceRecord()" class="tap-btn px-3.5 py-2 rounded-full bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] font-medium text-[12px] disabled:opacity-50" title="Record voice note in Marathi, Hindi, or English">
+              Record Voice
+            </button>
+            <button onclick="document.getElementById('audioUpload').click()" class="tap-btn px-3.5 py-2 rounded-full bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] font-medium text-[12px]" title="Upload audio file">
+              Upload Audio
+            </button>
             <button id="btnParse" onclick="runIntake()" class="tap-btn px-5 py-2 rounded-full bg-[#0071e3] hover:bg-[#0077ed] text-white font-semibold text-[13px] shadow-sm disabled:opacity-50">
               Analyze
             </button>
@@ -239,10 +246,12 @@
               <div class="pt-1.5"><span class="text-[#6e6e73] font-medium">Duplicate Group:</span> <span id="resDup"></span></div>
               <div class="pt-1.5"><span class="text-[#6e6e73] font-medium">Demo SLA Risk:</span> <span id="resSla" class="tabular"></span></div>
               <div class="pt-1.5"><span class="text-[#6e6e73] font-medium">Mock Webhook:</span> <span id="resWebhook" class="font-mono text-[#0071e3]"></span></div>
+              <div class="pt-1.5"><span class="text-[#6e6e73] font-medium">Langfuse Trace:</span> <span id="resTrace"></span></div>
+              <div class="pt-1.5"><span class="text-[#6e6e73] font-medium">Ticket Token:</span> <span id="resToken" class="font-mono text-[#1d1d1f] break-all"></span></div>
             </div>
 
             <div id="resReplyBox" class="hidden rounded-xl bg-emerald-50/80 border border-emerald-200 p-4 text-[13px] text-[#1d1d1f] space-y-2.5">
-              <div class="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Grounded Auto-Reply</div>
+              <div class="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Dispatched · Pending Citizen Confirmation</div>
               <p id="resReply" class="text-[#1d1d1f]/90 leading-relaxed"></p>
               <div class="flex gap-2 pt-1">
                 <button onclick="confirmResolution()" class="tap-btn px-3.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold">
@@ -280,6 +289,24 @@
           </div>
 
         </div>
+      </div>
+
+      <!-- Standalone Track Ticket by ID (Token-Gated) -->
+      <div class="apple-card rounded-2xl p-6 space-y-3">
+        <div>
+          <h2 class="text-[15px] font-semibold tracking-[-0.015em]">Track Ticket by ID</h2>
+          <p class="text-[12px] text-[#6e6e73]">Requires your ticket access token (auto-filled after submitting a complaint) or Officer access.</p>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <input id="trackIdInput" type="text" placeholder="GRV-00801"
+            class="w-40 rounded-xl bg-[#f5f5f7] border border-black/10 px-3 py-2 text-[13px] font-mono focus:outline-none focus:bg-white focus:border-[#0071e3]" />
+          <input id="trackTokenInput" type="text" placeholder="Ticket access token"
+            class="flex-1 min-w-[200px] rounded-xl bg-[#f5f5f7] border border-black/10 px-3 py-2 text-[13px] font-mono focus:outline-none focus:bg-white focus:border-[#0071e3]" />
+          <button onclick="trackTicket()" class="tap-btn px-4 py-2 rounded-full bg-[#1d1d1f] hover:bg-black text-white text-[12px] font-semibold">
+            Track Ticket
+          </button>
+        </div>
+        <div id="trackResult" class="hidden rounded-xl bg-[#f5f5f7] p-4 text-[12px] space-y-2"></div>
       </div>
     </section>
 
@@ -340,6 +367,19 @@
 
     <!-- TAB 3: QUEUE & AUDIT -->
     <section id="panel-queue" class="hidden space-y-5 spring-in">
+      <div class="apple-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-[14px] font-semibold tracking-[-0.01em]">Officer Access</h2>
+          <p id="officerAuthStatus" class="text-[12px] text-[#6e6e73]">Enter OFFICER_API_TOKEN (printed at server startup if unset in .env) to view queue and take officer actions.</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <input id="officerTokenInput" type="password" placeholder="OFFICER_API_TOKEN"
+            class="w-56 rounded-xl bg-[#f5f5f7] border border-black/10 px-3 py-1.5 text-[12px] font-mono focus:outline-none focus:bg-white focus:border-[#0071e3]" />
+          <button onclick="saveOfficerToken()" class="tap-btn px-4 py-1.5 rounded-full bg-[#0071e3] text-white text-[12px] font-semibold">
+            Unlock
+          </button>
+        </div>
+      </div>
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div class="apple-card rounded-2xl p-5 space-y-3">
           <div class="flex items-center justify-between">
@@ -361,6 +401,24 @@
   <script>
     let currentDraft = null;
     let currentTicketId = null;
+    let currentTicketToken = null;
+    const ticketTokens = JSON.parse(localStorage.getItem('ticketTokens') || '{}');
+
+    function getOfficerToken() {
+      return sessionStorage.getItem('officerToken') || '';
+    }
+
+    function officerHeaders(extra = {}) {
+      const tok = getOfficerToken();
+      return tok ? { ...extra, 'X-Officer-Token': tok } : { ...extra };
+    }
+
+    function saveOfficerToken() {
+      const tok = document.getElementById('officerTokenInput').value.trim();
+      sessionStorage.setItem('officerToken', tok);
+      document.getElementById('officerAuthStatus').textContent = tok ? 'Officer token saved for this tab session.' : 'Officer token cleared.';
+      loadQueueAndAudit();
+    }
 
     function startTicker(elId, inSeconds = false) {
       const el = document.getElementById(elId);
@@ -411,16 +469,82 @@
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Intake failed');
+        applyIntakeDraft(data);
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        stopTick();
+        document.getElementById('btnParse').disabled = false;
+      }
+    }
 
-        currentDraft = data;
-        document.getElementById('editNorm').value = data.normalized_english;
-        document.getElementById('editTaluka').value = data.broad_location_taluka || '';
-        document.getElementById('editLocality').value = data.broad_location_locality || '';
-        document.getElementById('metaExtracted').textContent =
-          `${data.language} · missing: ${(data.missing_details || []).join(', ') || 'none'}`;
-        document.getElementById('intakeSpeedBadge').textContent =
-          `${data.latency_ms.toFixed(1)} ms · ${data.model}`;
-        document.getElementById('confirmCard').classList.remove('hidden');
+    function applyIntakeDraft(data) {
+      currentDraft = data;
+      document.getElementById('editNorm').value = data.normalized_english;
+      document.getElementById('editTaluka').value = data.broad_location_taluka || '';
+      document.getElementById('editLocality').value = data.broad_location_locality || '';
+      document.getElementById('metaExtracted').textContent =
+        `${data.language} · missing: ${(data.missing_details || []).join(', ') || 'none'}`;
+      document.getElementById('intakeSpeedBadge').textContent =
+        `${data.latency_ms.toFixed(1)} ms · ${data.model}`;
+      document.getElementById('confirmCard').classList.remove('hidden');
+    }
+
+    let mediaRecorder = null;
+    let recordedChunks = [];
+
+    async function toggleVoiceRecord() {
+      const btn = document.getElementById('btnRecord');
+      if (mediaRecorder && mediaRecorder.state === 'recording') {
+        mediaRecorder.stop();
+        btn.textContent = 'Record Voice';
+        btn.className = 'tap-btn px-3.5 py-2 rounded-full bg-[#f5f5f7] hover:bg-[#e8e8ed] text-[#1d1d1f] font-medium text-[12px] disabled:opacity-50';
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        alert('Browser microphone recording is not available; use Upload Audio instead.');
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        recordedChunks = [];
+        try {
+          mediaRecorder = new MediaRecorder(stream, { audioBitsPerSecond: 16000 });
+        } catch (_) {
+          mediaRecorder = new MediaRecorder(stream);
+        }
+        mediaRecorder.ondataavailable = e => { if (e.data.size > 0) recordedChunks.push(e.data); };
+        mediaRecorder.onstop = async () => {
+          stream.getTracks().forEach(t => t.stop());
+          const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+          await submitAudioBlob(blob, 'voice-note.webm');
+        };
+        mediaRecorder.start();
+        btn.textContent = 'Stop Recording';
+        btn.className = 'tap-btn px-3.5 py-2 rounded-full bg-red-600 text-white font-semibold text-[12px]';
+      } catch (err) {
+        alert('Microphone access error: ' + err.message);
+      }
+    }
+
+    async function uploadAudioFile(inputEl) {
+      const file = inputEl.files && inputEl.files[0];
+      if (!file) return;
+      await submitAudioBlob(file, file.name);
+      inputEl.value = '';
+    }
+
+    async function submitAudioBlob(blob, filename) {
+      const stopTick = startTicker('liveTimer');
+      document.getElementById('btnParse').disabled = true;
+      try {
+        const form = new FormData();
+        form.append('audio', blob, filename);
+        const res = await fetch('/api/intake/draft', { method: 'POST', body: form });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Voice transcription failed');
+        document.getElementById('complaintInput').value = data.raw_text || data.normalized_english;
+        applyIntakeDraft(data);
       } catch (err) {
         alert(err.message);
       } finally {
@@ -463,6 +587,13 @@
 
     function renderResult(out) {
       currentTicketId = out.grievance_id;
+      currentTicketToken = out.access_token || ticketTokens[out.grievance_id] || '';
+      if (out.access_token) {
+        ticketTokens[out.grievance_id] = out.access_token;
+        localStorage.setItem('ticketTokens', JSON.stringify(ticketTokens));
+      }
+      document.getElementById('trackIdInput').value = out.grievance_id;
+      document.getElementById('trackTokenInput').value = currentTicketToken;
       const isAuto = out.decision === 'AUTO_RESOLVED';
       document.getElementById('resId').textContent = out.grievance_id;
       document.getElementById('resTimestamp').textContent = new Date().toLocaleTimeString();
@@ -512,12 +643,24 @@
       document.getElementById('resPolicy').textContent = out.policy_reasons.join(' | ');
       document.getElementById('resPrec').textContent =
         out.precedents.map(p => `${p.grievance_id} (${p.similarity})`).join(', ') || 'None';
-      document.getElementById('resDup').textContent = out.duplicate
-        ? `${out.duplicate.matched_id} → Group ${out.duplicate.group_id} (SUGGESTED)`
-        : 'None';
+      const dupEl = document.getElementById('resDup');
+      if (out.duplicate) {
+        dupEl.innerHTML = `${out.duplicate.matched_id} → Group <span class="font-mono font-semibold">${out.duplicate.group_id}</span> (SUGGESTED) `
+          + `<button onclick="groupAction('${out.duplicate.group_id}', 'APPROVE').then(() => { document.getElementById('resDup').textContent = '${out.duplicate.matched_id} → Group ${out.duplicate.group_id} (APPROVED)'; })" class="ml-1.5 px-2 py-0.5 rounded-full bg-[#0071e3] text-white text-[11px] font-semibold">Approve Group</button>`
+          + `<button onclick="groupAction('${out.duplicate.group_id}', 'SPLIT').then(() => { document.getElementById('resDup').textContent = 'Split (${out.duplicate.group_id})'; })" class="ml-1 px-2 py-0.5 rounded-full bg-white border border-black/15 text-[#1d1d1f] text-[11px] font-semibold">Split</button>`;
+      } else {
+        dupEl.textContent = 'None';
+      }
       document.getElementById('resSla').textContent = `${out.sla.risk_tier} — ${out.sla.reason}`;
       document.getElementById('resWebhook').textContent =
         `${out.work_order.work_order_id} → ${out.work_order.mock_webhook_id}`;
+      const traceEl = document.getElementById('resTrace');
+      if (out.langfuse_trace_url) {
+        traceEl.innerHTML = `<a href="${out.langfuse_trace_url}" target="_blank" rel="noopener noreferrer" class="text-[#0071e3] underline font-mono break-all">${out.langfuse_trace_url}</a>`;
+      } else {
+        traceEl.textContent = 'Not configured (set LANGFUSE_PUBLIC_KEY & LANGFUSE_SECRET_KEY in .env)';
+      }
+      document.getElementById('resToken').textContent = currentTicketToken || '(not returned)';
 
       const replyBox = document.getElementById('resReplyBox');
       if (out.resolution_text) {
@@ -571,26 +714,77 @@
       `).join('') || '<div class="text-[#86868b]">No audit entries yet.</div>';
     }
 
-    async function confirmResolution() {
-      if (!currentTicketId) return;
-      const res = await fetch(`/api/grievances/${currentTicketId}/confirm`, { method: 'POST' });
+    async function confirmResolution(ticketId = null, ticketTok = null) {
+      const id = ticketId || currentTicketId;
+      const tok = ticketTok || currentTicketToken || ticketTokens[id] || '';
+      if (!id) return;
+      const res = await fetch(`/api/grievances/${id}/confirm`, {
+        method: 'POST',
+        headers: tok ? { 'X-Ticket-Token': tok } : {},
+      });
       const data = await res.json();
-      document.getElementById('resBadge').textContent = `${data.status} · Confirmed`;
-      renderAuditTrail(data.audit_logs || []);
+      if (!res.ok) { alert(data.error || 'Confirm failed (valid ticket token required).'); return; }
+      if (id === currentTicketId) {
+        document.getElementById('resBadge').textContent = `${data.status} · Confirmed`;
+        renderAuditTrail(data.audit_logs || []);
+      }
+      if (document.getElementById('trackIdInput').value.trim().toUpperCase() === id) trackTicket();
     }
 
-    async function disputeResolution() {
-      if (!currentTicketId) return;
-      const res = await fetch(`/api/grievances/${currentTicketId}/dispute`, {
+    async function disputeResolution(ticketId = null, ticketTok = null) {
+      const id = ticketId || currentTicketId;
+      const tok = ticketTok || currentTicketToken || ticketTokens[id] || '';
+      if (!id) return;
+      const headers = { 'Content-Type': 'application/json' };
+      if (tok) headers['X-Ticket-Token'] = tok;
+      const res = await fetch(`/api/grievances/${id}/dispute`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ reason: 'Citizen reported issue still unresolved' }),
       });
       const data = await res.json();
-      const badge = document.getElementById('resBadge');
-      badge.textContent = `${data.status} · DISPUTED → HUMAN_REVIEW`;
-      badge.className = 'text-[12px] font-semibold px-3 py-1 rounded-full bg-red-50 text-[#d70015] border border-red-200';
-      renderAuditTrail(data.audit_logs || []);
+      if (!res.ok) { alert(data.error || 'Dispute failed (valid ticket token required).'); return; }
+      if (id === currentTicketId) {
+        const badge = document.getElementById('resBadge');
+        badge.textContent = `${data.status} · DISPUTED → HUMAN_REVIEW`;
+        badge.className = 'text-[12px] font-semibold px-3 py-1 rounded-full bg-red-50 text-[#d70015] border border-red-200';
+        renderAuditTrail(data.audit_logs || []);
+      }
+      if (document.getElementById('trackIdInput').value.trim().toUpperCase() === id) trackTicket();
+    }
+
+    async function trackTicket() {
+      const id = document.getElementById('trackIdInput').value.trim().toUpperCase();
+      const tok = document.getElementById('trackTokenInput').value.trim() || ticketTokens[id] || '';
+      const box = document.getElementById('trackResult');
+      if (!id) return;
+      const headers = officerHeaders(tok ? { 'X-Ticket-Token': tok } : {});
+      const res = await fetch(`/api/grievances/${id}`, { headers });
+      const data = await res.json();
+      box.classList.remove('hidden');
+      if (!res.ok) {
+        box.innerHTML = `<div class="text-[#d70015] font-medium">${data.error || 'Ticket lookup failed.'}</div>`;
+        return;
+      }
+      const notifs = (data.notifications || []).map(n => `<li>${n.message}</li>`).join('') || '<li>No notifications yet.</li>';
+      const traceHtml = data.langfuse_trace_url
+        ? `<a href="${data.langfuse_trace_url}" target="_blank" rel="noopener noreferrer" class="text-[#0071e3] underline font-mono break-all">${data.langfuse_trace_url}</a>`
+        : '—';
+      const canAct = Boolean(tok);
+      box.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-mono font-semibold text-[#1d1d1f]">${data.grievance_id} · ${data.status} (${data.review_queue})</span>
+          <span class="text-[#6e6e73]">${data.department_name}</span>
+        </div>
+        <p class="text-[#424245]">${data.masked_text || ''}</p>
+        ${data.resolution_text ? `<div class="rounded-lg bg-emerald-50 border border-emerald-200 p-2.5 text-[#1d1d1f]">${data.resolution_text}</div>` : ''}
+        <div class="text-[11px] text-[#6e6e73]"><strong>Trace:</strong> ${traceHtml}</div>
+        <div class="text-[11px] text-[#6e6e73]"><strong>Notifications:</strong><ul class="list-disc pl-4 mt-1">${notifs}</ul></div>
+        ${canAct ? `<div class="flex gap-2 pt-1">
+          <button onclick="confirmResolution('${data.grievance_id}', '${tok}')" class="tap-btn px-3 py-1 rounded-full bg-emerald-600 text-white text-[11px] font-semibold">Confirm Fixed</button>
+          <button onclick="disputeResolution('${data.grievance_id}', '${tok}')" class="tap-btn px-3 py-1 rounded-full bg-white border border-red-200 text-[#d70015] text-[11px] font-semibold">Dispute (Reopen)</button>
+        </div>` : ''}
+      `;
     }
 
     async function runBench() {
@@ -635,24 +829,45 @@
     }
 
     async function loadQueueAndAudit() {
-      const [qRes, aRes] = await Promise.all([fetch('/api/queue'), fetch('/api/audits')]);
+      const headers = officerHeaders();
+      const [qRes, aRes] = await Promise.all([
+        fetch('/api/queue', { headers }),
+        fetch('/api/audits', { headers }),
+      ]);
+      if (qRes.status === 401 || aRes.status === 401) {
+        document.getElementById('officerAuthStatus').textContent = 'Locked: enter valid OFFICER_API_TOKEN above and click Unlock.';
+        document.getElementById('queueList').innerHTML = '<div class="rounded-xl bg-[#f5f5f7] p-4 text-[12px] text-[#6e6e73]">Officer token required to view queue.</div>';
+        document.getElementById('auditList').innerHTML = '<div class="rounded-xl bg-[#f5f5f7] p-4 text-[12px] text-[#6e6e73]">Officer token required to view audit logs.</div>';
+        return;
+      }
       const qData = await qRes.json();
       const aData = await aRes.json();
+      document.getElementById('officerAuthStatus').textContent = 'Unlocked · Viewing live queue & dual-actor audit log.';
 
       document.getElementById('queueList').innerHTML = qData.items.slice(0, 12).map(q => `
         <div class="rounded-xl bg-[#f5f5f7] p-3.5 text-[12px] space-y-1.5">
           <div class="flex items-center justify-between gap-2">
             <span class="font-mono font-semibold text-[#1d1d1f]">${q.grievance_id} · ${q.category_id}</span>
-            <div class="flex gap-1">
+            <div class="flex flex-wrap gap-1">
               ${q.disputed ? '<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-semibold">DISPUTED</span>' : ''}
               ${q.sla_alert ? '<span class="px-2 py-0.5 rounded-full bg-red-100 text-[#d70015] text-[10px] font-semibold">SLA ALERT</span>' : ''}
               ${q.identity_hiding ? '<span class="px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 text-[10px] font-semibold">MASKED</span>' : ''}
+              ${q.incident_group_id ? `<span class="px-2 py-0.5 rounded-full bg-blue-100 text-[#0071e3] text-[10px] font-semibold">${q.incident_group_id} · ${q.group_status || 'SUGGESTED'}</span>` : ''}
             </div>
           </div>
           <p class="text-[#424245]">${q.masked_text || ''}</p>
-          <div class="flex items-center justify-between text-[11px] text-[#6e6e73]">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6e6e73]">
             <span>${q.department_name} · ${q.priority}</span>
-            ${q.data_origin === 'LIVE_DEMO' ? `<button onclick="resolveItem('${q.grievance_id}')" class="tap-btn px-2.5 py-1 rounded-full bg-[#1d1d1f] text-white font-semibold">Resolve</button>` : '<span>SEED</span>'}
+            <div class="flex items-center gap-1.5">
+              ${q.incident_group_id && q.group_status === 'SUGGESTED' ? `
+                <button onclick="groupAction('${q.incident_group_id}', 'APPROVE')" class="tap-btn px-2.5 py-1 rounded-full bg-[#0071e3] text-white font-semibold">Approve Group</button>
+                <button onclick="groupAction('${q.incident_group_id}', 'SPLIT')" class="tap-btn px-2.5 py-1 rounded-full bg-white border border-black/15 text-[#1d1d1f] font-semibold">Split</button>
+              ` : ''}
+              ${q.data_origin === 'LIVE_DEMO' ? `
+                <button onclick="assignItem('${q.grievance_id}', '${q.department_id}')" class="tap-btn px-2.5 py-1 rounded-full bg-white border border-black/15 text-[#1d1d1f] font-semibold">Assign</button>
+                <button onclick="resolveItem('${q.grievance_id}')" class="tap-btn px-2.5 py-1 rounded-full bg-[#1d1d1f] text-white font-semibold">Resolve</button>
+              ` : '<span>SEED</span>'}
+            </div>
           </div>
         </div>
       `).join('');
@@ -672,15 +887,41 @@
       `).join('');
     }
 
-    async function resolveItem(id) {
-      await fetch(`/api/grievances/${id}/status`, {
+    async function assignItem(id, currentDept) {
+      const dept = prompt('Assign to department ID (e.g. D001):', currentDept || '');
+      if (!dept) return;
+      const assignee = prompt('Assignee name (optional):', 'Duty Officer') || '';
+      const res = await fetch(`/api/grievances/${id}/assign`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: 'Resolved', resolution_text: 'Resolved by duty officer in queue.' }),
+        headers: officerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ department_id: dept.trim().toUpperCase(), assignee }),
       });
+      if (!res.ok) { const d = await res.json(); alert(d.error || 'Assign failed.'); return; }
       loadQueueAndAudit();
     }
 
+    async function resolveItem(id) {
+      const res = await fetch(`/api/grievances/${id}/status`, {
+        method: 'PATCH',
+        headers: officerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status: 'Resolved', resolution_text: 'Resolved by duty officer in queue.' }),
+      });
+      if (!res.ok) { const d = await res.json(); alert(d.error || 'Resolve failed.'); return; }
+      loadQueueAndAudit();
+    }
+
+    async function groupAction(groupId, action) {
+      const res = await fetch(`/api/groups/${groupId}`, {
+        method: 'PATCH',
+        headers: officerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ action }),
+      });
+      if (!res.ok) { const d = await res.json(); alert(d.error || 'Officer token required for group actions.'); return false; }
+      loadQueueAndAudit();
+      return true;
+    }
+
+    document.getElementById('officerTokenInput').value = getOfficerToken();
     initMeta();
   </script>
 </body>

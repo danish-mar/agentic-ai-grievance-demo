@@ -48,8 +48,19 @@ class Settings:
     laya_preload: bool
     laya_serve_url: str
     laya_api_key: str
+    langfuse_public_key: str
+    langfuse_secret_key: str
+    langfuse_host: str
+    embedding_model: str
+    voice_stt_model: str
+    officer_api_token: str
     confidence_threshold: float
     top2_sensitive_floor: float
+    rag_sim_floor: float
+    grounding_floor: float
+    pii_prob_floor: float
+    missing_info_threshold: float
+    sla_open_load_floor: float
     csv_dir: Path
     db_path: Path
 
@@ -72,6 +83,11 @@ class Settings:
         laya_device = os.getenv("LAYA_DEVICE", "").strip() or None
         laya_preload = os.getenv("LAYA_PRELOAD", "false").strip().lower() in {"1", "true", "yes"}
         explicit_csv = os.getenv("CSV_DIR", "").strip() or None
+        langfuse_host = (
+            os.getenv("LANGFUSE_HOST", "").strip()
+            or os.getenv("LANGFUSE_BASE_URL", "").strip()
+            or "https://cloud.langfuse.com"
+        ).rstrip("/")
         return cls(
             xkiro_api_key=os.getenv("XKIRO_API_KEY", "").strip(),
             xkiro_base_url=os.getenv("XKIRO_BASE_URL", "https://api.xkiro.com/v1").strip().rstrip("/"),
@@ -83,8 +99,19 @@ class Settings:
             laya_preload=laya_preload,
             laya_serve_url=serve_url,
             laya_api_key=os.getenv("LAYA_API_KEY", "").strip(),
+            langfuse_public_key=os.getenv("LANGFUSE_PUBLIC_KEY", "").strip(),
+            langfuse_secret_key=os.getenv("LANGFUSE_SECRET_KEY", "").strip(),
+            langfuse_host=langfuse_host,
+            embedding_model=os.getenv("EMBEDDING_MODEL", "gemini-embedding-001").strip(),
+            voice_stt_model=os.getenv("VOICE_STT_MODEL", "gemini-3.1-flash-lite").strip(),
+            officer_api_token=os.getenv("OFFICER_API_TOKEN", "").strip(),
             confidence_threshold=float(os.getenv("CONFIDENCE_THRESHOLD", "0.80")),
             top2_sensitive_floor=float(os.getenv("TOP2_SENSITIVE_FLOOR", "0.15")),
+            rag_sim_floor=float(os.getenv("RAG_SIM_FLOOR", "0.72")),
+            grounding_floor=float(os.getenv("GROUNDING_FLOOR", "0.55")),
+            pii_prob_floor=float(os.getenv("PII_PROB_FLOOR", "0.55")),
+            missing_info_threshold=float(os.getenv("MISSING_INFO_THRESHOLD", "0.55")),
+            sla_open_load_floor=float(os.getenv("SLA_OPEN_LOAD_FLOOR", "2.0")),
             csv_dir=resolve_csv_dir(explicit_csv),
             db_path=Path(os.getenv("DB_PATH", str(DEFAULT_DB_PATH))),
         )

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from openai import OpenAI
 
 from .config import Settings
+from .policy import scrub_pii
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 
@@ -23,59 +24,236 @@ class IntakeResult:
     missing_details: list[str]
     model: str
     latency_ms: float
+    pii_scrubbed_upstream: bool = False
 
 
 SYSTEM_PROMPT = (
-    "You are a fast grievance intake parser for Marathi, Hindi, Minglish/Hinglish, and English. "
-    "Translate/normalize the complaint faithfully into clear English without inventing facts or legal claims. "
-    "Return ONLY valid JSON with keys: "
-    '{"normalized_english": str, "language": "mr|hi|en|mixed", '
-    '"broad_location_taluka": str, "broad_location_locality": str, '
-    '"summary": str, "missing_details": list[str]}. '
-    "If taluka/zone or locality is not mentioned, use empty string \"\" and list \"location\" in missing_details."
+    "Translate Marathi/Hindi/Minglish/English grievance faithfully to English. "
+    "Return compact JSON only (no markdown, no whitespace, no invented facts): "
+    '{"n":english,"l":"mr|hi|en|mixed","t":taluka_or_empty,"a":locality_or_empty,"m":[missing]}. '
+    'Add "location" to m when both t and a are empty.'
 )
+
+
+def transcribe_audio_bytes(
+    audio_bytes: bytes,
+    mime_type: str,
+    settings: Settings,
+) -> tuple[str, str, float]:
+    """Transcribe multilingual Marathi/Hindi/English voice note audio via Gemini Flash."""
+    if not settings.gemini_api_key:
+        raise RuntimeError("GEMINI_API_KEY is required for server-side voice note transcription.")
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=settings.gemini_api_key)
+    candidates = [settings.voice_stt_model, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+    seen: list[str] = []
+    prompt = (
+        "Transcribe this citizen grievance voice note verbatim in its spoken language or Romanized script "
+        "(Marathi, Hindi, English, or code-mixed). Return ONLY the transcript text with no extra commentary."
+    )
+    last_err: Exception | None = None
+    t0 = time.perf_counter()
+    for model_name in candidates:
+        if not model_name or model_name in seen:
+            continue
+        seen.append(model_name)
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=[
+                    prompt,
+                    types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/webm"),
+                ],
+            )
+            transcript = (resp.text or "").strip()
+            if transcript:
+                return transcript, model_name, round((time.perf_counter() - t0) * 1000.0, 2)
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise RuntimeError(f"Voice transcription failed: {last_err}")
 
 
 class XKiroIntake:
     def __init__(self, settings: Settings) -> None:
         self.model = settings.xkiro_model
+        self._use_native_gemini = "generativelanguage.googleapis.com" in settings.xkiro_base_url
         self.client = OpenAI(
             api_key=settings.xkiro_api_key,
             base_url=settings.xkiro_base_url,
-            timeout=30.0,
+            timeout=8.0,
+            max_retries=0,
         )
+        self._gemini_client = None
+        gemini_key = settings.gemini_api_key or (settings.xkiro_api_key if self._use_native_gemini else "")
+        if gemini_key:
+            from google import genai
+
+            self._gemini_client = genai.Client(api_key=gemini_key)
+
+    def warmup(self) -> None:
+        """Pre-warm TLS/HTTP connection pool in background so first intake call avoids cold handshake."""
+        try:
+            if self._use_native_gemini and self._gemini_client is not None:
+                from google.genai import types
+
+                self._gemini_client.models.generate_content(
+                    model=self.model,
+                    contents=["Reply OK"],
+                    config=types.GenerateContentConfig(
+                        temperature=0.0,
+                        max_output_tokens=4,
+                        thinking_config=types.ThinkingConfig(thinking_budget=0),
+                    ),
+                )
+        except Exception:
+            pass
 
     def parse(self, raw_text: str, known_localities: list[str] | None = None) -> IntakeResult:
-        hint = ""
-        if known_localities:
-            sample = ", ".join(known_localities[:25])
-            hint = f"\nKnown sample areas (for spelling alignment only, do not guess if absent): {sample}"
+        # Scrub PII locally before any hosted LLM call.
+        upstream_text = scrub_pii(raw_text)
+        pii_scrubbed_upstream = upstream_text != raw_text
+        use_native = (
+            self._use_native_gemini
+            and self._gemini_client is not None
+            and isinstance(self.client, OpenAI)
+        )
 
         t0 = time.perf_counter()
-        resp = self.client.chat.completions.create(
-            model=self.model,
-            temperature=0.0,
-            max_tokens=220,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT + hint},
-                {"role": "user", "content": raw_text},
-            ],
-        )
-        latency_ms = (time.perf_counter() - t0) * 1000.0
+        if use_native:
+            from google.genai import types
 
-        content = (resp.choices[0].message.content or "").strip()
-        parsed = self._extract_json(content, fallback_text=raw_text)
+            resp = self._gemini_client.models.generate_content(
+                model=self.model,
+                contents=[upstream_text],
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=0.0,
+                    max_output_tokens=96,
+                    response_mime_type="application/json",
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                ),
+            )
+            content = (resp.text or "").strip()
+        else:
+            try:
+                resp = self.client.chat.completions.create(
+                    model=self.model,
+                    temperature=0.0,
+                    max_tokens=96,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": upstream_text},
+                    ],
+                )
+            except Exception as exc:
+                # Only retry without response_format if server rejected JSON mode (HTTP 400).
+                if "400" not in str(exc) and "response_format" not in str(exc):
+                    raise
+                resp = self.client.chat.completions.create(
+                    model=self.model,
+                    temperature=0.0,
+                    max_tokens=96,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": upstream_text},
+                    ],
+                )
+            content = (resp.choices[0].message.content or "").strip()
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        parsed = self._extract_json(content, fallback_text=upstream_text)
+        norm = str(parsed.get("n") or parsed.get("normalized_english") or upstream_text).strip()
+        lang = str(parsed.get("l") or parsed.get("language") or "unknown").strip()
+        taluka = str(parsed.get("t") or parsed.get("broad_location_taluka") or "").strip()
+        locality = str(parsed.get("a") or parsed.get("broad_location_locality") or "").strip()
+        if not locality and known_localities:
+            low = raw_text.lower()
+            for area in known_localities:
+                if area and area.lower() in low:
+                    locality = area
+                    break
+        missing_raw = parsed.get("m") if "m" in parsed else parsed.get("missing_details")
 
         return IntakeResult(
             raw_text=raw_text,
-            normalized_english=str(parsed.get("normalized_english") or raw_text).strip(),
-            language=str(parsed.get("language") or "unknown").strip(),
-            broad_location_taluka=str(parsed.get("broad_location_taluka") or "").strip(),
-            broad_location_locality=str(parsed.get("broad_location_locality") or "").strip(),
-            ai_summary=str(parsed.get("summary") or parsed.get("normalized_english") or raw_text).strip(),
-            missing_details=[str(x) for x in (parsed.get("missing_details") or [])],
+            normalized_english=norm,
+            language=lang,
+            broad_location_taluka=taluka,
+            broad_location_locality=locality,
+            ai_summary=str(parsed.get("summary") or norm).strip(),
+            missing_details=[str(x) for x in (missing_raw or [])],
             model=self.model,
             latency_ms=round(latency_ms, 2),
+            pii_scrubbed_upstream=pii_scrubbed_upstream,
+        )
+
+    def parse_audio(
+        self,
+        *,
+        audio_bytes: bytes,
+        mime_type: str,
+        gemini_api_key: str,
+        known_localities: list[str] | None = None,
+        stt_model: str = "gemini-3.1-flash-lite",
+    ) -> IntakeResult:
+        """Transcribe and normalize a voice note in a single fast multimodal pass."""
+        if not gemini_api_key:
+            raise RuntimeError("GEMINI_API_KEY is required for server-side voice note transcription.")
+        from google import genai
+        from google.genai import types
+
+        if self._gemini_client is None:
+            self._gemini_client = genai.Client(api_key=gemini_api_key)
+
+        prompt = (
+            f"{SYSTEM_PROMPT} "
+            'Also include key "x": verbatim spoken transcript (redact any phone/email/IDs).'
+        )
+        t0 = time.perf_counter()
+        resp = self._gemini_client.models.generate_content(
+            model=stt_model or "gemini-3.1-flash-lite",
+            contents=[
+                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/webm"),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                temperature=0.0,
+                max_output_tokens=160,
+                response_mime_type="application/json",
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
+            ),
+        )
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        content = (resp.text or "").strip()
+        parsed = self._extract_json(content, fallback_text="(voice note)")
+        raw_transcript = str(parsed.get("x") or parsed.get("transcript") or parsed.get("n") or parsed.get("normalized_english") or "").strip()
+        safe_transcript = scrub_pii(raw_transcript)
+        norm = scrub_pii(str(parsed.get("n") or parsed.get("normalized_english") or safe_transcript).strip())
+        lang = str(parsed.get("l") or parsed.get("language") or "unknown").strip()
+        taluka = str(parsed.get("t") or parsed.get("broad_location_taluka") or "").strip()
+        locality = str(parsed.get("a") or parsed.get("broad_location_locality") or "").strip()
+        if not locality and known_localities:
+            low = raw_transcript.lower()
+            for area in known_localities:
+                if area and area.lower() in low:
+                    locality = area
+                    break
+        missing_raw = parsed.get("m") if "m" in parsed else parsed.get("missing_details")
+
+        return IntakeResult(
+            raw_text=raw_transcript,
+            normalized_english=norm,
+            language=lang,
+            broad_location_taluka=taluka,
+            broad_location_locality=locality,
+            ai_summary=scrub_pii(str(parsed.get("summary") or norm).strip()),
+            missing_details=[str(x) for x in (missing_raw or [])],
+            model=f"{stt_model or 'gemini-3.1-flash-lite'} (voice)",
+            latency_ms=round(latency_ms, 2),
+            pii_scrubbed_upstream=safe_transcript != raw_transcript,
         )
 
     @staticmethod
