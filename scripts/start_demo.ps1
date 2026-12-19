@@ -36,7 +36,13 @@ if (-not $layaUp) {
     if (-not $layaUp) { Write-Host "[stage] Warning: laya-serve not ready yet; continuing (Flask will attach or fall back)." -ForegroundColor DarkYellow }
 }
 
-# 2. Optional clean reseed for unseen final-round CSV packs
+# 2. Stop any stale listener on $Port BEFORE reseeding so Windows releases demo_zero.db lock
+Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty OwningProcess -Unique |
+    ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+Start-Sleep -Milliseconds 500
+
+# 3. Optional clean reseed for unseen final-round CSV packs
 if ($Reseed) {
     if (Test-Path "$RepoRoot\demo_zero.db") {
         Remove-Item "$RepoRoot\demo_zero.db" -Force
@@ -44,12 +50,6 @@ if ($Reseed) {
     Write-Host "[stage] Reseeding demo_zero.db from CSV_DIR..." -ForegroundColor Cyan
     & "$RepoRoot\.venv\Scripts\python.exe" -m demo_zero.cli --reseed --check
 }
-
-# 3. Stop any stale listener on $Port and launch web app
-Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue |
-    Select-Object -ExpandProperty OwningProcess -Unique |
-    ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Milliseconds 300
 
 Write-Host "[stage] Starting AXIOM ZERO Web Server at http://127.0.0.1:$Port" -ForegroundColor Green
 Write-Host "[stage] Citizen Portal: http://127.0.0.1:$Port/ | Officer Console: http://127.0.0.1:$Port/console" -ForegroundColor Green
