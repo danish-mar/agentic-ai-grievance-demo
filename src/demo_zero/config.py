@@ -36,6 +36,27 @@ def resolve_csv_dir(explicit_csv_dir: str | None) -> Path:
     return DEFAULT_CSV_DIR
 
 
+def parse_officer_tokens(raw_tokens: str, fallback_token: str = "") -> dict[str, str]:
+    """Parse OFFICER_TOKENS ('alice:tok1,bob:tok2') with fallback to single OFFICER_API_TOKEN."""
+    out: dict[str, str] = {}
+    if raw_tokens.strip():
+        for entry in raw_tokens.split(","):
+            part = entry.strip()
+            if not part:
+                continue
+            if ":" in part:
+                name, tok = part.split(":", 1)
+                name = name.strip()
+                tok = tok.strip()
+                if name and tok:
+                    out[name] = tok
+            else:
+                out["duty_officer"] = part
+    if not out and fallback_token.strip():
+        out["duty_officer"] = fallback_token.strip()
+    return out
+
+
 @dataclass(frozen=True)
 class Settings:
     xkiro_api_key: str
@@ -54,10 +75,13 @@ class Settings:
     embedding_model: str
     voice_stt_model: str
     officer_api_token: str
+    officer_tokens: dict[str, str]
     confidence_threshold: float
     top2_sensitive_floor: float
     rag_sim_floor: float
     grounding_floor: float
+    dup_sim_cutoff: float
+    dup_cross_area_cutoff: float
     pii_prob_floor: float
     missing_info_threshold: float
     sla_open_load_floor: float
@@ -102,13 +126,19 @@ class Settings:
             langfuse_public_key=os.getenv("LANGFUSE_PUBLIC_KEY", "").strip(),
             langfuse_secret_key=os.getenv("LANGFUSE_SECRET_KEY", "").strip(),
             langfuse_host=langfuse_host,
-            embedding_model=os.getenv("EMBEDDING_MODEL", "gemini-embedding-001").strip(),
+            embedding_model=os.getenv("EMBEDDING_MODEL", "bge-small").strip(),
             voice_stt_model=os.getenv("VOICE_STT_MODEL", "gemini-3.1-flash-lite").strip(),
             officer_api_token=os.getenv("OFFICER_API_TOKEN", "").strip(),
+            officer_tokens=parse_officer_tokens(
+                os.getenv("OFFICER_TOKENS", ""),
+                os.getenv("OFFICER_API_TOKEN", ""),
+            ),
             confidence_threshold=float(os.getenv("CONFIDENCE_THRESHOLD", "0.80")),
             top2_sensitive_floor=float(os.getenv("TOP2_SENSITIVE_FLOOR", "0.15")),
-            rag_sim_floor=float(os.getenv("RAG_SIM_FLOOR", "0.72")),
-            grounding_floor=float(os.getenv("GROUNDING_FLOOR", "0.55")),
+            rag_sim_floor=float(os.getenv("RAG_SIM_FLOOR", "0.80")),
+            grounding_floor=float(os.getenv("GROUNDING_FLOOR", "0.75")),
+            dup_sim_cutoff=float(os.getenv("DUP_SIM_CUTOFF", "0.80")),
+            dup_cross_area_cutoff=float(os.getenv("DUP_CROSS_AREA_CUTOFF", "0.90")),
             pii_prob_floor=float(os.getenv("PII_PROB_FLOOR", "0.55")),
             missing_info_threshold=float(os.getenv("MISSING_INFO_THRESHOLD", "0.55")),
             sla_open_load_floor=float(os.getenv("SLA_OPEN_LOAD_FLOOR", "2.0")),

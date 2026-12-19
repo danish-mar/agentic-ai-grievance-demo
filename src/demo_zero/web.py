@@ -31,16 +31,26 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
     known_areas = db.get_known_localities()
     lock = threading.Lock()
     tracer = TraceRecorder(settings)
-    officer_token = settings.officer_api_token or secrets.token_urlsafe(16)
-    if not settings.officer_api_token:
-        print(f"[auth] Generated OFFICER_API_TOKEN for this session: {officer_token}", flush=True)
+    officer_tokens: dict[str, str] = dict(settings.officer_tokens)
+    if not officer_tokens:
+        gen_tok = settings.officer_api_token or secrets.token_urlsafe(16)
+        officer_tokens = {"duty_officer": gen_tok}
+        print(f"[auth] Generated OFFICER_API_TOKEN for duty_officer: {gen_tok}", flush=True)
+
+    def _authenticated_officer() -> str | None:
+        provided = (request.headers.get("X-Officer-Token") or "").strip()
+        if not provided:
+            return None
+        for officer_id, expected in officer_tokens.items():
+            if expected and hmac.compare_digest(provided, expected):
+                return officer_id
+        return None
 
     def _is_officer() -> bool:
-        provided = (request.headers.get("X-Officer-Token") or "").strip()
-        return bool(provided) and hmac.compare_digest(provided, officer_token)
+        return _authenticated_officer() is not None
 
     def _require_officer():
-        if not _is_officer():
+        if _authenticated_officer() is None:
             return jsonify({"error": "Valid X-Officer-Token header required."}), 401
         return None
 
@@ -174,6 +184,62 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
     def index():
         return render_template("index.html")
 
+    @app.get("/console")
+    def console_ui():
+        return render_template("console.html")
+
+    @app.get("/api/console/summary")
+    def api_console_summary():
+        origin = str(request.args.get("data_origin") or "").strip()
+        with lock:
+            summary = db.get_console_summary(data_origin=origin)
+        summary["decision_backend"] = decision_engine.MODEL_NAME if decision_engine else "offline"
+        summary["laya_serve_active"] = bool(decision_engine and "laya-serve" in decision_engine.MODEL_NAME)
+        summary["embedding_backend"] = db.embedder.model_name
+        summary["embedding_error"] = db.embedder.last_error
+        summary["has_langfuse"] = tracer.enabled
+        summary["intake_model"] = settings.xkiro_model if intake_client else "disabled"
+        summary["officer_auth_required"] = True
+        summary["version"] = "demo_zero v1.0.0"
+        return jsonify(summary)
+
+    @app.get("/api/officer/me")
+    def api_officer_me():
+        officer_id = _authenticated_officer()
+        if officer_id is None:
+            return jsonify({"error": "Valid X-Officer-Token header required."}), 401
+        return jsonify({"officer_id": officer_id})
+
+    @app.get("/api/console/groups")
+    def api_console_groups():
+        denied = _require_officer()
+        if denied:
+            return denied
+        with lock:
+            items = db.list_incident_groups(status=str(request.args.get("status") or "").strip())
+        return jsonify({"items": items})
+
+    @app.get("/api/console/work-orders")
+    def api_console_work_orders():
+        denied = _require_officer()
+        if denied:
+            return denied
+        with lock:
+            items = db.list_work_orders(
+                event_type=str(request.args.get("event_type") or "").strip(),
+                limit=int(request.args.get("limit") or 100),
+            )
+        return jsonify({"items": items})
+
+    @app.get("/api/console/overdue")
+    def api_console_overdue():
+        denied = _require_officer()
+        if denied:
+            return denied
+        with lock:
+            items = db.list_overdue_tickets(limit=int(request.args.get("limit") or 60))
+        return jsonify({"items": items})
+
     @app.get("/api/meta")
     def api_meta():
         with lock:
@@ -298,6 +364,9 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 review_queue=str(request.args.get("review_queue") or "").strip(),
                 sla_alert=str(request.args.get("sla_alert") or "").strip(),
                 group_id=str(request.args.get("group_id") or "").strip(),
+                search=str(request.args.get("search") or "").strip(),
+                priority=str(request.args.get("priority") or "").strip(),
+                data_origin=str(request.args.get("data_origin") or "").strip(),
             )
         return jsonify({"items": rows})
 
@@ -353,43 +422,45 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
 
     @app.patch("/api/grievances/<grievance_id>/assign")
     def api_officer_assign(grievance_id: str):
-        denied = _require_officer()
-        if denied:
-            return denied
+        officer_id = _authenticated_officer()
+        if officer_id is None:
+            return jsonify({"error": "Valid X-Officer-Token header required."}), 401
         body = request.get_json(silent=True) or {}
         dept_id = str(body.get("department_id") or "").strip().upper()
         assignee = str(body.get("assignee") or "").strip()
         if not dept_id:
             return jsonify({"error": "department_id is required."}), 400
         with lock:
-            g = db.officer_assign(grievance_id.strip().upper(), dept_id, assignee)
+            g = db.officer_assign(grievance_id.strip().upper(), dept_id, assignee, officer_id=officer_id)
         if not g:
             return jsonify({"error": f"Ticket or department not found."}), 404
         return jsonify(g)
 
     @app.patch("/api/grievances/<grievance_id>/status")
     def api_officer_status(grievance_id: str):
-        denied = _require_officer()
-        if denied:
-            return denied
+        officer_id = _authenticated_officer()
+        if officer_id is None:
+            return jsonify({"error": "Valid X-Officer-Token header required."}), 401
         body = request.get_json(silent=True) or {}
         status = str(body.get("status") or "Resolved").strip()
         resolution_text = str(body.get("resolution_text") or "Resolved by duty officer.").strip()
         with lock:
-            g = db.officer_update_status(grievance_id.strip().upper(), status, resolution_text)
+            g = db.officer_update_status(
+                grievance_id.strip().upper(), status, resolution_text, officer_id=officer_id
+            )
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
         return jsonify(g)
 
     @app.patch("/api/groups/<group_id>")
     def api_group_action(group_id: str):
-        denied = _require_officer()
-        if denied:
-            return denied
+        officer_id = _authenticated_officer()
+        if officer_id is None:
+            return jsonify({"error": "Valid X-Officer-Token header required."}), 401
         body = request.get_json(silent=True) or {}
         action = str(body.get("action") or "APPROVE").strip().upper()
         with lock:
-            res = db.update_group_status(group_id.strip().upper(), action)
+            res = db.update_group_status(group_id.strip().upper(), action, officer_id=officer_id)
         if not res:
             return jsonify({"error": f"Group {group_id} not found."}), 404
         return jsonify(res)

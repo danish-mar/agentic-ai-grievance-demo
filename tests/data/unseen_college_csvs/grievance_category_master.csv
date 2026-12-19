@@ -1,0 +1,13 @@
+﻿category_id,category,subcategory,responsible_department_id,responsible_department,default_assignee,sla_days,sensitive,identity_hiding,default_priority,auto_resolution_allowed,policy_note
+COL01,Hostel,Drinking water purifier not working,DEP01,Hostel & Mess Cell,Hostel Warden,2,False,False,HIGH,True,Dispatch maintenance plumber and request student confirmation.
+COL02,Hostel,Mess food hygiene / stale meal,DEP01,Hostel & Mess Cell,Mess Committee,2,False,False,MEDIUM,True,Log inspection ticket with mess contractor.
+COL03,Network,Hostel Wi-Fi outage / slow speed,DEP02,IT & Campus Network,Network Admin,2,False,False,MEDIUM,True,Assign router check to IT desk.
+COL04,Network,Lab computer / projector fault,DEP02,IT & Campus Network,Lab Technician,3,False,False,LOW,True,Queue IT hardware repair ticket.
+COL05,Electrical,Classroom fan or light not working,DEP03,Estate & Electrical Maintenance,Estate Supervisor,3,False,False,LOW,True,Assign electrician for fixture replacement.
+COL06,Electrical,Exposed lab wire / electrical hazard,DEP03,Estate & Electrical Maintenance,Chief Engineer,1,True,True,CRITICAL,False,Mandatory human safety review; never auto-close.
+COL07,Academics,Delayed marksheet / bonafide certificate,DEP04,Academic & Exam Cell,Exam Clerk,7,False,False,LOW,True,Verify exam ledger and update student.
+COL08,Academics,Exam fee / hall ticket portal error,DEP04,Academic & Exam Cell,Portal Admin,3,False,False,MEDIUM,True,Check payment reconciliation in exam cell.
+COL09,Safety,Ragging / bullying in hostel or campus,DEP05,Internal Complaints Committee,ICC Chairperson,1,True,True,CRITICAL,False,Confidential ICC review; protect reporter identity.
+COL10,Safety,Harassment or misconduct complaint,DEP05,Internal Complaints Committee,ICC Officer,1,True,True,CRITICAL,False,Mandatory human review; identity hidden.
+COL11,Library,Library book / study room issue,DEP06,Central Library & Transport,Librarian,5,False,False,LOW,True,Log library desk follow-up.
+COL12,Transport,Campus shuttle delay / route miss,DEP06,Central Library & Transport,Transport Officer,3,False,False,MEDIUM,True,Log route timing check with shuttle vendor.

@@ -28,9 +28,9 @@ class IntakeResult:
 
 
 SYSTEM_PROMPT = (
-    "Translate Marathi/Hindi/Minglish/English grievance faithfully to English. "
-    "Return compact JSON only (no markdown, no whitespace, no invented facts): "
-    '{"n":english,"l":"mr|hi|en|mixed","t":taluka_or_empty,"a":locality_or_empty,"m":[missing]}. '
+    "Translate Marathi/Hindi/Minglish/English grievance faithfully into clear English. "
+    "Return compact JSON only (no markdown, no invented facts): "
+    '{"n":"<translated English complaint>","l":"mr|hi|en|mixed","t":"<taluka or empty>","a":"<locality or empty>","m":[]}. '
     'Add "location" to m when both t and a are empty.'
 )
 
@@ -166,6 +166,8 @@ class XKiroIntake:
         latency_ms = (time.perf_counter() - t0) * 1000.0
         parsed = self._extract_json(content, fallback_text=upstream_text)
         norm = str(parsed.get("n") or parsed.get("normalized_english") or upstream_text).strip()
+        if norm.lower() in {"english", "mr", "hi", "en", "mixed", "<translated english complaint>"}:
+            norm = upstream_text
         lang = str(parsed.get("l") or parsed.get("language") or "unknown").strip()
         taluka = str(parsed.get("t") or parsed.get("broad_location_taluka") or "").strip()
         locality = str(parsed.get("a") or parsed.get("broad_location_locality") or "").strip()
@@ -210,7 +212,7 @@ class XKiroIntake:
 
         prompt = (
             f"{SYSTEM_PROMPT} "
-            'Also include key "x": verbatim spoken transcript (redact any phone/email/IDs).'
+            'Also include key "x":"<verbatim spoken complaint transcript, redacting phone/email/IDs>".'
         )
         t0 = time.perf_counter()
         resp = self._gemini_client.models.generate_content(
@@ -232,6 +234,8 @@ class XKiroIntake:
         raw_transcript = str(parsed.get("x") or parsed.get("transcript") or parsed.get("n") or parsed.get("normalized_english") or "").strip()
         safe_transcript = scrub_pii(raw_transcript)
         norm = scrub_pii(str(parsed.get("n") or parsed.get("normalized_english") or safe_transcript).strip())
+        if norm.lower() in {"english", "mr", "hi", "en", "mixed", "<translated english complaint>"}:
+            norm = safe_transcript
         lang = str(parsed.get("l") or parsed.get("language") or "unknown").strip()
         taluka = str(parsed.get("t") or parsed.get("broad_location_taluka") or "").strip()
         locality = str(parsed.get("a") or parsed.get("broad_location_locality") or "").strip()

@@ -66,7 +66,12 @@ def process_confirmed_grievance(
 
         precedents = db.find_precedents(normalized_english, category["category_id"], top_k=3)
         dup_match = db.find_duplicate_candidate(
-            normalized_english, category["category_id"], taluka, locality
+            normalized_english,
+            category["category_id"],
+            taluka,
+            locality,
+            sim_cutoff=settings.dup_sim_cutoff,
+            cross_area_cutoff=settings.dup_cross_area_cutoff,
         )
         sla_stats = db.compute_sla_stats(
             category["category_id"], department["department_id"], int(category["sla_days"])

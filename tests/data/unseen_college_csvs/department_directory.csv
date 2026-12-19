@@ -1,0 +1,7 @@
+﻿department_id,department_name,service_scope,jurisdiction_type,jurisdiction_mapping,contact_email_demo,contact_channel,mock_webhook_id,is_real_contact,notes
+DEP01,Hostel & Mess Cell,"Hostel rooms, mess food, drinking water",Campus,Hostel Block A-D,hostel@campus.invalid,Mock email + webhook,MOCK-WEBHOOK-DEP01,False,Unseen college test dept
+DEP02,IT & Campus Network,"Wi-Fi, lab PCs, portal login",Campus,All Academic Blocks,it@campus.invalid,Mock email + webhook,MOCK-WEBHOOK-DEP02,False,Unseen college test dept
+DEP03,Estate & Electrical Maintenance,"Fans, lights, electrical hazards",Campus,Labs & Corridors,estate@campus.invalid,Mock email + webhook,MOCK-WEBHOOK-DEP03,False,Unseen college test dept
+DEP04,Academic & Exam Cell,"Marksheets, hall tickets, exam malpractice",Campus,Admin Building,exam@campus.invalid,Mock email + webhook,MOCK-WEBHOOK-DEP04,False,Unseen college test dept
+DEP05,Internal Complaints Committee,"Ragging, harassment, student safety",Campus,Campus-wide,icc@campus.invalid,Mock email + webhook,MOCK-WEBHOOK-DEP05,False,Unseen college test dept
+DEP06,Central Library & Transport,"Library books, shuttle buses",Campus,Library & Gate 1,lib@campus.invalid,Mock email + webhook,MOCK-WEBHOOK-DEP06,False,Unseen college test dept

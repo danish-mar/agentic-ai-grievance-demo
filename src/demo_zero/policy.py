@@ -87,23 +87,26 @@ def assess_sla_risk(
     overdue_open = getattr(stats, "overdue_open_count", 0)
     open_load = getattr(stats, "open_load_ratio", 0.0)
 
+    # Multi-signal calibrated HIGH rule avoids alert fatigue on high-breach datasets.
     is_high = (
-        (stats.sample_size > 0 and stats.breach_rate >= 0.75)
-        or (stats.sample_size > 0 and overrun_ratio >= 2.0)
+        (stats.sample_size > 0 and stats.breach_rate >= 0.75 and overrun_ratio >= 2.5)
+        or (stats.sample_size > 0 and overrun_ratio >= 4.0)
         or recurrence_count >= 3
-        or open_load >= open_load_floor
     )
     if is_high:
         tier = "HIGH"
-    elif (stats.sample_size > 0 and stats.breach_rate >= 0.50) or overdue_open > 0:
+    elif (
+        (stats.sample_size > 0 and (stats.breach_rate >= 0.50 or overrun_ratio >= 2.0))
+        or open_load >= open_load_floor
+    ):
         tier = "MODERATE"
     else:
         tier = "LOW"
 
     reason = (
         f"{stats.tier} P75: {stats.p75_days:.1f}d vs {sla_days}d SLA "
-        f"(n={stats.sample_size}, {breach_pct:.1f}% breach, overdue_open={overdue_open}, "
-        f"open_load={open_load:.2f}x, recurrence={recurrence_count})"
+        f"(n={stats.sample_size}, {breach_pct:.1f}% breach, overrun={overrun_ratio:.2f}x, "
+        f"cat_overdue={overdue_open}, dept_load={open_load:.2f}x, recurrence={recurrence_count})"
     )
     return SLAAssessment(risk_tier=tier, alert=is_high, reason=reason)
 
@@ -116,8 +119,8 @@ def evaluate_policy_gate(
     has_sensitive_term_hit: bool = False,
     conf_threshold: float = 0.80,
     top2_prob_floor: float = 0.15,
-    rag_sim_floor: float = 0.72,
-    grounding_floor: float = 0.55,
+    rag_sim_floor: float = 0.80,
+    grounding_floor: float = 0.75,
     pii_prob_floor: float = 0.55,
 ) -> tuple[str, list[str], str]:
     reasons: list[str] = []

@@ -53,7 +53,7 @@ class SLAStats:
 class GrievanceDB:
     def __init__(self, db_path: Path, embedder: EmbeddingProvider | None = None) -> None:
         self.db_path = db_path
-        self.embedder = embedder or EmbeddingProvider()
+        self.embedder = embedder or EmbeddingProvider(model="local")
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON;")
@@ -399,9 +399,10 @@ class GrievanceDB:
         category_id: str,
         taluka: str,
         locality: str,
-        sim_cutoff: float = 0.72,
+        sim_cutoff: float = 0.80,
+        cross_area_cutoff: float = 0.90,
     ) -> dict[str, Any] | None:
-        """Bucket-B dense vector lookup over live/recent open complaints in the same zone/locality."""
+        """Bucket-B dense vector lookup over live/recent open complaints without locality-only bypass."""
         self.ensure_embeddings()
         q_vec = self.embedder.embed_one(query_text)
         rows = self.conn.execute(
@@ -420,23 +421,31 @@ class GrievanceDB:
         ).fetchall()
 
         area_q = (locality or taluka).strip().lower()
+        best: dict[str, Any] | None = None
+        best_sim = -1.0
         for row in rows:
             d = dict(row)
             blob = d.pop("vector_blob", None)
             area_r = (d["broad_location_locality"] or d["broad_location_taluka"] or "").strip().lower()
-            if area_q and area_r and area_q != area_r and area_q not in area_r and area_r not in area_q:
-                continue
+            same_area = bool(
+                area_q and area_r and (area_q == area_r or area_q in area_r or area_r in area_q)
+            )
             if blob is not None:
                 sim = cosine_similarity(q_vec, unpack_vector(blob))
             else:
                 q_tokens = tokenize(query_text)
                 r_tokens = tokenize(d["normalized_text"] or d["raw_text"])
                 sim = (len(q_tokens & r_tokens) / len(q_tokens | r_tokens)) if (q_tokens and r_tokens) else 0.0
-            effective_cutoff = sim_cutoff if self.embedder.is_remote else 0.45
-            if sim >= effective_cutoff or (area_q and area_q == area_r):
-                d["similarity"] = round(max(sim, 0.78 if area_q and area_q == area_r else sim), 3)
-                return d
-        return None
+            if same_area:
+                effective_cutoff = sim_cutoff if self.embedder.is_remote else 0.45
+            else:
+                effective_cutoff = cross_area_cutoff if self.embedder.is_remote else 0.85
+            if sim >= effective_cutoff and sim > best_sim:
+                d["similarity"] = round(sim, 3)
+                d["match_scope"] = "SAME_AREA" if same_area else "CROSS_AREA"
+                best = d
+                best_sim = sim
+        return best
 
     def _snapshot_ref_date(self) -> str:
         """Anchor static CSV history SLA checks to the dataset's latest date so stale seeds don't all look overdue."""
@@ -453,22 +462,28 @@ class GrievanceDB:
         return datetime.now(timezone.utc).date().isoformat()
 
     def compute_sla_stats(self, category_id: str, department_id: str, sla_days: int) -> SLAStats:
-        """Hierarchical fallback combining resolved durations with right-censored overdue open backlog."""
+        """Hierarchical resolved-only baseline (Category n>=15 -> Dept n>=10) with category-scoped overdue count."""
         ref_date = self._snapshot_ref_date()
+
+        # Resolved-only turnaround baseline prevents stale open rows from blowing P75 > 30 days.
         cat_rows = self.conn.execute(
             """
-            SELECT julianday(resolution_date) - julianday(submission_date) AS dur, sla_days, 1 AS is_resolved
+            SELECT julianday(resolution_date) - julianday(submission_date) AS dur, sla_days
             FROM grievances
             WHERE category_id = ? AND resolution_date IS NOT NULL AND submission_date IS NOT NULL
-            UNION ALL
-            SELECT (CASE WHEN data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(submission_date) AS dur,
-                   sla_days, 0 AS is_resolved
-            FROM grievances
+            """,
+            (category_id,),
+        ).fetchall()
+
+        # Strictly category-scoped overdue open count so summing across categories never double-counts.
+        cat_overdue_open = self.conn.execute(
+            """
+            SELECT COUNT(*) FROM grievances
             WHERE category_id = ? AND status NOT IN ('Resolved', 'Closed') AND submission_date IS NOT NULL
               AND ((CASE WHEN data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(submission_date)) > sla_days
             """,
-            (category_id, ref_date, category_id, ref_date),
-        ).fetchall()
+            (category_id, ref_date),
+        ).fetchone()[0]
 
         dept_open = self.conn.execute(
             """
@@ -478,7 +493,7 @@ class GrievanceDB:
             """,
             (department_id, ref_date),
         ).fetchone()[0]
-        dept_resolved_30d = self.conn.execute(
+        dept_resolved_window = self.conn.execute(
             """
             SELECT COUNT(*) FROM grievances
             WHERE department_id = ? AND resolution_date IS NOT NULL
@@ -489,54 +504,59 @@ class GrievanceDB:
             """,
             (department_id, ref_date),
         ).fetchone()[0]
-        open_load_ratio = round(float(dept_open) / max(1, int(dept_resolved_30d)), 2)
+        open_load_ratio = round(float(dept_open) / max(1, int(dept_resolved_window)), 2)
 
         if len(cat_rows) >= 15:
-            return self._summarize_durations("CATEGORY", cat_rows, open_load_ratio)
+            return self._summarize_durations("CATEGORY", cat_rows, int(cat_overdue_open), open_load_ratio)
 
         dept_rows = self.conn.execute(
             """
-            SELECT julianday(resolution_date) - julianday(submission_date) AS dur, sla_days, 1 AS is_resolved
+            SELECT julianday(resolution_date) - julianday(submission_date) AS dur, sla_days
             FROM grievances
             WHERE department_id = ? AND resolution_date IS NOT NULL AND submission_date IS NOT NULL
-            UNION ALL
-            SELECT (CASE WHEN data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(submission_date) AS dur,
-                   sla_days, 0 AS is_resolved
-            FROM grievances
-            WHERE department_id = ? AND status NOT IN ('Resolved', 'Closed') AND submission_date IS NOT NULL
-              AND ((CASE WHEN data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(submission_date)) > sla_days
             """,
-            (department_id, ref_date, department_id, ref_date),
+            (department_id,),
         ).fetchall()
 
         if len(dept_rows) >= 10:
-            return self._summarize_durations("DEPARTMENT", dept_rows, open_load_ratio)
+            return self._summarize_durations("DEPARTMENT", dept_rows, int(cat_overdue_open), open_load_ratio)
 
         if cat_rows:
-            return self._summarize_durations("CATEGORY_SMALL_N", cat_rows, open_load_ratio)
+            return self._summarize_durations("CATEGORY_SMALL_N", cat_rows, int(cat_overdue_open), open_load_ratio)
         return SLAStats(
             tier="DEFAULT",
             sample_size=0,
             breach_rate=0.0,
             p75_days=float(sla_days),
-            overdue_open_count=0,
+            overdue_open_count=int(cat_overdue_open),
             open_load_ratio=open_load_ratio,
         )
 
     @staticmethod
-    def _summarize_durations(tier: str, rows: list[sqlite3.Row], open_load_ratio: float = 0.0) -> SLAStats:
+    def _summarize_durations(
+        tier: str,
+        rows: list[sqlite3.Row],
+        overdue_open_count: int = 0,
+        open_load_ratio: float = 0.0,
+    ) -> SLAStats:
         durs = sorted(max(0.0, float(r["dur"])) for r in rows if r["dur"] is not None)
         if not durs:
-            return SLAStats(tier=tier, sample_size=0, breach_rate=0.0, p75_days=0.0, open_load_ratio=open_load_ratio)
+            return SLAStats(
+                tier=tier,
+                sample_size=0,
+                breach_rate=0.0,
+                p75_days=0.0,
+                overdue_open_count=overdue_open_count,
+                open_load_ratio=open_load_ratio,
+            )
         breaches = sum(1 for r in rows if r["dur"] is not None and float(r["dur"]) > float(r["sla_days"]))
-        overdue_open = sum(1 for r in rows if int(r["is_resolved"]) == 0)
         idx = min(len(durs) - 1, math.ceil(0.75 * len(durs)) - 1)
         return SLAStats(
             tier=tier,
             sample_size=len(durs),
             breach_rate=round(breaches / len(durs), 4),
             p75_days=round(durs[idx], 1),
-            overdue_open_count=overdue_open,
+            overdue_open_count=overdue_open_count,
             open_load_ratio=open_load_ratio,
         )
 
@@ -893,13 +913,20 @@ class GrievanceDB:
             "created_at": now_iso,
         }
 
-    def officer_assign(self, grievance_id: str, department_id: str, assignee: str) -> dict[str, Any] | None:
+    def officer_assign(
+        self,
+        grievance_id: str,
+        department_id: str,
+        assignee: str,
+        *,
+        officer_id: str = "duty_officer",
+    ) -> dict[str, Any] | None:
         row = self.get_grievance(grievance_id)
         dept = self.get_department(department_id)
         if not row or not dept:
             return None
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        new_assignee = assignee.strip() or row.get("assignee") or "Duty Officer"
+        new_assignee = assignee.strip() or row.get("assignee") or officer_id
         self.conn.execute(
             "UPDATE grievances SET department_id = ?, assignee = ? WHERE grievance_id = ?",
             (department_id, new_assignee, grievance_id),
@@ -909,7 +936,11 @@ class GrievanceDB:
             INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
             VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'ASSIGN', 'Officer Reassignment', ?, ?)
             """,
-            (grievance_id, f"Reassigned to {department_id} ({dept['department_name']}) / {new_assignee}", now_iso),
+            (
+                grievance_id,
+                f"[officer={officer_id}] Reassigned to {department_id} ({dept['department_name']}) / {new_assignee}",
+                now_iso,
+            ),
         )
         self.conn.commit()
         return self.get_grievance(grievance_id)
@@ -981,10 +1012,15 @@ class GrievanceDB:
         review_queue: str = "",
         sla_alert: str = "",
         group_id: str = "",
+        search: str = "",
+        priority: str = "",
+        data_origin: str = "",
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
-        if status:
+        if status == "ALL":
+            pass
+        elif status:
             clauses.append("g.status = ?")
             params.append(status)
         else:
@@ -997,6 +1033,21 @@ class GrievanceDB:
         if group_id:
             clauses.append("g.incident_group_id = ?")
             params.append(group_id)
+        if priority:
+            clauses.append("UPPER(g.priority) = ?")
+            params.append(priority.upper())
+        if data_origin:
+            clauses.append("g.data_origin = ?")
+            params.append(data_origin)
+        if search:
+            like = f"%{search.lower()}%"
+            clauses.append(
+                "(LOWER(g.grievance_id) LIKE ? OR LOWER(c.subcategory) LIKE ? OR LOWER(d.department_name) LIKE ? "
+                "OR LOWER(COALESCE(g.broad_location_locality, '')) LIKE ? OR LOWER(COALESCE(g.broad_location_taluka, '')) LIKE ? "
+                "OR LOWER(COALESCE(g.masked_text, '')) LIKE ?)"
+            )
+            params.extend([like, like, like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(limit, 200)))
         rows = self.conn.execute(
             f"""
@@ -1004,12 +1055,13 @@ class GrievanceDB:
                    g.assignee, g.priority, g.urgency, g.sentiment, g.confidence, g.status, g.review_queue,
                    g.ai_summary, g.policy_rule_applied, g.sla_alert, g.sla_risk_tier, g.sla_risk_reason,
                    g.incident_group_id, ig.status AS group_status, g.sensitive, g.identity_hiding,
-                   g.masked_text, g.disputed, g.langfuse_trace_url, g.broad_location_taluka, g.broad_location_locality, g.data_origin
+                   g.masked_text, g.disputed, g.langfuse_trace_url, g.broad_location_taluka,
+                   g.broad_location_locality, g.data_origin, g.submission_date, g.due_date, g.sla_days
             FROM grievances g
             JOIN categories c ON g.category_id = c.category_id
             JOIN departments d ON g.department_id = d.department_id
             LEFT JOIN incident_groups ig ON g.incident_group_id = ig.group_id
-            WHERE {' AND '.join(clauses)}
+            {where_sql}
             ORDER BY CASE g.data_origin WHEN 'LIVE_DEMO' THEN 0 ELSE 1 END,
                      g.disputed DESC, g.sla_alert DESC, g.sensitive DESC, g.submission_date DESC
             LIMIT ?
@@ -1018,7 +1070,14 @@ class GrievanceDB:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def officer_update_status(self, grievance_id: str, status: str, resolution_text: str) -> dict[str, Any] | None:
+    def officer_update_status(
+        self,
+        grievance_id: str,
+        status: str,
+        resolution_text: str,
+        *,
+        officer_id: str = "duty_officer",
+    ) -> dict[str, Any] | None:
         row = self.get_grievance(grievance_id)
         if not row:
             return None
@@ -1039,7 +1098,7 @@ class GrievanceDB:
             INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
             VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'OFFICER_UPDATE', 'Human Officer Review', ?, ?)
             """,
-            (grievance_id, f"Officer updated status to {status}: {resolution_text}", now_iso),
+            (grievance_id, f"[officer={officer_id}] Updated status to {status}: {resolution_text}", now_iso),
         )
 
         # Fan-out notifications to all linked tickets if part of an APPROVED duplicate group
@@ -1062,15 +1121,261 @@ class GrievanceDB:
         self.conn.commit()
         return self.get_grievance(grievance_id)
 
-    def update_group_status(self, group_id: str, action: str) -> dict[str, Any] | None:
+    def update_group_status(
+        self,
+        group_id: str,
+        action: str,
+        *,
+        officer_id: str = "duty_officer",
+    ) -> dict[str, Any] | None:
         status = "APPROVED" if action.upper() == "APPROVE" else "SPLIT"
-        cur = self.conn.execute(
+        grp = self.conn.execute("SELECT group_id FROM incident_groups WHERE group_id = ?", (group_id,)).fetchone()
+        if not grp:
+            return None
+        linked = self.conn.execute(
+            "SELECT grievance_id FROM grievances WHERE incident_group_id = ?", (group_id,)
+        ).fetchall()
+        self.conn.execute(
             "UPDATE incident_groups SET status = ? WHERE group_id = ?",
             (status, group_id),
         )
-        if cur.rowcount == 0:
-            return None
         if status == "SPLIT":
             self.conn.execute("UPDATE grievances SET incident_group_id = NULL WHERE incident_group_id = ?", (group_id,))
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if linked:
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                VALUES (?, 'HUMAN_OFFICER', NULL, NULL, ?, 'Duplicate Group Review', ?, ?)
+                """,
+                (
+                    linked[0]["grievance_id"],
+                    f"GROUP_{status}",
+                    f"[officer={officer_id}] Set group {group_id} to {status} ({len(linked)} linked ticket(s)).",
+                    now_iso,
+                ),
+            )
         self.conn.commit()
-        return {"group_id": group_id, "status": status}
+        return {"group_id": group_id, "status": status, "officer_id": officer_id}
+
+    def get_console_summary(self, *, data_origin: str = "") -> dict[str, Any]:
+        """Non-PII aggregate metrics for the Civic Operations Console Overview, SLA Watch & Departments."""
+        ref_date = self._snapshot_ref_date()
+        origin_clause = "WHERE data_origin = ?" if data_origin else ""
+        origin_params: tuple[Any, ...] = (data_origin,) if data_origin else ()
+
+        total_grievances = self.conn.execute(
+            f"SELECT COUNT(*) FROM grievances {origin_clause}", origin_params
+        ).fetchone()[0]
+        synthetic_count = self.conn.execute(
+            "SELECT COUNT(*) FROM grievances WHERE data_origin = 'SYNTHETIC_DEMO'"
+        ).fetchone()[0]
+        live_count = self.conn.execute(
+            "SELECT COUNT(*) FROM grievances WHERE data_origin = 'LIVE_DEMO'"
+        ).fetchone()[0]
+        pending_conf = self.conn.execute(
+            f"SELECT COUNT(*) FROM grievances {origin_clause + (' AND ' if origin_clause else 'WHERE ')}status = 'Pending Citizen Confirmation'",
+            origin_params,
+        ).fetchone()[0]
+        human_review_open = self.conn.execute(
+            f"SELECT COUNT(*) FROM grievances {origin_clause + (' AND ' if origin_clause else 'WHERE ')}review_queue = 'HUMAN_REVIEW' AND status IN ('Submitted', 'In Progress')",
+            origin_params,
+        ).fetchone()[0]
+        incident_groups_total = self.conn.execute("SELECT COUNT(*) FROM incident_groups").fetchone()[0]
+        incident_groups_suggested = self.conn.execute(
+            "SELECT COUNT(*) FROM incident_groups WHERE status = 'SUGGESTED'"
+        ).fetchone()[0]
+        work_orders_total = self.conn.execute("SELECT COUNT(*) FROM work_orders").fetchone()[0]
+        audit_events_total = self.conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+        emb_row = self.conn.execute(
+            "SELECT model, COUNT(*) AS cnt FROM grievance_embeddings GROUP BY model ORDER BY cnt DESC LIMIT 1"
+        ).fetchone()
+        embeddings_total = int(emb_row["cnt"]) if emb_row else 0
+        embedding_model = str(emb_row["model"]) if emb_row else self.embedder.model_name
+
+        band_rows = self.conn.execute(
+            f"""
+            SELECT
+              CASE
+                WHEN age <= 3 THEN '1-3 days'
+                WHEN age <= 7 THEN '4-7 days'
+                WHEN age <= 14 THEN '8-14 days'
+                ELSE '> 14 days'
+              END AS band,
+              COUNT(*) AS cnt
+            FROM (
+              SELECT (CASE WHEN data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(submission_date) AS age
+              FROM grievances
+              {origin_clause + (' AND ' if origin_clause else 'WHERE ')}status NOT IN ('Resolved', 'Closed') AND submission_date IS NOT NULL
+            )
+            GROUP BY band
+            """,
+            (ref_date, *origin_params),
+        ).fetchall()
+        band_map = {str(r["band"]): int(r["cnt"]) for r in band_rows}
+        age_bands = [
+            {"label": lbl, "count": band_map.get(lbl, 0)}
+            for lbl in ("1-3 days", "4-7 days", "8-14 days", "> 14 days")
+        ]
+
+        overdue_open_total = self.conn.execute(
+            f"""
+            SELECT COUNT(*) FROM grievances
+            {origin_clause + (' AND ' if origin_clause else 'WHERE ')}status NOT IN ('Resolved', 'Closed')
+              AND submission_date IS NOT NULL
+              AND ((CASE WHEN data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(submission_date)) > sla_days
+            """,
+            (*origin_params, ref_date),
+        ).fetchone()[0]
+        synthetic_overdue_open = self.conn.execute(
+            """
+            SELECT COUNT(*) FROM grievances
+            WHERE data_origin = 'SYNTHETIC_DEMO' AND status NOT IN ('Resolved', 'Closed')
+              AND submission_date IS NOT NULL AND (julianday(?) - julianday(submission_date)) > sla_days
+            """,
+            (ref_date,),
+        ).fetchone()[0]
+        live_overdue_open = self.conn.execute(
+            """
+            SELECT COUNT(*) FROM grievances
+            WHERE data_origin != 'SYNTHETIC_DEMO' AND status NOT IN ('Resolved', 'Closed')
+              AND submission_date IS NOT NULL AND (julianday('now') - julianday(submission_date)) > sla_days
+            """
+        ).fetchone()[0]
+
+        def _series_10(table: str, date_col: str) -> list[int]:
+            rows = self.conn.execute(
+                f"SELECT substr({date_col}, 1, 7) AS ym, COUNT(*) AS cnt FROM {table} WHERE {date_col} IS NOT NULL GROUP BY ym ORDER BY ym DESC LIMIT 10"
+            ).fetchall()
+            vals = [int(r["cnt"]) for r in reversed(rows)]
+            return vals if vals else [0]
+
+        sparklines = {
+            "grievances": _series_10("grievances", "submission_date"),
+            "incident_groups": _series_10("incident_groups", "created_at"),
+            "work_orders": _series_10("work_orders", "created_at"),
+            "audit_logs": _series_10("audit_logs", "timestamp"),
+        }
+
+        dept_rows = self.conn.execute(
+            """
+            SELECT d.department_id, d.department_name, d.mock_webhook_id,
+                   COUNT(g.grievance_id) AS total,
+                   SUM(CASE WHEN g.status NOT IN ('Resolved', 'Closed') THEN 1 ELSE 0 END) AS open_count,
+                   SUM(CASE WHEN g.status IN ('Resolved', 'Closed') THEN 1 ELSE 0 END) AS resolved_count,
+                   SUM(CASE WHEN g.status NOT IN ('Resolved', 'Closed') AND g.submission_date IS NOT NULL
+                             AND ((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) > g.sla_days
+                            THEN 1 ELSE 0 END) AS overdue_count,
+                   ROUND(100.0 * SUM(CASE WHEN g.resolution_date IS NOT NULL
+                             AND (julianday(g.resolution_date) - julianday(g.submission_date)) > g.sla_days
+                            THEN 1 ELSE 0 END) / MAX(1, SUM(CASE WHEN g.resolution_date IS NOT NULL THEN 1 ELSE 0 END)), 1) AS breach_pct
+            FROM departments d
+            LEFT JOIN grievances g ON d.department_id = g.department_id
+            GROUP BY d.department_id
+            ORDER BY overdue_count DESC, open_count DESC, d.department_id ASC
+            """,
+            (ref_date,),
+        ).fetchall()
+
+        return {
+            "snapshot_ref_date": ref_date,
+            "total_grievances": int(total_grievances),
+            "synthetic_count": int(synthetic_count),
+            "live_count": int(live_count),
+            "pending_confirmation": int(pending_conf),
+            "human_review_open": int(human_review_open),
+            "incident_groups_total": int(incident_groups_total),
+            "incident_groups_suggested": int(incident_groups_suggested),
+            "work_orders_total": int(work_orders_total),
+            "audit_events_total": int(audit_events_total),
+            "overdue_open_total": int(overdue_open_total),
+            "synthetic_overdue_open": int(synthetic_overdue_open),
+            "live_overdue_open": int(live_overdue_open),
+            "embeddings_total": embeddings_total,
+            "embedding_model": embedding_model,
+            "age_bands": age_bands,
+            "sparklines": sparklines,
+            "top_breaches": self.top_breaching_categories(10),
+            "departments": [dict(r) for r in dept_rows],
+        }
+
+    def list_incident_groups(self, *, status: str = "") -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if status and status != "ALL":
+            clauses.append("ig.status = ?")
+            params.append(status.upper())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.conn.execute(
+            f"""
+            SELECT ig.group_id, ig.category_id, c.subcategory, d.department_name,
+                   ig.broad_locality, ig.status, ig.created_at
+            FROM incident_groups ig
+            LEFT JOIN categories c ON ig.category_id = c.category_id
+            LEFT JOIN departments d ON c.responsible_department_id = d.department_id
+            {where_sql}
+            ORDER BY CASE ig.status WHEN 'SUGGESTED' THEN 0 WHEN 'APPROVED' THEN 1 ELSE 2 END, ig.created_at DESC
+            """,
+            params,
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            members = self.conn.execute(
+                "SELECT grievance_id FROM grievances WHERE incident_group_id = ? ORDER BY submission_date DESC",
+                (item["group_id"],),
+            ).fetchall()
+            item["member_ids"] = [str(m["grievance_id"]) for m in members]
+            item["member_count"] = len(item["member_ids"])
+            out.append(item)
+        return out
+
+    def list_work_orders(self, *, event_type: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if event_type and event_type != "ALL":
+            clauses.append("w.event_type = ?")
+            params.append(event_type.upper())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 200)))
+        rows = self.conn.execute(
+            f"""
+            SELECT w.work_order_id, w.grievance_id, w.department_id, d.department_name,
+                   w.mock_webhook_id, w.event_type, w.payload_json, w.created_at,
+                   g.status AS grievance_status
+            FROM work_orders w
+            LEFT JOIN departments d ON w.department_id = d.department_id
+            LEFT JOIN grievances g ON w.grievance_id = g.grievance_id
+            {where_sql}
+            ORDER BY w.created_at DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_overdue_tickets(self, *, limit: int = 60) -> list[dict[str, Any]]:
+        ref_date = self._snapshot_ref_date()
+        rows = self.conn.execute(
+            """
+            SELECT g.grievance_id, g.category_id, c.subcategory, g.department_id, d.department_name,
+                   g.priority, g.status, g.review_queue, g.sla_days, g.sla_risk_tier, g.submission_date,
+                   g.broad_location_locality, g.broad_location_taluka, g.masked_text, g.identity_hiding, g.data_origin,
+                   ROUND((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date), 1) AS age_days
+            FROM grievances g
+            JOIN categories c ON g.category_id = c.category_id
+            JOIN departments d ON g.department_id = d.department_id
+            WHERE g.status NOT IN ('Resolved', 'Closed')
+              AND g.submission_date IS NOT NULL
+              AND ((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) > g.sla_days
+            ORDER BY (age_days - g.sla_days) DESC, CASE g.priority WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END
+            LIMIT ?
+            """,
+            (ref_date, ref_date, max(1, min(limit, 200))),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["days_overdue"] = round(max(0.0, float(d["age_days"]) - float(d["sla_days"])), 1)
+            out.append(d)
+        return out

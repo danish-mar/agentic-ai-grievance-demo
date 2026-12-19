@@ -23,14 +23,18 @@ def _test_settings(tmp_path: Path) -> Settings:
         xkiro_api_key="",
         gemini_api_key="",
         decision_backend="gemini",
+        embedding_model="local",
         langfuse_public_key="",
         langfuse_secret_key="",
         officer_api_token="test-officer-secret",
+        officer_tokens={"priya": "test-officer-secret", "arjun": "test-arjun-secret"},
         db_path=tmp_path / "test_demo.db",
         confidence_threshold=0.80,
         top2_sensitive_floor=0.15,
-        rag_sim_floor=0.72,
-        grounding_floor=0.55,
+        rag_sim_floor=0.80,
+        grounding_floor=0.75,
+        dup_sim_cutoff=0.80,
+        dup_cross_area_cutoff=0.90,
         pii_prob_floor=0.55,
         missing_info_threshold=0.55,
         sla_open_load_floor=2.0,
@@ -284,16 +288,28 @@ def test_policy_gate_guards_and_fail_closed_checks(tmp_path: Path) -> None:
         assert label == "HUMAN_REVIEW"
         assert any("RAG_SENSITIVE_GUARD" in r for r in reasons)
 
-        # Backlog-aware SLA high-load trigger
-        sla_out = assess_sla_risk(
+        # Multi-signal anti-fatigue SLA rule: open_load alone raises MODERATE, not HIGH.
+        sla_mod = assess_sla_risk(
             routine_cat,
             SLAStats(tier="CATEGORY", sample_size=15, breach_rate=0.20, p75_days=5.0, overdue_open_count=4, open_load_ratio=2.5),
             recurrence_count=0,
             open_load_floor=2.0,
         )
-        assert sla_out.risk_tier == "HIGH"
-        assert sla_out.alert is True
-        assert "open_load=2.50x" in sla_out.reason
+        assert sla_mod.risk_tier == "MODERATE"
+        assert sla_mod.alert is False
+        assert "dept_load=2.50x" in sla_mod.reason
+
+        sla_high = assess_sla_risk(
+            db.get_category("C008"),
+            SLAStats(tier="CATEGORY", sample_size=18, breach_rate=0.89, p75_days=6.0, overdue_open_count=12, open_load_ratio=1.2),
+            recurrence_count=0,
+            open_load_floor=2.0,
+        )
+        assert sla_high.risk_tier == "HIGH"
+        assert sla_high.alert is True
+
+        from demo_zero.embeddings import resolve_local_hf_model
+        assert resolve_local_hf_model("bge-small") == ("BAAI/bge-small-en-v1.5", 384)
     finally:
         db.close()
 
@@ -378,7 +394,7 @@ def test_rag_cross_category_and_dispute_and_group_fanout(tmp_path: Path) -> None
         assert grp_id is not None
 
         res_grp = db.update_group_status(grp_id, "APPROVE")
-        assert res_grp == {"group_id": grp_id, "status": "APPROVED"}
+        assert res_grp == {"group_id": grp_id, "status": "APPROVED", "officer_id": "duty_officer"}
         db.officer_update_status(d2["saved"]["grievance_id"], "Resolved", "Drain cleared.")
 
         t1 = db.get_grievance(d1["saved"]["grievance_id"])
@@ -459,7 +475,10 @@ def test_web_ui_endpoints_and_auth(tmp_path: Path) -> None:
     assert dispute.status_code == 200
     assert dispute.get_json()["disputed"] == 1
 
-    # Officer endpoints work with X-Officer-Token
+    # Officer endpoints work with named X-Officer-Token and audit records officer identity
+    me = client.get("/api/officer/me", headers=officer_hdr)
+    assert me.status_code == 200
+    assert me.get_json()["officer_id"] == "priya"
     assert client.get("/api/queue", headers=officer_hdr).status_code == 200
     assert client.get("/api/grievances/history?limit=5", headers=officer_hdr).status_code == 200
     assert client.get("/api/audit-logs?limit=5", headers=officer_hdr).status_code == 200
@@ -469,10 +488,201 @@ def test_web_ui_endpoints_and_auth(tmp_path: Path) -> None:
         json={"department_id": "D006", "assignee": "Senior Clerk"},
     )
     assert assigned.status_code == 200
-    assert assigned.get_json()["assignee"] == "Senior Clerk"
+    assigned_json = assigned.get_json()
+    assert assigned_json["assignee"] == "Senior Clerk"
+    assert any("[officer=priya]" in a["reasoning"] for a in assigned_json["audit_logs"])
     wo = client.post(
         "/api/work-orders",
         headers=officer_hdr,
         json={"grievance_id": gid, "department_id": "D006", "event_type": "ESCALATION"},
     )
     assert wo.status_code == 201
+
+
+def test_civic_console_routes_and_non_pii_summary(tmp_path: Path) -> None:
+    s = _test_settings(tmp_path)
+    officer_hdr = {"X-Officer-Token": s.officer_api_token}
+
+    class StubEngine:
+        MODEL_NAME = "stub-system-one"
+
+        def evaluate(self, complaint_input: str) -> DecisionResult:
+            return _decision(category_id="C013", confidence=0.96)
+
+    app = create_app(settings=s, decision_engine_override=StubEngine())
+    client = app.test_client()
+
+    # Existing "/" serves restyled AXIOM ZERO Citizen Portal alongside "/console"
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert b"Municipal Grievance Management System" in r_home.data
+
+    r_console = client.get("/console")
+    assert r_console.status_code == 200
+    assert b"AXIOM" in r_console.data
+
+    # Seed one ticket with PII to confirm public summary contains ZERO ticket text or PII
+    client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "My name is SecretCitizen, phone 9876543210. Certificate delayed.",
+            "normalized_english": "Certificate delayed in Vazirabad.",
+            "language": "en",
+            "broad_location_taluka": "Nanded",
+            "broad_location_locality": "Vazirabad",
+            "ai_summary": "Certificate delay",
+        },
+    )
+
+    summary_res = client.get("/api/console/summary")
+    assert summary_res.status_code == 200
+    summary_raw = summary_res.get_data(as_text=True)
+    assert "SecretCitizen" not in summary_raw
+    assert "9876543210" not in summary_raw
+    summary = summary_res.get_json()
+    for key in ("total_grievances", "age_bands", "departments", "top_breaches", "sparklines"):
+        assert key in summary
+
+    # Officer console endpoints reject unauthenticated callers
+    for path in ("/api/console/groups", "/api/console/work-orders", "/api/console/overdue"):
+        assert client.get(path).status_code == 401
+        assert client.get(path, headers=officer_hdr).status_code == 200
+
+    # Queue search and priority filters work
+    q_res = client.get("/api/queue?search=Vazirabad&priority=MEDIUM", headers=officer_hdr)
+    assert q_res.status_code == 200
+
+
+def test_unseen_college_csv_pack_and_no_sla_double_count(tmp_path: Path) -> None:
+    college_dir = Path(__file__).parent / "data" / "unseen_college_csvs"
+    s = replace(_test_settings(tmp_path), csv_dir=college_dir)
+    db = GrievanceDB(s.db_path)
+    try:
+        seeded = db.seed_from_csvs(college_dir, force=True)
+        assert seeded["departments"] == 6
+        assert seeded["categories"] == 12
+        assert seeded["history"] == 60
+        cats = db.get_categories()
+        assert all(c["category_id"].startswith("COL") for c in cats)
+
+        # Category-scoped overdue sum must equal unique overdue count (zero dept double-counting)
+        ref = db._snapshot_ref_date()
+        unique_overdue = db.conn.execute(
+            "SELECT COUNT(*) FROM grievances WHERE status NOT IN ('Resolved','Closed') AND (julianday(?) - julianday(submission_date)) > sla_days",
+            (ref,),
+        ).fetchone()[0]
+        sum_cat_overdue = sum(
+            db.compute_sla_stats(c["category_id"], c["responsible_department_id"], int(c["sla_days"])).overdue_open_count
+            for c in cats
+        )
+        assert sum_cat_overdue == int(unique_overdue)
+
+        # Every sensitive campus category must unconditionally route to HUMAN_REVIEW
+        sens_cats = [c for c in cats if bool(c["sensitive"])]
+        assert len(sens_cats) == 3
+        for c in sens_cats:
+            label, reasons, _ = evaluate_policy_gate(
+                c, _decision(category_id=c["category_id"], confidence=0.99), _grounding(c["category_id"])
+            )
+            assert label == "HUMAN_REVIEW"
+            assert any(r.startswith("SENSITIVE_FLAG:") for r in reasons)
+    finally:
+        db.close()
+
+
+def test_rag_sensitive_guard_fires_on_routine_category_and_no_locality_dup_bypass(tmp_path: Path) -> None:
+    """Hand-made guard test: routine category with a high-similarity sensitive precedent must trigger
+    RAG_SENSITIVE_GUARD, and Bucket-B must not force-match unrelated same-locality complaints."""
+    s = _test_settings(tmp_path)
+    db = GrievanceDB(s.db_path)
+    try:
+        db.seed_from_csvs(s.csv_dir)
+        routine_cat = db.get_category("C003")  # Water supply leak (routine, auto_resolution_allowed=True)
+        dept_c009 = db.get_department("D005")
+        cat_c009 = db.get_category("C009")
+        assert routine_cat is not None and not routine_cat["sensitive"]
+        assert cat_c009 is not None and dept_c009 is not None
+
+        # Hand-made complaint worded near routine water leak whose nearest resolved precedent is sensitive (C010)
+        sensitive_precedent = [
+            {
+                "grievance_id": "GRV-00110",
+                "category_id": "C010",
+                "sensitive": 1,
+                "resolution_text": "Emergency isolation executed by electrical safety team.",
+                "similarity": 0.84,
+            },
+            {
+                "grievance_id": "GRV-00012",
+                "category_id": "C003",
+                "sensitive": 0,
+                "resolution_text": "Pipeline valve replaced.",
+                "similarity": 0.81,
+            },
+        ]
+        lbl, reasons, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id="C003", confidence=0.95, urgency="LOW", scope="STREET_OR_BUILDING"),
+            sensitive_precedent,
+            has_sensitive_term_hit=False,
+            conf_threshold=s.confidence_threshold,
+            top2_prob_floor=s.top2_sensitive_floor,
+            rag_sim_floor=s.rag_sim_floor,
+            grounding_floor=s.grounding_floor,
+            pii_prob_floor=s.pii_prob_floor,
+        )
+        assert lbl == "HUMAN_REVIEW"
+        assert any(r.startswith("RAG_SENSITIVE_GUARD:") and "GRV-00110" in r for r in reasons)
+
+        # Bucket-B must NOT match unrelated complaints just because locality string matches
+        db.save_ticket_bundle(
+            grievance_id="GRV-09901",
+            raw_text="Broken streetlamp pole beside school gate.",
+            normalized_text="Broken streetlamp pole beside school gate.",
+            masked_text="Broken streetlamp pole beside school gate.",
+            language="en",
+            intake_channel="TEST",
+            category=cat_c009,
+            department=dept_c009,
+            taluka="Nanded",
+            locality="Vazirabad",
+            decision="HUMAN_REVIEW",
+            priority="LOW",
+            urgency="LOW",
+            affected_scope="STREET_OR_BUILDING",
+            sentiment="CALM",
+            confidence=0.90,
+            ai_summary="Streetlamp issue",
+            policy_reasons=["TEST"],
+            precedent_ids=[],
+            duplicate_match=None,
+            sla_risk_tier="LOW",
+            sla_risk_reason="test",
+            sla_alert=False,
+            resolution_text=None,
+            audit_reasoning="test",
+            total_latency_ms=10.0,
+        )
+        unrelated = db.find_duplicate_candidate(
+            "Quarterly transformer billing meter calibration request.",
+            "C009",
+            "Nanded",
+            "Vazirabad",
+            sim_cutoff=s.dup_sim_cutoff,
+            cross_area_cutoff=s.dup_cross_area_cutoff,
+        )
+        assert unrelated is None
+
+        # Cross-area exact duplicate matches only above stricter cross_area_cutoff
+        dup_cross = db.find_duplicate_candidate(
+            "Broken streetlamp pole beside school gate.",
+            "C009",
+            "Bhokar",
+            "Station Road",
+            sim_cutoff=s.dup_sim_cutoff,
+            cross_area_cutoff=s.dup_cross_area_cutoff,
+        )
+        assert dup_cross is not None and dup_cross["match_scope"] == "CROSS_AREA"
+    finally:
+        db.close()
+

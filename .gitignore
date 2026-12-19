@@ -16,3 +16,4 @@ wheels/
 .serena/
 .pytest_cache/
 .codegraph/
+tests/.intake_cache.json
