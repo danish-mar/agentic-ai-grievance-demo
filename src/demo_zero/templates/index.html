@@ -4,10 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AXIOM ZERO — Municipal Grievance Management System</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="/static/tailwind.js"></script>
   <style>
     :root {
       --navy: #0f1f30;
@@ -26,7 +23,7 @@
       --red-soft: #fde8e8;
     }
     html, body {
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font-family: system-ui, 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
       color: var(--ink);
       background:
         radial-gradient(ellipse 900px 520px at 14% 12%, rgba(214, 229, 245, 0.72), transparent 70%),
@@ -215,40 +212,8 @@
           </label>
         </div>
 
-        <!-- Quick Examples + Submit CTA -->
-        <div class="flex flex-wrap items-end justify-between gap-4 pt-1">
-          <div class="space-y-2">
-            <div class="text-[12px] font-medium text-[#5f7185]">Quick Examples:</div>
-            <div class="flex flex-wrap items-center gap-2 relative">
-              <button onclick="fillSample('The streetlights in City Sector 500 have not worked for 3 nights.')"
-                class="btn-tap inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#f4f7fa] hover:bg-[#e6edf4] border border-[#dce5ee] text-[12px] font-medium text-[#0f1f30]">
-                <span>Streetlight</span>
-              </button>
-              <button onclick="fillSample('Garbage collection van has not visited Cidco Nanded for four days.')"
-                class="btn-tap inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#f4f7fa] hover:bg-[#e6edf4] border border-[#dce5ee] text-[12px] font-medium text-[#0f1f30]">
-                <span>Waste Collection</span>
-              </button>
-              <button onclick="fillSample('Station Road Bhokar javal nali purna jam zali ahe ani ghan pani rastavar yetay.')"
-                class="btn-tap inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#f4f7fa] hover:bg-[#e6edf4] border border-[#dce5ee] text-[12px] font-medium text-[#0f1f30]">
-                <span>Blocked Drain</span>
-              </button>
-              <div class="relative">
-                <button onclick="document.getElementById('moreExamples').classList.toggle('hidden')"
-                  class="btn-tap inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-white hover:bg-[#f4f7fa] border border-[#dce5ee] text-[12px] font-medium text-[#33465a]">
-                  More <span class="text-[10px]">▾</span>
-                </button>
-                <div id="moreExamples" class="hidden absolute left-0 bottom-full mb-2 w-52 bg-white border border-[#dce5ee] rounded-xl shadow-lg py-1 z-20 text-[12px]">
-                  <button onclick="fillSample('Vazirabad madhe maza caste certificate 3 aathavdyanpasun pending ahe, office madhe koni update det nahi.'); document.getElementById('moreExamples').classList.add('hidden')"
-                    class="w-full text-left px-3.5 py-2 hover:bg-[#f4f7fa] text-[#0f1f30]">Minglish Certificate Delay</button>
-                  <button onclick="fillSample('My name is Ayaka, phone 9876543210, car MH-26-AB-1234. Near Narukami School in Nanded an exposed electric wire is sparking dangerously!'); document.getElementById('moreExamples').classList.add('hidden')"
-                    class="w-full text-left px-3.5 py-2 hover:bg-[#fde8e8]/60 text-[#b42318]">Sensitive + PII Test</button>
-                  <button onclick="fillSample('माझे नाव प्रिया कुलकर्णी, मोबाईल 9876543211. शाळेजवळ विजेची तार उघडी पडली आहे!'); document.getElementById('moreExamples').classList.add('hidden')"
-                    class="w-full text-left px-3.5 py-2 hover:bg-[#f4f7fa] text-[#0f1f30]">Marathi Live Wire</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
+        <!-- Submit CTA -->
+        <div class="flex flex-wrap items-center justify-end gap-3 pt-1">
           <div class="flex items-center gap-2.5 ml-auto">
             <span id="liveTimer" class="hidden text-[12px] font-mono tabular text-[#5f7185]">0 ms</span>
             <button id="btnParse" onclick="runIntake()"
@@ -384,19 +349,19 @@
             </div>
           </div>
 
-          <div class="flex flex-wrap sm:flex-nowrap items-center gap-2.5">
-            <div class="relative flex-1 min-w-[160px]">
+          <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+            <div class="relative flex-1 min-w-0">
               <svg class="w-4 h-4 text-[#7a8da1] absolute left-3 top-1/2 -translate-y-1/2" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 5v2m0 4v2m0 4v2M5 5h14a2 2 0 012 2v3a2 2 0 000 4v3a2 2 0 01-2 2H5a2 2 0 01-2-2v-3a2 2 0 000-4V7a2 2 0 012-2z"/></svg>
-              <input id="trackIdInput" type="text" placeholder="Ticket ID (e.g. GRV-00801)"
+              <input id="trackIdInput" type="text" placeholder="Ticket ID"
                 class="w-full rounded-lg bg-[#fbfcfd] border border-[#cfdbe7] pl-9 pr-3 py-2.5 text-[13px] font-mono text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#0f1f30]" />
             </div>
-            <div class="relative flex-1 min-w-[180px]">
+            <div class="relative flex-1 min-w-0">
               <svg class="w-4 h-4 text-[#7a8da1] absolute left-3 top-1/2 -translate-y-1/2" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
               <input id="trackTokenInput" type="text" placeholder="Access Token"
                 class="w-full rounded-lg bg-[#fbfcfd] border border-[#cfdbe7] pl-9 pr-3 py-2.5 text-[13px] font-mono text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#0f1f30]" />
             </div>
             <button onclick="trackTicket()"
-              class="btn-tap inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0f1f30] hover:bg-[#193049] text-white text-[13px] font-semibold shrink-0">
+              class="btn-tap inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0f1f30] hover:bg-[#193049] text-white text-[13px] font-semibold whitespace-nowrap shrink-0">
               <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35M17 10a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
               <span>Track Ticket</span>
             </button>
@@ -471,6 +436,10 @@
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
       })[s]);
     }
+    function safeHref(url) {
+      const u = String(url ?? '').trim();
+      return (u.startsWith('https://') || u.startsWith('http://')) ? esc(u) : '';
+    }
 
     function updateCharCount() {
       const len = document.getElementById('complaintInput').value.length;
@@ -511,11 +480,6 @@
         document.getElementById('statusDot').className = 'w-2 h-2 rounded-full bg-amber-500';
         document.getElementById('statusText').textContent = 'Connecting…';
       }
-    }
-
-    function fillSample(text) {
-      document.getElementById('complaintInput').value = text;
-      updateCharCount();
     }
 
     async function runIntake() {
@@ -703,8 +667,9 @@
       document.getElementById('resToken').textContent = currentTicketToken || '(not returned)';
 
       const traceEl = document.getElementById('resTrace');
-      traceEl.innerHTML = out.langfuse_trace_url
-        ? `<a href="${esc(out.langfuse_trace_url)}" target="_blank" rel="noopener noreferrer" class="text-[#1f6b56] underline font-mono break-all">${esc(out.langfuse_trace_url)}</a>`
+      const safeTrace = safeHref(out.langfuse_trace_url);
+      traceEl.innerHTML = safeTrace
+        ? `<a href="${safeTrace}" target="_blank" rel="noopener noreferrer" class="text-[#1f6b56] underline font-mono break-all">${esc(out.langfuse_trace_url)}</a>`
         : 'Not configured';
 
       const replyBox = document.getElementById('resReplyBox');
@@ -725,7 +690,7 @@
       const maxT = Math.max(t.total_ms, 1);
       const stages = [
         { label: '1. Multilingual Intake', ms: t.intake_ms, col: 'bg-[#c26d09]' },
-        { label: '2. Classification (S1)', ms: t.decision1_ms, col: 'bg-[#3b6ea5]' },
+        { label: '2. System One (S1)', ms: t.decision1_ms, col: 'bg-[#3b6ea5]' },
         { label: '3. RAG + Policy Gate', ms: t.post_ms, col: 'bg-[#1f6b56]' },
         { label: '4. SQLite + Work Order', ms: t.db_ms, col: 'bg-[#0f1f30]' },
       ];
@@ -816,8 +781,9 @@
         return;
       }
       const notifs = (data.notifications || []).map(n => `<li>${esc(n.message)}</li>`).join('') || '<li>No notifications yet.</li>';
-      const traceHtml = data.langfuse_trace_url
-        ? `<a href="${esc(data.langfuse_trace_url)}" target="_blank" rel="noopener noreferrer" class="text-[#1f6b56] underline font-mono break-all">${esc(data.langfuse_trace_url)}</a>`
+      const safeTrackTrace = safeHref(data.langfuse_trace_url);
+      const traceHtml = safeTrackTrace
+        ? `<a href="${safeTrackTrace}" target="_blank" rel="noopener noreferrer" class="text-[#1f6b56] underline font-mono break-all">${esc(data.langfuse_trace_url)}</a>`
         : '—';
       box.innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -829,10 +795,14 @@
         <div class="text-[11px] text-[#5f7185]"><strong>Trace:</strong> ${traceHtml}</div>
         <div class="text-[11px] text-[#5f7185]"><strong>Updates:</strong><ul class="list-disc pl-4 mt-1 space-y-0.5">${notifs}</ul></div>
         ${tok ? `<div class="flex gap-2 pt-1">
-          <button onclick="confirmResolution('${esc(data.grievance_id)}', '${esc(tok)}')" class="btn-tap px-3.5 py-1.5 rounded-full bg-[#1f6b56] text-white text-[11.5px] font-semibold">Confirm Fixed</button>
-          <button onclick="disputeResolution('${esc(data.grievance_id)}', '${esc(tok)}')" class="btn-tap px-3.5 py-1.5 rounded-full bg-white border border-red-200 text-[#b42318] text-[11.5px] font-semibold">Dispute (Reopen)</button>
+          ${data.status !== 'Closed' ? `<button id="trackConfirmBtn" data-id="${esc(data.grievance_id)}" data-tok="${esc(tok)}" class="btn-tap px-3.5 py-1.5 rounded-full bg-[#1f6b56] text-white text-[11.5px] font-semibold">Confirm Fixed</button>` : ''}
+          <button id="trackDisputeBtn" data-id="${esc(data.grievance_id)}" data-tok="${esc(tok)}" class="btn-tap px-3.5 py-1.5 rounded-full bg-white border border-red-200 text-[#b42318] text-[11.5px] font-semibold">Dispute (Reopen)</button>
         </div>` : ''}
       `;
+      const cb = document.getElementById('trackConfirmBtn');
+      if (cb) cb.addEventListener('click', () => confirmResolution(cb.dataset.id, cb.dataset.tok));
+      const dbBtn = document.getElementById('trackDisputeBtn');
+      if (dbBtn) dbBtn.addEventListener('click', () => disputeResolution(dbBtn.dataset.id, dbBtn.dataset.tok));
     }
 
     initMeta();

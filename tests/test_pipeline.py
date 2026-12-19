@@ -436,6 +436,9 @@ def test_web_ui_endpoints_and_auth(tmp_path: Path) -> None:
     assert client.get("/api/grievances/history").status_code == 401
     assert client.get("/api/audits").status_code == 401
     assert client.get("/api/audit-logs").status_code == 401
+    assert client.post("/api/bench", json={"use_intake": False}).status_code == 401
+    bench_ok = client.post("/api/bench", headers=officer_hdr, json={"use_intake": False})
+    assert bench_ok.status_code == 200
 
     draft = client.post("/api/intake/draft", json={"text": "Caste certificate delay in Vazirabad", "use_intake": False})
     assert draft.status_code == 200
@@ -685,4 +688,194 @@ def test_rag_sensitive_guard_fires_on_routine_category_and_no_locality_dup_bypas
         assert dup_cross is not None and dup_cross["match_scope"] == "CROSS_AREA"
     finally:
         db.close()
+
+
+def test_no_recursive_resolution_text_wrapping_open_or_confirmed(tmp_path: Path) -> None:
+    """Submitting identical routine complaints (both while Pending Confirmation and after Confirm/Closed)
+    must never nest 'Work order WO-' dispatch wrappers or repeat policy_note."""
+    s = replace(_test_settings(tmp_path), grounding_floor=0.10)
+    db = GrievanceDB(s.db_path)
+    try:
+        db.seed_from_csvs(s.csv_dir)
+        cat_c013 = db.get_category("C013")
+        assert cat_c013 is not None
+        policy_note = cat_c013["policy_note"].strip().rstrip(".")
+
+        class StubC013:
+            MODEL_NAME = "stub-system-one"
+
+            def evaluate(self, complaint_input: str) -> DecisionResult:
+                return _decision(category_id="C013", confidence=0.98, urgency="LOW", scope="INDIVIDUAL")
+
+        msg = "My income certificate application at tehsil office is still pending."
+        out1 = process_confirmed_grievance(
+            db=db, decision_engine=StubC013(), settings=s,
+            raw_text=msg, normalized_english=msg, language="en",
+            taluka="", locality="", ai_summary=msg,
+            intake_model="direct", intake_ms=0.0, intake_channel="TEST",
+        )
+        assert out1["decision_label"] == "AUTO_RESOLVED"
+        res1 = out1["resolution_text"] or ""
+        assert res1.count("Work order WO-") == 1
+        assert res1.count(policy_note) == 1
+
+        # (a) Submit identical routine complaint while first is Pending Citizen Confirmation
+        out2 = process_confirmed_grievance(
+            db=db, decision_engine=StubC013(), settings=s,
+            raw_text=msg, normalized_english=msg, language="en",
+            taluka="", locality="", ai_summary=msg,
+            intake_model="direct", intake_ms=0.0, intake_channel="TEST",
+        )
+        assert out2["decision_label"] == "AUTO_RESOLVED"
+        res2 = out2["resolution_text"] or ""
+        assert res2.count("Work order WO-") == 1
+        assert res2.count(policy_note) == 1
+
+        # (b) Confirm first ticket (status -> Closed) and submit identical third complaint
+        closed = db.confirm_grievance(out1["saved"]["grievance_id"])
+        assert closed is not None and closed["status"] == "Closed"
+        out3 = process_confirmed_grievance(
+            db=db, decision_engine=StubC013(), settings=s,
+            raw_text=msg, normalized_english=msg, language="en",
+            taluka="", locality="", ai_summary=msg,
+            intake_model="direct", intake_ms=0.0, intake_channel="TEST",
+        )
+        assert out3["decision_label"] == "AUTO_RESOLVED"
+        res3 = out3["resolution_text"] or ""
+        assert res3.count("Work order WO-") == 1
+        assert res3.count(policy_note) == 1
+    finally:
+        db.close()
+
+
+def test_web_security_hardening_uploads_limits_and_headers(tmp_path: Path) -> None:
+    """Verify security headers, _safe_limit clamping, text cap, MIME allowlist incl. codecs=opus, and 413 cap."""
+    import io
+
+    s = _test_settings(tmp_path)
+    officer_hdr = {"X-Officer-Token": s.officer_api_token}
+
+    class StubEngine:
+        MODEL_NAME = "stub-system-one"
+
+        def evaluate(self, complaint_input: str) -> DecisionResult:
+            return _decision(category_id="C013", confidence=0.95)
+
+    app = create_app(settings=s, decision_engine_override=StubEngine())
+    client = app.test_client()
+
+    # Security headers present on responses + offline local Tailwind served
+    r_home = client.get("/")
+    assert r_home.headers.get("X-Content-Type-Options") == "nosniff"
+    assert r_home.headers.get("X-Frame-Options") == "DENY"
+    assert r_home.headers.get("Referrer-Policy") == "no-referrer"
+    assert b"cdn.tailwindcss.com" not in r_home.data
+    assert b"fonts.googleapis.com" not in r_home.data
+    assert client.get("/static/tailwind.js").status_code == 200
+    r_con = client.get("/console")
+    assert b"cdn.tailwindcss.com" not in r_con.data
+    assert b"fonts.googleapis.com" not in r_con.data
+
+    # Bad/huge limit params do not crash or dump unbounded rows
+    assert client.get("/api/audit-logs?limit=notanumber", headers=officer_hdr).status_code == 200
+    assert client.get("/api/queue?limit=999999", headers=officer_hdr).status_code == 200
+    assert client.get("/api/console/overdue?limit=-5", headers=officer_hdr).status_code == 200
+
+    # Text > 2000 chars rejected cleanly
+    assert client.post("/api/intake/draft", json={"text": "a" * 2001, "use_intake": False}).status_code == 400
+    assert client.post("/api/grievances", json={"raw_text": "a" * 2001}).status_code == 400
+
+    # Unsupported MIME rejected; audio/webm;codecs=opus passes MIME check (stops at missing GEMINI_API_KEY -> 400)
+    r_bad_mime = client.post(
+        "/api/intake/draft",
+        data={"audio": (io.BytesIO(b"hello"), "evil.txt", "text/plain")},
+        content_type="multipart/form-data",
+    )
+    assert r_bad_mime.status_code == 400
+    assert "Unsupported audio type" in r_bad_mime.get_json()["error"]
+
+    r_opus = client.post(
+        "/api/intake/draft",
+        data={"audio": (io.BytesIO(b"fakewebm"), "voice.webm", "audio/webm;codecs=opus")},
+        content_type="multipart/form-data",
+    )
+    assert r_opus.status_code == 400
+    assert "Unsupported audio type" not in r_opus.get_json()["error"]
+    assert "GEMINI_API_KEY" in r_opus.get_json()["error"]
+
+    # Oversized upload (> 10 MB) rejected with 413 JSON
+    r_big = client.post(
+        "/api/intake/draft",
+        data={"audio": (io.BytesIO(b"0" * (10 * 1024 * 1024 + 1024)), "big.wav", "audio/wav")},
+        content_type="multipart/form-data",
+    )
+    assert r_big.status_code == 413
+    assert "too large" in r_big.get_json()["error"].lower()
+
+
+def test_red_team_no_cross_citizen_leak_query_token_or_raw_payload(tmp_path: Path) -> None:
+    """Red-team checks: no other citizen text in precedents, identity_hiding hides both raw & normalized text,
+    ?token= query param rejected, ai_summary PII scrubbed, and work_orders payload sanitized."""
+    s = _test_settings(tmp_path)
+    officer_hdr = {"X-Officer-Token": s.officer_api_token}
+
+    class StubSens:
+        MODEL_NAME = "stub-system-one"
+
+        def evaluate(self, complaint_input: str) -> DecisionResult:
+            if "wire" in complaint_input.lower():
+                return _decision(category_id="C010", confidence=0.95)
+            return _decision(category_id="C013", confidence=0.95)
+
+    app = create_app(settings=s, decision_engine_override=StubSens())
+    client = app.test_client()
+
+    # 1. Submit identity-hiding ticket with PII + spoofed ai_summary containing PII
+    res = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "My name is SecretAlice, phone 9876543210. Exposed wire sparking.",
+            "normalized_english": "My name is SecretAlice, phone 9876543210. Exposed wire sparking.",
+            "ai_summary": "My name is SecretAlice, phone 9876543210",
+            "language": "en",
+        },
+    )
+    assert res.status_code == 201
+    data = res.get_json()
+    gid = data["grievance_id"]
+    tok = data["access_token"]
+    assert "SecretAlice" not in data["ai_summary"]
+    assert "9876543210" not in data["ai_summary"]
+
+    # 2. Precedents returned to anonymous submitter must NOT include other citizens' raw_text or resolution_text
+    for p in data["precedents"]:
+        assert "raw_text" not in p
+        assert "resolution_text" not in p
+
+    # 3. ?token= query param must be rejected (header-only X-Ticket-Token)
+    assert client.get(f"/api/grievances/{gid}?token={tok}").status_code == 401
+
+    # 4. Authenticated read on identity_hiding ticket must hide BOTH raw_text and normalized_text
+    got = client.get(f"/api/grievances/{gid}", headers={"X-Ticket-Token": tok}).get_json()
+    assert got["raw_text"] == "[IDENTITY_HIDDEN]"
+    assert got["normalized_text"] == "[IDENTITY_HIDDEN]"
+    assert "access_token_hash" not in got
+
+    # 5. Work-order payload sanitizes PII & ignores arbitrary extra keys
+    wo = client.post(
+        "/api/work-orders",
+        headers=officer_hdr,
+        json={
+            "grievance_id": gid,
+            "department_id": "D005",
+            "event_type": "ESCALATION",
+            "extra_secret": "do-not-store",
+            "payload": {"note": "Contact 9876543210 asap", "ssn": "1234 5678 9012"},
+        },
+    )
+    assert wo.status_code == 201
+    wo_json = wo.get_data(as_text=True)
+    assert "9876543210" not in wo_json
+    assert "do-not-store" not in wo_json
+    assert "1234 5678 9012" not in wo_json
 

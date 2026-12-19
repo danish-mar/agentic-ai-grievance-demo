@@ -114,12 +114,21 @@ def process_confirmed_grievance(
                 None,
             )
             if cat_match:
-                base_res = cat_match["resolution_text"].rstrip(".")
-                resolution_text = (
-                    f"Work order WO-{grievance_id} dispatched; suggested action from precedent "
-                    f"{cat_match['grievance_id']}: {base_res}. ({policy_note}.) "
-                    "Please confirm once resolved or dispute to reopen."
-                )
+                base_res = cat_match["resolution_text"].strip().rstrip(".")
+                if base_res.startswith("Work order WO-"):
+                    base_res = ""
+                note = policy_note.strip().rstrip(".")
+                if note and note.lower() in base_res.lower():
+                    note = ""
+                parts = [f"Work order WO-{grievance_id} dispatched;"]
+                if base_res:
+                    parts.append(f"suggested action from precedent {cat_match['grievance_id']}: {base_res}.")
+                else:
+                    parts.append(f"referenced precedent {cat_match['grievance_id']}.")
+                if note:
+                    parts.append(f"({note}.)")
+                parts.append("Please confirm once resolved or dispute to reopen.")
+                resolution_text = " ".join(parts)
 
         total_ai_ms = intake_ms + dec.latency_ms + post_ms
 

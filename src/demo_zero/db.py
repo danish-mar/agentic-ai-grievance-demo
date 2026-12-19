@@ -371,11 +371,16 @@ class GrievanceDB:
         q_vec = self.embedder.embed_one(query_text)
         rows = self.conn.execute(
             """
-            SELECT g.grievance_id, COALESCE(NULLIF(g.normalized_text, ''), g.raw_text) AS raw_text,
-                   g.category_id, g.resolution_text, g.sensitive, g.broad_location_taluka, e.vector_blob
+            SELECT g.grievance_id,
+                   CASE WHEN g.sensitive = 1 OR g.identity_hiding = 1 THEN '[MASKED_SENSITIVE_PRECEDENT]'
+                        ELSE COALESCE(NULLIF(g.masked_text, ''), '[REDACTED]') END AS raw_text,
+                   g.category_id, g.resolution_text, g.sensitive, g.identity_hiding, g.broad_location_taluka, e.vector_blob
             FROM grievances g
             JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
             WHERE g.resolution_text IS NOT NULL AND g.resolution_text != ''
+              AND g.status IN ('Resolved', 'Closed')
+              AND (g.data_origin = 'SYNTHETIC_DEMO' OR g.resolution_actor = 'HUMAN_OFFICER')
+              AND g.resolution_text NOT LIKE 'Work order WO-%'
             """,
             (self.embedder.model_name,),
         ).fetchall()
@@ -827,6 +832,14 @@ class GrievanceDB:
         d.pop("access_token_hash", None)
         if d.get("identity_hiding"):
             d["raw_text"] = "[IDENTITY_HIDDEN]"
+            d["normalized_text"] = "[IDENTITY_HIDDEN]"
+        else:
+            from .policy import scrub_pii
+
+            if d.get("raw_text"):
+                d["raw_text"] = scrub_pii(str(d["raw_text"]))
+            if d.get("normalized_text"):
+                d["normalized_text"] = scrub_pii(str(d["normalized_text"]))
         notifs = self.conn.execute(
             "SELECT * FROM notifications WHERE grievance_id = ? ORDER BY created_at DESC",
             (grievance_id,),

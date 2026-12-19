@@ -26,7 +26,8 @@ HackFusion 4.0 grievance redressal system featuring a **Rich Terminal CLI (`demo
    - `compute_sla_stats()` uses resolved-only turnaround baselines (`CATEGORY n>=15 -> DEPARTMENT n>=10`), strictly category-scoped `overdue_open_count` (zero double-counting), and a multi-signal anti-fatigue `HIGH` rule (`5/30` categories = `16.7%` on the mock pack; thresholds set from history data).
 
 5. **Per-Officer Auth, Ticket Tokens & Masked Langfuse v5 Observability ([web.py](src/demo_zero/web.py), [observability.py](src/demo_zero/observability.py)):**
-   - Per-ticket `access_token` (SHA-256 hashed in SQLite; required via `X-Ticket-Token` or `?token=` on `GET /api/grievances/<id>`, `/confirm`, `/dispute`).
+   - Per-ticket `access_token` (SHA-256 hashed in SQLite; header-only **`X-Ticket-Token`** on `GET /api/grievances/<id>`, `/confirm`, `/dispute` — `?token=` rejected so tokens never leak in URL logs).
+   - Security hardening: `MAX_CONTENT_LENGTH=10 MB`, semicolon-split audio MIME allowlist, `2,000`-char text cap, per-IP rate limiting (`429`), `_safe_limit()` clamping, `nosniff`/`DENY`/`no-referrer` headers, sanitized `work_orders` payloads, stripped precedent text in public `POST /api/grievances`, and local offline Tailwind (`src/demo_zero/static/tailwind.js`, zero CDN calls).
    - Named per-officer tokens via **`OFFICER_TOKENS`** (`name:token,...`, stored strictly in untracked `.env`; falls back to `OFFICER_API_TOKEN` or auto-generated session token). Records `[officer=<id>]` in `audit_logs.reasoning` on assign/status/group actions.
    - Records public, PII-scrubbed **Langfuse v5** traces (`mask_value` + `mask_otel_spans` returning `OtelSpanPatch`, token/secret stripping, `usage_details`, clickable trace URLs, and `citizen_confirmed` scores `1.0` / `0.0`).
 
@@ -114,7 +115,7 @@ uv run --no-sync demo-zero --bench --no-intake
 ## 4. Verification & Measured Results (2026-12-19)
 
 ```powershell
-# Unit & integration suite (10 tests incl. hand-made RAG_SENSITIVE_GUARD & Bucket-B bypass tests)
+# Unit & integration suite (13 tests incl. red-team security, recursive reply, RAG_SENSITIVE_GUARD & Bucket-B tests)
 .venv\Scripts\python.exe -m pytest -v
 
 # Calibrated hold-out + SLA reconciliation + fresh live Langfuse PII-leak audit (replays cached intake)
@@ -124,12 +125,15 @@ uv run --no-sync demo-zero --bench --no-intake
 .venv\Scripts\python.exe tests\eval_calibration.py --csv-dir tests\data\unseen_college_csvs
 ```
 
-- **`pytest -v`:** **`10 passed in 12.59s`** (includes hand-made `RAG_SENSITIVE_GUARD` firing on routine `C003`, Bucket-B locality-bypass removal, and unseen college CSV pack check).
+- **`pytest -v`:** **`13 passed in 13.05s`** (includes recursive `resolution_text` open+closed regression, `/api/bench` auth, audio MIME `;codecs=opus` + 10 MB `413` + security headers + offline `/static/tailwind.js`, red-team cross-citizen precedent masking + header-only `X-Ticket-Token` + sanitized `work_orders`, hand-made `RAG_SENSITIVE_GUARD`, Bucket-B bypass removal, and unseen college CSV pack check).
 - **Calibrated Thresholds (on 36 team-written cases — not claimed as generalization):** `RAG_SIM_FLOOR=0.80`, `GROUNDING_FLOOR=0.75`, `DUP_SIM_CUTOFF=0.80`, `DUP_CROSS_AREA_CUTOFF=0.90`.
 - **Hold-Out Accuracy (`eval_with_intake` / `NORM_PLUS_LOCATION`, cached 36/36):** Top-1 **`63.9%` (23/36)** | Top-2 **`80.6%` (29/36)** | Department **`72.2%` (26/36)** (`en: 7/12`, `mixed: 8/12`, `mr: 4/6`, `hi: 4/6`; raw no-intake: Top-1 `44.4%`, `en: 9/12`, `mixed: 5/12`, `mr: 0/6`, `hi: 2/6`). `PIPELINE_STYLE (norm+orig+loc)` scored Top-1 **`69.4%` (25/36)** | Top-2 **`80.6%`**.
 - **Sensitive Cases Blocked:** No sensitive case auto-dispatched on our 36-case team-written hold-out (**`14/14`**, Wilson 95% CI: **`[78.5%, 100.0%]`**).
 - **Routine Auto-Resolve Rate (Conservative):** **`4/22` (`18.2%`)** with Intake ON (`0/22` raw); top blockers: `CRITICAL_OR_WIDE_SCOPE: 14`, `LOW_CONFIDENCE: 9`, `NO_GROUNDING_PRECEDENT: 7` (System 1 zero-shot over-predicts `CRITICAL` urgency on `9/22` routine cases).
 - **Unseen College 3-CSV Pack:** `6` depts, `12` `COL*` categories, `60` rows, `sum_cat_overdue_matches_unique: true` (`11 == 11`), `3/12` (`25.0%`) `HIGH` SLA alerts, `sensitive_probes_all_held: true` (both sensitive probes also fired `RAG_SENSITIVE_GUARD` under `bge-small`: `0.95` and `0.81`).
-- **SLA Alert Audit (Municipal Mock Pack):** **`5/30` (`16.7%`) `HIGH`** (`C012`, `C017`, `C018`, `C026`, `C027`), `22` `MODERATE`, `3` `LOW`; overdue reconciled exactly (**`304` synthetic + `54` live = `358` unique**).
-- **Live Langfuse v5 PII Audit:** **`local_scrub_leaks: []`**, **`langfuse_leaks: []`**, **`anonymous_public_http_status: 200`** ([trace 6d695e82](https://cloud.langfuse.com/project/cmxgd5690055wad0kzd4ja1ol/traces/6d695e820517f216b07d6653b9f2c13a)).
+- **SLA Alert Audit (Cleanly Reseeded Municipal Mock Pack):** **`5/30` (`16.7%`) `HIGH`** (`C012`, `C017`, `C018`, `C026`, `C027`), `22` `MODERATE`, `3` `LOW`; overdue reconciled cleanly after reseed (**`304` synthetic + `0` live = `304` unique** across `800` seeded rows + real `WEB_UI` submissions).
+- **Clean Public Langfuse v5 Demo Traces (all verified anonymous `HTTP 200`, zero leaks):**
+  - Scenario 1 (Routine `AUTO_RESOLVED` `GRV-00801`, `wo_count=1`): [trace cd656094](https://cloud.langfuse.com/project/cmxgd5690055wad0kzd4ja1ol/traces/cd656094d34477438d240de789a115fb)
+  - Scenario 2 (Sensitive + PII scrubbed `GRV-00802`, `langfuse_pii_leaks: []`): [trace d9f5e1f4](https://cloud.langfuse.com/project/cmxgd5690055wad0kzd4ja1ol/traces/d9f5e1f4ca254b68b837fd4a2fe3d81e)
+  - Scenario 3 (Duplicate `GRV-00803` `sim=0.959` → `GRP-0001` + `HIGH` SLA `GRV-00805`): [trace 8101f139](https://cloud.langfuse.com/project/cmxgd5690055wad0kzd4ja1ol/traces/8101f1397ea2e99515c90ebd02cf7ad4)
 - **Voice Pipeline Smoke Test (5 synthetic Windows SAPI English TTS clips — smoke test only, not human vernacular ASR evidence):** `1,376–2,102 ms` (avg `1,731.2 ms`), `0` phone leaks.

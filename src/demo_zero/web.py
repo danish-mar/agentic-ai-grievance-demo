@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from collections import defaultdict, deque
 import hmac
+import logging
 import os
 import secrets
 import statistics
 import threading
 import time
+import uuid
 from typing import Any
 
 from flask import Flask, jsonify, render_template, request
@@ -16,12 +19,47 @@ from .db import GrievanceDB
 from .decision import DecisionEngine, build_decision_engine
 from .embeddings import EmbeddingProvider
 from .intake import XKiroIntake
-from .observability import TraceRecorder
+from .observability import TraceRecorder, mask_value
+from .policy import scrub_pii
 from .pipeline import process_confirmed_grievance
+
+
+ALLOWED_AUDIO_MIMES = {
+    "audio/webm",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/ogg",
+    "audio/m4a",
+    "audio/x-m4a",
+}
+MAX_TEXT_CHARS = 2000
+logger = logging.getLogger(__name__)
+
+
+def _safe_limit(raw: Any, default: int = 50, max_val: int = 200) -> int:
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(v, max_val))
 
 
 def create_app(settings: Settings | None = None, decision_engine_override: DecisionEngine | None = None) -> Flask:
     app = Flask(__name__, template_folder="templates")
+    app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
+
+    @app.errorhandler(413)
+    def too_large(_err):
+        return jsonify({"error": "Audio file too large (max 10 MB)."}), 413
+
+    @app.after_request
+    def _security_headers(resp):
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        return resp
     settings = settings or Settings.from_env()
     embedder = EmbeddingProvider(gemini_api_key=settings.gemini_api_key, model=settings.embedding_model)
     db = GrievanceDB(settings.db_path, embedder=embedder)
@@ -30,6 +68,23 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
     categories = db.get_categories()
     known_areas = db.get_known_localities()
     lock = threading.Lock()
+    rate_lock = threading.Lock()
+    _hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def _rate_ok(ip: str, limit: int = 20, window: int = 60) -> bool:
+        now = time.time()
+        with rate_lock:
+            q = _hits[ip]
+            while q and now - q[0] > window:
+                q.popleft()
+            if len(q) >= limit:
+                return False
+            q.append(now)
+            return True
+
+    def _client_ip() -> str:
+        return (request.remote_addr or "unknown").strip()
+
     tracer = TraceRecorder(settings)
     officer_tokens: dict[str, str] = dict(settings.officer_tokens)
     if not officer_tokens:
@@ -55,11 +110,8 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         return None
 
     def _ticket_token_from_req() -> str:
-        return (
-            request.headers.get("X-Ticket-Token")
-            or request.args.get("token")
-            or ""
-        ).strip()
+        # Header-only so secret ticket tokens never leak into HTTP access logs or browser history.
+        return (request.headers.get("X-Ticket-Token") or "").strip()
 
     def _require_ticket_or_officer(grievance_id: str, *, allow_officer: bool = True):
         if allow_officer and _is_officer():
@@ -74,6 +126,8 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
     intake_client: XKiroIntake | None = XKiroIntake(settings) if settings.xkiro_api_key else None
     if intake_client is not None:
         threading.Thread(target=intake_client.warmup, daemon=True).start()
+    if getattr(embedder, "_backend", "") == "hf":
+        threading.Thread(target=lambda: embedder.embed_one("warmup"), daemon=True).start()
     missing_gemini = settings.missing_keys(require_xkiro=False)
     decision_engine: DecisionEngine | None = (
         decision_engine_override
@@ -154,7 +208,16 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 ],
             },
             "policy_reasons": out["reasons"],
-            "precedents": out["precedents"],
+            # Do not expose other citizens' raw_text or resolution_text to anonymous submitters.
+            "precedents": [
+                {
+                    "grievance_id": p["grievance_id"],
+                    "category_id": p["category_id"],
+                    "similarity": p["similarity"],
+                    "sensitive": bool(p.get("sensitive")),
+                }
+                for p in out["precedents"]
+            ],
             "duplicate": {
                 "matched_id": dup_match["grievance_id"],
                 "group_id": saved["group_id"],
@@ -227,7 +290,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         with lock:
             items = db.list_work_orders(
                 event_type=str(request.args.get("event_type") or "").strip(),
-                limit=int(request.args.get("limit") or 100),
+                limit=_safe_limit(request.args.get("limit"), default=100, max_val=200),
             )
         return jsonify({"items": items})
 
@@ -237,7 +300,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         if denied:
             return denied
         with lock:
-            items = db.list_overdue_tickets(limit=int(request.args.get("limit") or 60))
+            items = db.list_overdue_tickets(limit=_safe_limit(request.args.get("limit"), default=60, max_val=200))
         return jsonify({"items": items})
 
     @app.get("/api/meta")
@@ -272,32 +335,49 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
     @app.post("/api/intake")
     @app.post("/api/intake/draft")
     def api_intake():
+        if not _rate_ok(_client_ip(), limit=20, window=60):
+            return jsonify({"error": "Rate limit exceeded. Please wait a moment and try again."}), 429
         if request.files and "audio" in request.files:
             audio_file = request.files["audio"]
+            mime = (audio_file.mimetype or "").split(";", 1)[0].strip().lower()
+            if mime not in ALLOWED_AUDIO_MIMES:
+                return jsonify({"error": "Unsupported audio type."}), 400
             audio_bytes = audio_file.read()
             if not audio_bytes:
                 return jsonify({"error": "Uploaded audio is empty."}), 400
             if not settings.gemini_api_key:
                 return jsonify({"error": "GEMINI_API_KEY is required for voice note transcription."}), 400
             parser = intake_client or XKiroIntake(settings)
-            res = parser.parse_audio(
-                audio_bytes=audio_bytes,
-                mime_type=audio_file.mimetype or "audio/webm",
-                gemini_api_key=settings.gemini_api_key,
-                known_localities=known_areas,
-                stt_model=settings.voice_stt_model,
-            )
+            try:
+                res = parser.parse_audio(
+                    audio_bytes=audio_bytes,
+                    mime_type=mime,
+                    gemini_api_key=settings.gemini_api_key,
+                    known_localities=known_areas,
+                    stt_model=settings.voice_stt_model,
+                )
+            except Exception as exc:
+                req_id = uuid.uuid4().hex[:8]
+                logger.warning("parse_audio failed req_id=%s err_type=%s", req_id, type(exc).__name__)
+                return jsonify({"error": "Voice transcription failed. Please try again.", "request_id": req_id}), 502
         else:
             body = request.get_json(silent=True) or {}
             raw_text = str(body.get("text", "")).strip()
             use_intake = bool(body.get("use_intake", True))
             if not raw_text:
                 return jsonify({"error": "Complaint text is required."}), 400
+            if len(raw_text) > MAX_TEXT_CHARS:
+                return jsonify({"error": f"Complaint text exceeds {MAX_TEXT_CHARS} characters."}), 400
 
-            if use_intake and intake_client is not None:
-                res = intake_client.parse(raw_text, known_localities=known_areas)
-            else:
-                res = build_direct_intake(raw_text)
+            try:
+                if use_intake and intake_client is not None:
+                    res = intake_client.parse(raw_text, known_localities=known_areas)
+                else:
+                    res = build_direct_intake(raw_text)
+            except Exception as exc:
+                req_id = uuid.uuid4().hex[:8]
+                logger.warning("intake parse failed req_id=%s err_type=%s", req_id, type(exc).__name__)
+                return jsonify({"error": "Intake normalization failed. Please try again.", "request_id": req_id}), 502
 
         return jsonify(
             {
@@ -315,27 +395,38 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
 
     @app.post("/api/grievances")
     def api_create_grievance():
+        if not _rate_ok(_client_ip(), limit=20, window=60):
+            return jsonify({"error": "Rate limit exceeded. Please wait a moment and try again."}), 429
         body = request.get_json(silent=True) or {}
         raw_text = str(body.get("raw_text", "")).strip()
         normalized = str(body.get("normalized_english") or raw_text).strip()
         if not raw_text:
             return jsonify({"error": "raw_text is required."}), 400
+        if len(raw_text) > MAX_TEXT_CHARS or len(normalized) > MAX_TEXT_CHARS:
+            return jsonify({"error": f"Complaint text exceeds {MAX_TEXT_CHARS} characters."}), 400
+
+        try:
+            safe_intake_ms = max(0.0, min(float(body.get("intake_ms") or 0.0), 120000.0))
+        except (TypeError, ValueError):
+            safe_intake_ms = 0.0
 
         try:
             out = _process_confirmed(
                 raw_text=raw_text,
                 normalized_english=normalized,
-                language=str(body.get("language") or "unknown"),
-                taluka=str(body.get("broad_location_taluka") or "").strip(),
-                locality=str(body.get("broad_location_locality") or "").strip(),
-                ai_summary=str(body.get("ai_summary") or normalized),
-                intake_model=str(body.get("intake_model") or "direct-skip"),
-                intake_ms=float(body.get("intake_ms") or 0.0),
+                language=str(body.get("language") or "unknown").strip()[:24],
+                taluka=str(body.get("broad_location_taluka") or "").strip()[:80],
+                locality=str(body.get("broad_location_locality") or "").strip()[:80],
+                ai_summary=scrub_pii(str(body.get("ai_summary") or normalized).strip())[:300],
+                intake_model=str(body.get("intake_model") or "direct-skip").strip()[:80],
+                intake_ms=safe_intake_ms,
                 intake_channel="WEB_UI",
             )
             return jsonify(out), 201
         except Exception as exc:
-            return jsonify({"error": str(exc)}), 500
+            req_id = uuid.uuid4().hex[:8]
+            logger.warning("create_grievance failed req_id=%s err_type=%s", req_id, type(exc).__name__)
+            return jsonify({"error": "Failed to process grievance.", "request_id": req_id}), 500
 
     @app.get("/api/grievances/history")
     def api_grievance_history():
@@ -347,7 +438,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 query=str(request.args.get("q") or "").strip(),
                 category_id=str(request.args.get("category_id") or "").strip(),
                 status=str(request.args.get("status") or "").strip(),
-                limit=int(request.args.get("limit") or 50),
+                limit=_safe_limit(request.args.get("limit"), default=50, max_val=200),
             )
         return jsonify({"items": rows})
 
@@ -359,7 +450,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             return denied
         with lock:
             rows = db.list_queue_enriched(
-                int(request.args.get("limit") or 25),
+                _safe_limit(request.args.get("limit"), default=25, max_val=200),
                 status=str(request.args.get("status") or "").strip(),
                 review_queue=str(request.args.get("review_queue") or "").strip(),
                 sla_alert=str(request.args.get("sla_alert") or "").strip(),
@@ -476,6 +567,15 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         event_type = str(body.get("event_type") or "ROUTING").strip().upper()
         if not gid or not dept_id:
             return jsonify({"error": "grievance_id and department_id are required."}), 400
+        raw_payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+        safe_payload = mask_value(
+            {
+                "grievance_id": gid,
+                "department_id": dept_id,
+                "event_type": event_type,
+                "note": str(raw_payload.get("note") or body.get("note") or "")[:300],
+            }
+        )
         with lock:
             dept = db.get_department(dept_id)
             if not dept:
@@ -485,7 +585,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 department_id=dept_id,
                 mock_webhook_id=dept["mock_webhook_id"],
                 event_type=event_type,
-                payload=body.get("payload") if isinstance(body.get("payload"), dict) else body,
+                payload=safe_payload,
             )
         return jsonify(wo), 201
 
@@ -496,11 +596,14 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         if denied:
             return denied
         with lock:
-            rows = db.list_recent_audits(int(request.args.get("limit") or 20))
+            rows = db.list_recent_audits(_safe_limit(request.args.get("limit"), default=20, max_val=200))
         return jsonify({"items": rows})
 
     @app.post("/api/bench")
     def api_bench():
+        denied = _require_officer()
+        if denied:
+            return denied
         body = request.get_json(silent=True) or {}
         use_intake = bool(body.get("use_intake", True)) and (intake_client is not None)
         results = []
@@ -534,7 +637,9 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                     }
                 )
         except Exception as exc:
-            return jsonify({"error": str(exc)}), 500
+            req_id = uuid.uuid4().hex[:8]
+            logger.warning("api_bench failed req_id=%s err_type=%s", req_id, type(exc).__name__)
+            return jsonify({"error": "Benchmark run failed.", "request_id": req_id}), 500
 
         return jsonify(
             {
