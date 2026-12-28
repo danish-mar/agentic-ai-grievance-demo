@@ -62,7 +62,23 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         return resp
     settings = settings or Settings.from_env()
     embedder = EmbeddingProvider(gemini_api_key=settings.gemini_api_key, model=settings.embedding_model)
-    db = GrievanceDB(settings.db_path, embedder=embedder, database_url=settings.database_url)
+    from .vector_store import QdrantVectorStore
+
+    vector_store = (
+        QdrantVectorStore(
+            settings.qdrant_url,
+            collection_prefix=settings.qdrant_collection,
+            api_key=settings.qdrant_api_key,
+        )
+        if settings.qdrant_url
+        else None
+    )
+    db = GrievanceDB(
+        settings.db_path,
+        embedder=embedder,
+        database_url=settings.database_url,
+        vector_store=vector_store,
+    )
     seeded = db.seed_from_csvs(settings.csv_dir)
     db.ensure_embeddings()
     categories = db.get_categories()

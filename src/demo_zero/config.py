@@ -88,6 +88,9 @@ class Settings:
     csv_dir: Path
     db_path: Path
     database_url: str = ""
+    qdrant_url: str = ""
+    qdrant_api_key: str = ""
+    qdrant_collection: str = "axiom_grievances"
     sarvam_api_key: str = ""
     sarvam_stt_model: str = "saaras:v4"
 
@@ -150,6 +153,9 @@ class Settings:
             csv_dir=resolve_csv_dir(explicit_csv),
             db_path=Path(os.getenv("DB_PATH", str(DEFAULT_DB_PATH))),
             database_url=os.getenv("DATABASE_URL", "").strip(),
+            qdrant_url=os.getenv("QDRANT_URL", "").strip().rstrip("/"),
+            qdrant_api_key=os.getenv("QDRANT_API_KEY", "").strip(),
+            qdrant_collection=os.getenv("QDRANT_COLLECTION", "axiom_grievances").strip() or "axiom_grievances",
         )
 
     def missing_keys(self, require_xkiro: bool = True, require_gemini: bool | None = None) -> list[str]:

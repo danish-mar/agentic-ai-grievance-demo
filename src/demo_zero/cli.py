@@ -313,7 +313,23 @@ def main() -> None:
         if args.check
         else EmbeddingProvider(gemini_api_key=settings.gemini_api_key, model=settings.embedding_model)
     )
-    db = GrievanceDB(settings.db_path, embedder=embedder, database_url=settings.database_url)
+    from .vector_store import QdrantVectorStore
+
+    vector_store = (
+        QdrantVectorStore(
+            settings.qdrant_url,
+            collection_prefix=settings.qdrant_collection,
+            api_key=settings.qdrant_api_key,
+        )
+        if settings.qdrant_url
+        else None
+    )
+    db = GrievanceDB(
+        settings.db_path,
+        embedder=embedder,
+        database_url=settings.database_url,
+        vector_store=vector_store,
+    )
     try:
         seeded = db.seed_from_csvs(settings.csv_dir, force=args.reseed)
     except FileNotFoundError as exc:
