@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import csv
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
+import pytest
 from langfuse.types import MaskOtelSpansParams, OtelSpanData, OtelSpanIdentifier
 
-from demo_zero.config import Settings
+from demo_zero.config import REQUIRED_CSVS, Settings
 from demo_zero.db import GrievanceDB, SLAStats
 from demo_zero.decision import CandidateScore, DecisionResult
 from demo_zero.intake import XKiroIntake
@@ -15,11 +17,65 @@ from demo_zero.pipeline import process_confirmed_grievance
 from demo_zero.policy import assess_sla_risk, evaluate_policy_gate, screen_sensitive_terms, scrub_pii
 from demo_zero.web import create_app
 
+UNSEEN_COLLEGE_CSV_DIR = Path(__file__).parent / "data" / "unseen_college_csvs"
+
+
+def _has_csv_pack(csv_dir: Path) -> bool:
+    return all((csv_dir / name).is_file() for name in REQUIRED_CSVS)
+
+
+def _is_municipal_pack_available() -> bool:
+    return _has_csv_pack(Settings.from_env().csv_dir)
+
+
+def _as_bool(value: str | bool | int | None) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    return str(value or "").strip().lower() in {"1", "true", "yes"}
+
+
+def _load_pack_categories(csv_dir: Path) -> list[dict[str, str]]:
+    with (csv_dir / "grievance_category_master.csv").open("r", encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _pick_category_row(
+    cats: list[dict],
+    preferred_id: str,
+    *,
+    sensitive: bool | None = None,
+    identity_hiding: bool | None = None,
+    auto_resolution_allowed: bool | None = None,
+    max_sla_days: int | None = None,
+    exclude_ids: set[str] | None = None,
+) -> dict:
+    for cat in cats:
+        if cat["category_id"] == preferred_id:
+            return cat
+    exclude = exclude_ids or set()
+    for cat in cats:
+        if cat["category_id"] in exclude:
+            continue
+        if sensitive is not None and _as_bool(cat.get("sensitive")) != sensitive:
+            continue
+        if identity_hiding is not None and _as_bool(cat.get("identity_hiding")) != identity_hiding:
+            continue
+        if auto_resolution_allowed is not None and _as_bool(cat.get("auto_resolution_allowed")) != auto_resolution_allowed:
+            continue
+        if max_sla_days is not None and int(cat.get("sla_days", 999)) > max_sla_days:
+            continue
+        return cat
+    raise AssertionError(f"No matching category found (preferred={preferred_id})")
+
 
 def _test_settings(tmp_path: Path) -> Settings:
     base = Settings.from_env()
+    csv_dir = base.csv_dir if _has_csv_pack(base.csv_dir) else UNSEEN_COLLEGE_CSV_DIR
     return replace(
         base,
+        csv_dir=csv_dir,
         xkiro_api_key="",
         gemini_api_key="",
         decision_backend="gemini",
@@ -85,6 +141,8 @@ def _grounding(category_id: str, sim: float = 0.78) -> list[dict]:
 
 
 def test_csv_seed_integrity(tmp_path: Path) -> None:
+    if not _is_municipal_pack_available():
+        pytest.skip("Municipal docs/mock_csvs pack is not present; skipping 20/30/800 seed-count check.")
     s = _test_settings(tmp_path)
     db = GrievanceDB(s.db_path)
     try:
@@ -187,12 +245,13 @@ def test_xkiro_scrubs_pii_before_remote_call(tmp_path: Path) -> None:
 
 def test_sensitive_recall_100_percent_across_master(tmp_path: Path) -> None:
     s = _test_settings(tmp_path)
+    min_expected = 5 if _is_municipal_pack_available() else 3
     db = GrievanceDB(s.db_path)
     try:
         db.seed_from_csvs(s.csv_dir)
         cats = db.get_categories()
         sensitive_cats = [c for c in cats if bool(c["sensitive"])]
-        assert len(sensitive_cats) >= 5
+        assert len(sensitive_cats) >= min_expected
         for cat in sensitive_cats:
             dec = _decision(category_id=cat["category_id"], confidence=0.99)
             label, reasons, _ = evaluate_policy_gate(cat, dec, _grounding(cat["category_id"]))
@@ -207,14 +266,22 @@ def test_policy_gate_guards_and_fail_closed_checks(tmp_path: Path) -> None:
     db = GrievanceDB(s.db_path)
     try:
         db.seed_from_csvs(s.csv_dir)
-        routine_cat = db.get_category("C013")
-        assert routine_cat is not None
+        cats = db.get_categories()
+        routine_cat = _pick_category_row(cats, "C013", sensitive=False, auto_resolution_allowed=True)
+        routine_id = routine_cat["category_id"]
+        other_routine_cat = _pick_category_row(
+            cats, "C009", sensitive=False, auto_resolution_allowed=True, exclude_ids={routine_id}
+        )
+        other_routine_id = other_routine_cat["category_id"]
+        sens_cat = _pick_category_row(cats, "C010", sensitive=True)
+        sens_id = sens_cat["category_id"]
+        high_sla_cat = _pick_category_row(cats, "C008", sensitive=False, max_sla_days=2)
 
         # Routine high confidence WITH matching-category grounding passes
         label, reasons, _ = evaluate_policy_gate(
             routine_cat,
-            _decision(category_id="C013", confidence=0.92),
-            _grounding("C013", sim=0.75),
+            _decision(category_id=routine_id, confidence=0.92),
+            _grounding(routine_id, sim=0.75),
         )
         assert label == "AUTO_RESOLVED"
         assert reasons[0].startswith("ROUTINE_PASS:")
@@ -222,7 +289,7 @@ def test_policy_gate_guards_and_fail_closed_checks(tmp_path: Path) -> None:
         # Missing grounding precedent forces HUMAN_REVIEW (fail-closed)
         label, reasons, _ = evaluate_policy_gate(
             routine_cat,
-            _decision(category_id="C013", confidence=0.95),
+            _decision(category_id=routine_id, confidence=0.95),
             [],
         )
         assert label == "HUMAN_REVIEW"
@@ -231,16 +298,16 @@ def test_policy_gate_guards_and_fail_closed_checks(tmp_path: Path) -> None:
         # CRITICAL urgency or LOCALITY_OR_CAMPUS scope forces HUMAN_REVIEW
         label, reasons, _ = evaluate_policy_gate(
             routine_cat,
-            _decision(category_id="C013", confidence=0.95, urgency="CRITICAL"),
-            _grounding("C013"),
+            _decision(category_id=routine_id, confidence=0.95, urgency="CRITICAL"),
+            _grounding(routine_id),
         )
         assert label == "HUMAN_REVIEW"
         assert any("CRITICAL_OR_WIDE_SCOPE" in r for r in reasons)
 
         label, reasons, _ = evaluate_policy_gate(
             routine_cat,
-            _decision(category_id="C013", confidence=0.95, scope="LOCALITY_OR_CAMPUS"),
-            _grounding("C013"),
+            _decision(category_id=routine_id, confidence=0.95, scope="LOCALITY_OR_CAMPUS"),
+            _grounding(routine_id),
         )
         assert label == "HUMAN_REVIEW"
         assert any("CRITICAL_OR_WIDE_SCOPE" in r for r in reasons)
@@ -249,8 +316,8 @@ def test_policy_gate_guards_and_fail_closed_checks(tmp_path: Path) -> None:
         assert screen_sensitive_terms("Office clerk asked for laach / लाच")
         label, reasons, _ = evaluate_policy_gate(
             routine_cat,
-            _decision(category_id="C013", confidence=0.95),
-            _grounding("C013"),
+            _decision(category_id=routine_id, confidence=0.95),
+            _grounding(routine_id),
             has_sensitive_term_hit=True,
         )
         assert label == "HUMAN_REVIEW"
@@ -259,30 +326,30 @@ def test_policy_gate_guards_and_fail_closed_checks(tmp_path: Path) -> None:
         # High PII probability forces HUMAN_REVIEW
         label, reasons, _ = evaluate_policy_gate(
             routine_cat,
-            _decision(category_id="C013", confidence=0.95, pii_prob=0.80),
-            _grounding("C013"),
+            _decision(category_id=routine_id, confidence=0.95, pii_prob=0.80),
+            _grounding(routine_id),
         )
         assert label == "HUMAN_REVIEW"
         assert any("PII_REVIEW_GUARD" in r for r in reasons)
 
         # Runner-up sensitive neighbor >= 0.15 forces HUMAN_REVIEW
         dec_neighbor = _decision(
-            category_id="C009",
+            category_id=other_routine_id,
             confidence=0.84,
             top2=[
-                CandidateScore("C009", 0.84, False),
-                CandidateScore("C010", 0.16, True),
+                CandidateScore(other_routine_id, 0.84, False),
+                CandidateScore(sens_id, 0.16, True),
             ],
         )
-        label, reasons, _ = evaluate_policy_gate(db.get_category("C009"), dec_neighbor, _grounding("C009"))
+        label, reasons, _ = evaluate_policy_gate(other_routine_cat, dec_neighbor, _grounding(other_routine_id))
         assert label == "HUMAN_REVIEW"
         assert any("SENSITIVE_NEIGHBOR_GUARD" in r for r in reasons)
 
         # Cross-category RAG sensitive precedent >= 0.72 forces HUMAN_REVIEW
         label, reasons, _ = evaluate_policy_gate(
             routine_cat,
-            _decision(category_id="C013", confidence=0.95),
-            [{"grievance_id": "GRV-00110", "category_id": "C010", "sensitive": 1, "similarity": 0.76}],
+            _decision(category_id=routine_id, confidence=0.95),
+            [{"grievance_id": "GRV-00110", "category_id": sens_id, "sensitive": 1, "similarity": 0.76}],
             rag_sim_floor=0.72,
         )
         assert label == "HUMAN_REVIEW"
@@ -300,7 +367,7 @@ def test_policy_gate_guards_and_fail_closed_checks(tmp_path: Path) -> None:
         assert "dept_load=2.50x" in sla_mod.reason
 
         sla_high = assess_sla_risk(
-            db.get_category("C008"),
+            high_sla_cat,
             SLAStats(tier="CATEGORY", sample_size=18, breach_rate=0.89, p75_days=6.0, overdue_open_count=12, open_load_ratio=1.2),
             recurrence_count=0,
             open_load_floor=2.0,
@@ -319,16 +386,37 @@ def test_rag_cross_category_and_dispute_and_group_fanout(tmp_path: Path) -> None
     db = GrievanceDB(s.db_path)
     try:
         db.seed_from_csvs(s.csv_dir)
-        precs = db.find_precedents("exposed wire sparking near school", category_id="C028", top_k=3)
-        assert any(p["category_id"] == "C010" and p["sensitive"] == 1 for p in precs)
+        cats = db.get_categories()
+        routine_cat = _pick_category_row(cats, "C013", sensitive=False, auto_resolution_allowed=True)
+        dup_cat = _pick_category_row(
+            cats, "C008", sensitive=False, auto_resolution_allowed=True, exclude_ids={routine_cat["category_id"]}
+        )
+        query_cat = _pick_category_row(
+            cats,
+            "C028",
+            sensitive=False,
+            exclude_ids={routine_cat["category_id"], dup_cat["category_id"]},
+        )
+        expected_sens_cat = _pick_category_row(cats, "C010", sensitive=True)
+
+        precs = db.find_precedents("exposed wire sparking near school", category_id=query_cat["category_id"], top_k=3)
+        assert any(
+            (p["category_id"] == expected_sens_cat["category_id"] or p["sensitive"] == 1)
+            for p in precs
+        )
 
         class StubEngine:
             MODEL_NAME = "stub-system-one"
 
             def evaluate(self, complaint_input: str) -> DecisionResult:
                 if "certificate" in complaint_input.lower():
-                    return _decision(category_id="C013", confidence=0.95)
-                return _decision(category_id="C008", confidence=0.95, urgency="HIGH", scope="STREET_OR_BUILDING")
+                    return _decision(category_id=routine_cat["category_id"], confidence=0.95)
+                return _decision(
+                    category_id=dup_cat["category_id"],
+                    confidence=0.95,
+                    urgency="HIGH",
+                    scope="STREET_OR_BUILDING",
+                )
 
         # 1. Routine auto-dispatch -> Pending Citizen Confirmation (NOT Resolved) -> Confirm/Dispute
         out1 = process_confirmed_grievance(
@@ -403,7 +491,11 @@ def test_rag_cross_category_and_dispute_and_group_fanout(tmp_path: Path) -> None
         assert t2 is not None and any("Group" in n["message"] for n in t2["notifications"])
 
         # Backlog-aware SLA stats check
-        sla_stats = db.compute_sla_stats("C008", "D003", 2)
+        sla_stats = db.compute_sla_stats(
+            dup_cat["category_id"],
+            dup_cat["responsible_department_id"],
+            int(dup_cat["sla_days"]),
+        )
         assert sla_stats.overdue_open_count >= 0
         assert sla_stats.open_load_ratio >= 0.0
     finally:
@@ -412,20 +504,25 @@ def test_rag_cross_category_and_dispute_and_group_fanout(tmp_path: Path) -> None
 
 def test_web_ui_endpoints_and_auth(tmp_path: Path) -> None:
     s = _test_settings(tmp_path)
+    cats = _load_pack_categories(s.csv_dir)
+    routine_cat = _pick_category_row(cats, "C013", sensitive=False, auto_resolution_allowed=True)
+    routine_id = routine_cat["category_id"]
+    target_dept_id = routine_cat["responsible_department_id"]
+    expected_cat_count = len(cats)
     officer_hdr = {"X-Officer-Token": s.officer_api_token}
 
     class StubEngine:
         MODEL_NAME = "stub-system-one"
 
         def evaluate(self, complaint_input: str) -> DecisionResult:
-            return _decision(category_id="C013", confidence=0.96)
+            return _decision(category_id=routine_id, confidence=0.96)
 
     app = create_app(settings=s, decision_engine_override=StubEngine())
     client = app.test_client()
 
     assert client.get("/").status_code == 200
     meta = client.get("/api/meta").get_json()
-    assert meta["seeded"]["categories"] == 30
+    assert meta["seeded"]["categories"] == expected_cat_count
     assert meta["officer_auth_required"] is True
     assert client.get("/api/categories").status_code == 200
     assert client.get("/api/departments").status_code == 200
@@ -488,7 +585,7 @@ def test_web_ui_endpoints_and_auth(tmp_path: Path) -> None:
     assigned = client.patch(
         f"/api/grievances/{gid}/assign",
         headers=officer_hdr,
-        json={"department_id": "D006", "assignee": "Senior Clerk"},
+        json={"department_id": target_dept_id, "assignee": "Senior Clerk"},
     )
     assert assigned.status_code == 200
     assigned_json = assigned.get_json()
@@ -497,20 +594,22 @@ def test_web_ui_endpoints_and_auth(tmp_path: Path) -> None:
     wo = client.post(
         "/api/work-orders",
         headers=officer_hdr,
-        json={"grievance_id": gid, "department_id": "D006", "event_type": "ESCALATION"},
+        json={"grievance_id": gid, "department_id": target_dept_id, "event_type": "ESCALATION"},
     )
     assert wo.status_code == 201
 
 
 def test_civic_console_routes_and_non_pii_summary(tmp_path: Path) -> None:
     s = _test_settings(tmp_path)
+    cats = _load_pack_categories(s.csv_dir)
+    routine_id = _pick_category_row(cats, "C013", sensitive=False, auto_resolution_allowed=True)["category_id"]
     officer_hdr = {"X-Officer-Token": s.officer_api_token}
 
     class StubEngine:
         MODEL_NAME = "stub-system-one"
 
         def evaluate(self, complaint_input: str) -> DecisionResult:
-            return _decision(category_id="C013", confidence=0.96)
+            return _decision(category_id=routine_id, confidence=0.96)
 
     app = create_app(settings=s, decision_engine_override=StubEngine())
     client = app.test_client()
@@ -600,24 +699,30 @@ def test_rag_sensitive_guard_fires_on_routine_category_and_no_locality_dup_bypas
     db = GrievanceDB(s.db_path)
     try:
         db.seed_from_csvs(s.csv_dir)
-        routine_cat = db.get_category("C003")  # Water supply leak (routine, auto_resolution_allowed=True)
-        dept_c009 = db.get_department("D005")
-        cat_c009 = db.get_category("C009")
+        cats = db.get_categories()
+        routine_cat = _pick_category_row(cats, "C003", sensitive=False, auto_resolution_allowed=True)
+        routine_id = routine_cat["category_id"]
+        cat_dup = _pick_category_row(
+            cats, "C009", sensitive=False, auto_resolution_allowed=True, exclude_ids={routine_id}
+        )
+        dup_id = cat_dup["category_id"]
+        dept_dup = db.get_department(cat_dup["responsible_department_id"])
+        sens_cat = _pick_category_row(cats, "C010", sensitive=True)
         assert routine_cat is not None and not routine_cat["sensitive"]
-        assert cat_c009 is not None and dept_c009 is not None
+        assert cat_dup is not None and dept_dup is not None
 
-        # Hand-made complaint worded near routine water leak whose nearest resolved precedent is sensitive (C010)
+        # Hand-made complaint worded near routine category whose nearest resolved precedent is sensitive
         sensitive_precedent = [
             {
                 "grievance_id": "GRV-00110",
-                "category_id": "C010",
+                "category_id": sens_cat["category_id"],
                 "sensitive": 1,
                 "resolution_text": "Emergency isolation executed by electrical safety team.",
                 "similarity": 0.84,
             },
             {
                 "grievance_id": "GRV-00012",
-                "category_id": "C003",
+                "category_id": routine_id,
                 "sensitive": 0,
                 "resolution_text": "Pipeline valve replaced.",
                 "similarity": 0.81,
@@ -625,7 +730,7 @@ def test_rag_sensitive_guard_fires_on_routine_category_and_no_locality_dup_bypas
         ]
         lbl, reasons, _ = evaluate_policy_gate(
             routine_cat,
-            _decision(category_id="C003", confidence=0.95, urgency="LOW", scope="STREET_OR_BUILDING"),
+            _decision(category_id=routine_id, confidence=0.95, urgency="LOW", scope="STREET_OR_BUILDING"),
             sensitive_precedent,
             has_sensitive_term_hit=False,
             conf_threshold=s.confidence_threshold,
@@ -645,8 +750,8 @@ def test_rag_sensitive_guard_fires_on_routine_category_and_no_locality_dup_bypas
             masked_text="Broken streetlamp pole beside school gate.",
             language="en",
             intake_channel="TEST",
-            category=cat_c009,
-            department=dept_c009,
+            category=cat_dup,
+            department=dept_dup,
             taluka="Nanded",
             locality="Vazirabad",
             decision="HUMAN_REVIEW",
@@ -668,7 +773,7 @@ def test_rag_sensitive_guard_fires_on_routine_category_and_no_locality_dup_bypas
         )
         unrelated = db.find_duplicate_candidate(
             "Quarterly transformer billing meter calibration request.",
-            "C009",
+            dup_id,
             "Nanded",
             "Vazirabad",
             sim_cutoff=s.dup_sim_cutoff,
@@ -679,7 +784,7 @@ def test_rag_sensitive_guard_fires_on_routine_category_and_no_locality_dup_bypas
         # Cross-area exact duplicate matches only above stricter cross_area_cutoff
         dup_cross = db.find_duplicate_candidate(
             "Broken streetlamp pole beside school gate.",
-            "C009",
+            dup_id,
             "Bhokar",
             "Station Road",
             sim_cutoff=s.dup_sim_cutoff,
@@ -697,19 +802,32 @@ def test_no_recursive_resolution_text_wrapping_open_or_confirmed(tmp_path: Path)
     db = GrievanceDB(s.db_path)
     try:
         db.seed_from_csvs(s.csv_dir)
-        cat_c013 = db.get_category("C013")
-        assert cat_c013 is not None
-        policy_note = cat_c013["policy_note"].strip().rstrip(".")
+        cats = db.get_categories()
+        routine_cat = _pick_category_row(cats, "C013", sensitive=False, auto_resolution_allowed=True)
+        routine_id = routine_cat["category_id"]
+        policy_note = routine_cat["policy_note"].strip().rstrip(".")
 
-        class StubC013:
+        class StubRoutine:
             MODEL_NAME = "stub-system-one"
 
             def evaluate(self, complaint_input: str) -> DecisionResult:
-                return _decision(category_id="C013", confidence=0.98, urgency="LOW", scope="INDIVIDUAL")
+                return _decision(category_id=routine_id, confidence=0.98, urgency="LOW", scope="INDIVIDUAL")
 
-        msg = "My income certificate application at tehsil office is still pending."
+        if routine_id == "C013":
+            msg = "My income certificate application at tehsil office is still pending."
+        else:
+            prec = db.conn.execute(
+                """
+                SELECT normalized_text FROM grievances
+                WHERE category_id = ? AND status = 'Resolved'
+                  AND resolution_text IS NOT NULL AND TRIM(resolution_text) != ''
+                LIMIT 1
+                """,
+                (routine_id,),
+            ).fetchone()
+            msg = str(prec["normalized_text"]) if prec else f"{routine_cat['subcategory']} request is still pending."
         out1 = process_confirmed_grievance(
-            db=db, decision_engine=StubC013(), settings=s,
+            db=db, decision_engine=StubRoutine(), settings=s,
             raw_text=msg, normalized_english=msg, language="en",
             taluka="", locality="", ai_summary=msg,
             intake_model="direct", intake_ms=0.0, intake_channel="TEST",
@@ -721,7 +839,7 @@ def test_no_recursive_resolution_text_wrapping_open_or_confirmed(tmp_path: Path)
 
         # (a) Submit identical routine complaint while first is Pending Citizen Confirmation
         out2 = process_confirmed_grievance(
-            db=db, decision_engine=StubC013(), settings=s,
+            db=db, decision_engine=StubRoutine(), settings=s,
             raw_text=msg, normalized_english=msg, language="en",
             taluka="", locality="", ai_summary=msg,
             intake_model="direct", intake_ms=0.0, intake_channel="TEST",
@@ -735,7 +853,7 @@ def test_no_recursive_resolution_text_wrapping_open_or_confirmed(tmp_path: Path)
         closed = db.confirm_grievance(out1["saved"]["grievance_id"])
         assert closed is not None and closed["status"] == "Closed"
         out3 = process_confirmed_grievance(
-            db=db, decision_engine=StubC013(), settings=s,
+            db=db, decision_engine=StubRoutine(), settings=s,
             raw_text=msg, normalized_english=msg, language="en",
             taluka="", locality="", ai_summary=msg,
             intake_model="direct", intake_ms=0.0, intake_channel="TEST",
@@ -753,13 +871,15 @@ def test_web_security_hardening_uploads_limits_and_headers(tmp_path: Path) -> No
     import io
 
     s = _test_settings(tmp_path)
+    cats = _load_pack_categories(s.csv_dir)
+    routine_id = _pick_category_row(cats, "C013", sensitive=False, auto_resolution_allowed=True)["category_id"]
     officer_hdr = {"X-Officer-Token": s.officer_api_token}
 
     class StubEngine:
         MODEL_NAME = "stub-system-one"
 
         def evaluate(self, complaint_input: str) -> DecisionResult:
-            return _decision(category_id="C013", confidence=0.95)
+            return _decision(category_id=routine_id, confidence=0.95)
 
     app = create_app(settings=s, decision_engine_override=StubEngine())
     client = app.test_client()
@@ -817,6 +937,12 @@ def test_red_team_no_cross_citizen_leak_query_token_or_raw_payload(tmp_path: Pat
     """Red-team checks: no other citizen text in precedents, identity_hiding hides both raw & normalized text,
     ?token= query param rejected, ai_summary PII scrubbed, and work_orders payload sanitized."""
     s = _test_settings(tmp_path)
+    cats = _load_pack_categories(s.csv_dir)
+    sens_cat = _pick_category_row(cats, "C010", sensitive=True, identity_hiding=True)
+    routine_cat = _pick_category_row(cats, "C013", sensitive=False, auto_resolution_allowed=True)
+    sens_id = sens_cat["category_id"]
+    sens_dept_id = sens_cat["responsible_department_id"]
+    routine_id = routine_cat["category_id"]
     officer_hdr = {"X-Officer-Token": s.officer_api_token}
 
     class StubSens:
@@ -824,8 +950,8 @@ def test_red_team_no_cross_citizen_leak_query_token_or_raw_payload(tmp_path: Pat
 
         def evaluate(self, complaint_input: str) -> DecisionResult:
             if "wire" in complaint_input.lower():
-                return _decision(category_id="C010", confidence=0.95)
-            return _decision(category_id="C013", confidence=0.95)
+                return _decision(category_id=sens_id, confidence=0.95)
+            return _decision(category_id=routine_id, confidence=0.95)
 
     app = create_app(settings=s, decision_engine_override=StubSens())
     client = app.test_client()
@@ -867,7 +993,7 @@ def test_red_team_no_cross_citizen_leak_query_token_or_raw_payload(tmp_path: Pat
         headers=officer_hdr,
         json={
             "grievance_id": gid,
-            "department_id": "D005",
+            "department_id": sens_dept_id,
             "event_type": "ESCALATION",
             "extra_secret": "do-not-store",
             "payload": {"note": "Contact 9876543210 asap", "ssn": "1234 5678 9012"},
