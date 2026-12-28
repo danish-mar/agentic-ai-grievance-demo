@@ -164,11 +164,13 @@ class GrievanceDB:
         embedder: EmbeddingProvider | None = None,
         *,
         database_url: str = "",
+        vector_store: Any | None = None,
         _pg_conn: Any | None = None,
     ) -> None:
         self.db_path = db_path
         self.database_url = database_url.strip()
         self.embedder = embedder or EmbeddingProvider(model="local")
+        self.vector_store = vector_store
         if is_postgres_url(self.database_url):
             self.backend = "postgres"
             self.conn: Any = _PostgresConnAdapter(self.database_url, conn=_pg_conn)
@@ -673,7 +675,8 @@ class GrievanceDB:
         """Backfill cached vector embeddings for any grievance missing an entry for the active model."""
         rows = self.conn.execute(
             """
-            SELECT g.grievance_id, COALESCE(NULLIF(g.normalized_text, ''), g.raw_text) AS body
+            SELECT g.grievance_id, g.category_id, g.sensitive, g.identity_hiding, g.data_origin,
+                   COALESCE(NULLIF(g.normalized_text, ''), g.raw_text) AS body
             FROM grievances g
             LEFT JOIN grievance_embeddings e
               ON g.grievance_id = e.grievance_id AND e.model = ?
@@ -696,6 +699,26 @@ class GrievanceDB:
             ],
         )
         self.conn.commit()
+        if self.vector_store is not None:
+            try:
+                self.vector_store.upsert_points(
+                    model=used_model,
+                    items=[
+                        (
+                            str(r["grievance_id"]),
+                            vec,
+                            {
+                                "category_id": str(r["category_id"]),
+                                "sensitive": bool(r["sensitive"]),
+                                "identity_hiding": bool(r["identity_hiding"]),
+                                "data_origin": str(r["data_origin"]),
+                            },
+                        )
+                        for r, vec in zip(rows, vecs)
+                    ],
+                )
+            except Exception:
+                pass
         return len(rows)
 
     def find_precedents(self, query_text: str, category_id: str | None = None, top_k: int = 3) -> list[dict[str, Any]]:
@@ -719,14 +742,40 @@ class GrievanceDB:
         ).fetchall()
 
         scored: list[tuple[float, int, dict[str, Any]]] = []
-        for row in rows:
-            d = dict(row)
-            blob = d.pop("vector_blob")
-            sim = cosine_similarity(q_vec, unpack_vector(blob))
-            d["similarity"] = round(sim, 3)
-            # Only break exact similarity ties in favor of the predicted category; never inflate similarity.
-            cat_tie = 1 if (category_id and d["category_id"] == category_id) else 0
-            scored.append((sim, cat_tie, d))
+        row_map = {str(row["grievance_id"]): row for row in rows}
+        used_qdrant = False
+        if self.vector_store is not None and row_map:
+            try:
+                hits = self.vector_store.search(
+                    query_vec=q_vec,
+                    model=self.embedder.model_name,
+                    top_k=max(top_k * 3, top_k),
+                    grievance_ids=list(row_map.keys()),
+                )
+                for hit in hits:
+                    row = row_map.get(hit["grievance_id"])
+                    if row is None:
+                        continue
+                    d = dict(row)
+                    d.pop("vector_blob", None)
+                    sim = float(hit["score"])
+                    d["similarity"] = round(sim, 3)
+                    cat_tie = 1 if (category_id and d["category_id"] == category_id) else 0
+                    scored.append((sim, cat_tie, d))
+                if scored:
+                    used_qdrant = True
+            except Exception:
+                scored.clear()
+
+        if not used_qdrant:
+            for row in rows:
+                d = dict(row)
+                blob = d.pop("vector_blob")
+                sim = cosine_similarity(q_vec, unpack_vector(blob))
+                d["similarity"] = round(sim, 3)
+                # Only break exact similarity ties in favor of the predicted category; never inflate similarity.
+                cat_tie = 1 if (category_id and d["category_id"] == category_id) else 0
+                scored.append((sim, cat_tie, d))
 
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
         return [item[2] for item in scored[:top_k]]
@@ -759,6 +808,20 @@ class GrievanceDB:
         ).fetchall()
 
         area_q = (locality or taluka).strip().lower()
+        qdrant_scores: dict[str, float] = {}
+        if self.vector_store is not None and rows:
+            try:
+                hits = self.vector_store.search(
+                    query_vec=q_vec,
+                    model=self.embedder.model_name,
+                    top_k=len(rows),
+                    category_id=category_id,
+                    grievance_ids=[str(r["grievance_id"]) for r in rows],
+                )
+                qdrant_scores = {h["grievance_id"]: float(h["score"]) for h in hits}
+            except Exception:
+                qdrant_scores = {}
+
         best: dict[str, Any] | None = None
         best_sim = -1.0
         for row in rows:
@@ -768,7 +831,10 @@ class GrievanceDB:
             same_area = bool(
                 area_q and area_r and (area_q == area_r or area_q in area_r or area_r in area_q)
             )
-            if blob is not None:
+            gid = str(d["grievance_id"])
+            if gid in qdrant_scores:
+                sim = qdrant_scores[gid]
+            elif blob is not None:
                 sim = cosine_similarity(q_vec, unpack_vector(blob))
             else:
                 q_tokens = tokenize(query_text)
@@ -1034,6 +1100,25 @@ class GrievanceDB:
             "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
             (grievance_id, used_model, len(vec), pack_vector(vec), now_iso),
         )
+        if self.vector_store is not None:
+            try:
+                self.vector_store.upsert_points(
+                    model=used_model,
+                    items=[
+                        (
+                            grievance_id,
+                            vec,
+                            {
+                                "category_id": str(category["category_id"]),
+                                "sensitive": bool(category["sensitive"]),
+                                "identity_hiding": bool(category["identity_hiding"]),
+                                "data_origin": "LIVE_DEMO",
+                            },
+                        )
+                    ],
+                )
+            except Exception:
+                pass
 
         event_type = "AUTO_DISPATCH" if is_auto else ("ESCALATION" if sla_alert else "ROUTING")
         wo_id = f"WO-{grievance_id}"

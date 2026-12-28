@@ -1176,5 +1176,89 @@ def test_dual_backend_postgres_adapter_and_settings(tmp_path: Path, monkeypatch:
         assert sqlite_db.backend == "sqlite"
     finally:
         sqlite_db.close()
+def test_qdrant_vector_store_scoping_and_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from demo_zero.vector_store import QdrantVectorStore, collection_name_for, point_id_for
+
+    # 1. Collection names and point IDs isolate models & dimensions
+    c_bge = collection_name_for("axiom", "bge:BAAI/bge-small-en-v1.5:384", 384)
+    c_ngram = collection_name_for("axiom", "local-ngram-256", 256)
+    assert c_bge != c_ngram
+    assert c_bge.endswith("_384")
+    assert c_ngram.endswith("_256")
+    assert point_id_for("GRV-001", "model-a") != point_id_for("GRV-001", "model-b")
+    assert point_id_for("GRV-001", "model-a") == point_id_for("GRV-001", "model-a")
+
+    # 2. Settings reads QDRANT_* env vars
+    monkeypatch.setenv("QDRANT_URL", "http://127.0.0.1:6333/")
+    monkeypatch.setenv("QDRANT_COLLECTION", "test_col")
+    s_env = Settings.from_env()
+    assert s_env.qdrant_url == "http://127.0.0.1:6333"
+    assert s_env.qdrant_collection == "test_col"
+
+    # 3. GrievanceDB mirrors upserts & searches via vector_store with strict model filter
+    captured_search: list[dict[str, Any]] = []
+    upserted: list[tuple[str, int]] = []
+
+    class _FakeStore:
+        def upsert_points(self, *, model: str, items: list[tuple[str, list[float], dict[str, Any]]]) -> int:
+            upserted.append((model, len(items)))
+            return len(items)
+
+        def search(
+            self,
+            *,
+            query_vec: list[float],
+            model: str,
+            top_k: int = 10,
+            category_id: str | None = None,
+            grievance_ids: list[str] | None = None,
+        ) -> list[dict[str, Any]]:
+            captured_search.append(
+                {
+                    "model": model,
+                    "top_k": top_k,
+                    "category_id": category_id,
+                    "grievance_ids": grievance_ids,
+                }
+            )
+            if grievance_ids:
+                return [{"grievance_id": grievance_ids[0], "score": 0.912, "payload": {"model": model}}]
+            return []
+
+    fake_store = _FakeStore()
+    db = GrievanceDB(tmp_path / "qdrant.db", vector_store=fake_store)
+    try:
+        csv_dir = Path(__file__).parent / "data" / "unseen_college_csvs"
+        db.seed_from_csvs(csv_dir, force=True)
+        n = db.ensure_embeddings()
+        assert n == 60
+        assert upserted == [(db.embedder.model_name, 60)]
+        precs = db.find_precedents("water cooler leaking", top_k=3)
+        assert precs and precs[0]["similarity"] == 0.912
+        assert captured_search[0]["model"] == db.embedder.model_name
+        assert len(captured_search[0]["grievance_ids"]) > 0
+    finally:
+        db.close()
+
+    # 4. Graceful fallback to SQLite BLOB scan if vector_store raises
+    class _BrokenStore:
+        def upsert_points(self, **kw: Any) -> int:
+            raise OSError("qdrant down")
+
+        def search(self, **kw: Any) -> list[dict[str, Any]]:
+            raise OSError("qdrant down")
+
+    db2 = GrievanceDB(tmp_path / "qdrant_fallback.db", vector_store=_BrokenStore())
+    try:
+        db2.seed_from_csvs(Path(__file__).parent / "data" / "unseen_college_csvs", force=True)
+        assert db2.ensure_embeddings() == 60
+        precs2 = db2.find_precedents("water cooler leaking", top_k=3)
+        assert len(precs2) == 3
+    finally:
+        db2.close()
+
+    # 5. Instantiate real client cleanly (no network call on init)
+    client = QdrantVectorStore("http://127.0.0.1:6333", collection_prefix="demo")
+    assert client.url == "http://127.0.0.1:6333"
 
 
