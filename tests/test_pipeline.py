@@ -1084,3 +1084,97 @@ def test_unseen_csv_aliases_indic_lang_pan_pii_and_sarvam_fallback(tmp_path: Pat
     assert "9876543210" not in res.normalized_english
     assert res.pii_scrubbed_upstream is True
 
+
+def test_dual_backend_postgres_adapter_and_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from demo_zero.db import _HybridRow, _translate_sql_placeholders, is_postgres_url
+
+    # 1. URL detection
+    assert is_postgres_url("postgresql://user:pass@localhost:5432/axiom") is True
+    assert is_postgres_url("postgres://user:pass@db/axiom") is True
+    assert is_postgres_url("sqlite:///demo.db") is False
+    assert is_postgres_url("") is False
+    assert is_postgres_url(None) is False
+
+    # 2. Placeholder translation leaves quoted '?' untouched & escapes all '%' for psycopg
+    sql = "SELECT * FROM t WHERE a = ? AND b = 'what?''s' AND c NOT LIKE 'WO-%' AND d LIKE ? AND e = 100%"
+    translated = _translate_sql_placeholders(sql)
+    assert translated == "SELECT * FROM t WHERE a = %s AND b = 'what?''s' AND c NOT LIKE 'WO-%%' AND d LIKE %s AND e = 100%%"
+
+    # 3. _HybridRow supports both positional and name indexing
+    row = _HybridRow(["department_id", "cnt"], ("D01", 4))
+    assert row[0] == "D01"
+    assert row[1] == 4
+    assert row["department_id"] == "D01"
+    assert dict(row) == {"department_id": "D01", "cnt": 4}
+
+    # 4. Settings reads DATABASE_URL from env
+    monkeypatch.setenv("DATABASE_URL", "postgresql://demo:demo@127.0.0.1:5432/axiom_zero")
+    env_settings = Settings.from_env()
+    assert env_settings.database_url == "postgresql://demo:demo@127.0.0.1:5432/axiom_zero"
+
+    # 5. GrievanceDB initializes PostgreSQL schema cleanly through injected adapter conn
+    recorded: list[tuple[str, Any]] = []
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self.rowcount = 1
+            self.description = [SimpleNamespace(name="department_id")]
+
+        def execute(self, q: str, params: Any = ()) -> None:
+            recorded.append((q, params))
+
+        def executemany(self, q: str, seq: list[Any]) -> None:
+            recorded.append((q, seq))
+
+        def fetchone(self) -> tuple[Any, ...]:
+            return ("D01",)
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return [("D01",)]
+
+    class _FakePgConn:
+        def __init__(self) -> None:
+            self.commits = 0
+            self.closed = False
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+        def commit(self) -> None:
+            self.commits += 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_conn = _FakePgConn()
+    pg_db = GrievanceDB(
+        tmp_path / "unused.db",
+        database_url="postgresql://demo:demo@127.0.0.1:5432/axiom_zero",
+        _pg_conn=fake_conn,
+    )
+    try:
+        assert pg_db.backend == "postgres"
+        assert fake_conn.commits == 1
+        schema_sql = recorded[0][0]
+        assert "CREATE OR REPLACE FUNCTION julianday" in schema_sql
+        assert "BIGSERIAL PRIMARY KEY" in schema_sql
+        assert "BYTEA NOT NULL" in schema_sql
+
+        dept = pg_db.get_department("D01")
+        assert dept == {"department_id": "D01"}
+        assert "%s" in recorded[-1][0]
+        assert recorded[-1][1] == ("D01",)
+    finally:
+        pg_db.close()
+        assert fake_conn.closed is True
+
+    # 6. Default SQLite path still works with DATABASE_URL unset
+    sqlite_db = GrievanceDB(tmp_path / "default.db", database_url="")
+    try:
+        assert sqlite_db.backend == "sqlite"
+    finally:
+        sqlite_db.close()
+
+

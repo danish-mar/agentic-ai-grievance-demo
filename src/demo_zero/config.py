@@ -87,6 +87,7 @@ class Settings:
     sla_open_load_floor: float
     csv_dir: Path
     db_path: Path
+    database_url: str = ""
     sarvam_api_key: str = ""
     sarvam_stt_model: str = "saaras:v4"
 
@@ -148,6 +149,7 @@ class Settings:
             sla_open_load_floor=float(os.getenv("SLA_OPEN_LOAD_FLOOR", "2.0")),
             csv_dir=resolve_csv_dir(explicit_csv),
             db_path=Path(os.getenv("DB_PATH", str(DEFAULT_DB_PATH))),
+            database_url=os.getenv("DATABASE_URL", "").strip(),
         )
 
     def missing_keys(self, require_xkiro: bool = True, require_gemini: bool | None = None) -> list[str]:

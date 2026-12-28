@@ -50,19 +50,278 @@ class SLAStats:
     open_load_ratio: float = 0.0
 
 
+def is_postgres_url(url: str | None) -> bool:
+    """Return True when url targets PostgreSQL."""
+    if not url:
+        return False
+    low = url.strip().lower()
+    return low.startswith("postgresql://") or low.startswith("postgres://")
+
+
+def _translate_sql_placeholders(sql: str) -> str:
+    """Convert SQLite '?' placeholders to psycopg '%s' outside single-quoted literals."""
+    out: list[str] = []
+    in_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_quote and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif ch == "%":
+            out.append("%%")
+        elif ch == "?" and not in_quote:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _HybridRow(dict):
+    """Row wrapper supporting both positional (row[0]) and column-name (row['col']) access."""
+
+    def __init__(self, columns: list[str], values: tuple[Any, ...] | list[Any]) -> None:
+        super().__init__(zip(columns, values))
+        self._values = tuple(values)
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+class _PostgresCursorAdapter:
+    def __init__(self, cur: Any) -> None:
+        self._cur = cur
+        self.rowcount = cur.rowcount
+        self._columns = [d.name for d in (cur.description or [])]
+
+    def _wrap(self, row: Any) -> _HybridRow | None:
+        if row is None:
+            return None
+        if isinstance(row, _HybridRow):
+            return row
+        if isinstance(row, dict):
+            return _HybridRow(list(row.keys()), list(row.values()))
+        return _HybridRow(self._columns, row)
+
+    def fetchone(self) -> _HybridRow | None:
+        return self._wrap(self._cur.fetchone())
+
+    def fetchall(self) -> list[_HybridRow]:
+        return [self._wrap(r) for r in self._cur.fetchall() if r is not None]
+
+
+class _PostgresConnAdapter:
+    """Thin psycopg v3 connection adapter presenting sqlite3-compatible execute/executemany/commit."""
+
+    def __init__(self, database_url: str, conn: Any | None = None) -> None:
+        self.database_url = database_url
+        if conn is not None:
+            self._conn = conn
+        else:
+            try:
+                import psycopg
+            except ImportError as exc:
+                raise RuntimeError(
+                    "DATABASE_URL targets PostgreSQL, but 'psycopg' is not installed. "
+                    "Install the optional extra with: uv sync --extra postgres"
+                ) from exc
+            self._conn = psycopg.connect(database_url)
+
+    def execute(self, sql: str, params: Any = ()) -> _PostgresCursorAdapter:
+        translated = _translate_sql_placeholders(sql)
+        cur = self._conn.cursor()
+        cur.execute(translated, tuple(params) if params is not None else ())
+        return _PostgresCursorAdapter(cur)
+
+    def executemany(self, sql: str, seq_of_params: list[tuple[Any, ...]]) -> None:
+        translated = _translate_sql_placeholders(sql)
+        cur = self._conn.cursor()
+        cur.executemany(translated, seq_of_params)
+
+    def executescript(self, script: str) -> None:
+        cur = self._conn.cursor()
+        cur.execute(script)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
 class GrievanceDB:
-    def __init__(self, db_path: Path, embedder: EmbeddingProvider | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        embedder: EmbeddingProvider | None = None,
+        *,
+        database_url: str = "",
+        _pg_conn: Any | None = None,
+    ) -> None:
         self.db_path = db_path
+        self.database_url = database_url.strip()
         self.embedder = embedder or EmbeddingProvider(model="local")
-        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON;")
+        if is_postgres_url(self.database_url):
+            self.backend = "postgres"
+            self.conn: Any = _PostgresConnAdapter(self.database_url, conn=_pg_conn)
+        else:
+            self.backend = "sqlite"
+            self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA foreign_keys = ON;")
         self._init_schema()
 
     def close(self) -> None:
         self.conn.close()
 
     def _init_schema(self) -> None:
+        if self.backend == "postgres":
+            self.conn.executescript(
+                """
+                CREATE OR REPLACE FUNCTION julianday(val TEXT)
+                RETURNS DOUBLE PRECISION
+                LANGUAGE SQL STABLE AS $$
+                    SELECT CASE
+                        WHEN val IS NULL OR BTRIM(val) = '' THEN NULL
+                        WHEN LOWER(val) = 'now' THEN EXTRACT(EPOCH FROM NOW()) / 86400.0 + 2440587.5
+                        ELSE EXTRACT(EPOCH FROM (val::timestamptz)) / 86400.0 + 2440587.5
+                    END;
+                $$;
+
+                CREATE TABLE IF NOT EXISTS departments (
+                    department_id TEXT PRIMARY KEY,
+                    department_name TEXT NOT NULL,
+                    service_scope TEXT NOT NULL,
+                    jurisdiction_type TEXT NOT NULL,
+                    jurisdiction_mapping TEXT NOT NULL,
+                    contact_email_demo TEXT NOT NULL,
+                    contact_channel TEXT NOT NULL,
+                    mock_webhook_id TEXT NOT NULL,
+                    is_real_contact INTEGER NOT NULL DEFAULT 0,
+                    notes TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS categories (
+                    category_id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    subcategory TEXT NOT NULL,
+                    responsible_department_id TEXT NOT NULL REFERENCES departments(department_id),
+                    responsible_department TEXT NOT NULL,
+                    default_assignee TEXT NOT NULL,
+                    sla_days INTEGER NOT NULL,
+                    sensitive INTEGER NOT NULL,
+                    identity_hiding INTEGER NOT NULL,
+                    default_priority TEXT NOT NULL,
+                    auto_resolution_allowed INTEGER NOT NULL,
+                    policy_note TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS incident_groups (
+                    group_id TEXT PRIMARY KEY,
+                    category_id TEXT NOT NULL,
+                    broad_locality TEXT,
+                    status TEXT NOT NULL DEFAULT 'SUGGESTED',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS grievances (
+                    grievance_id TEXT PRIMARY KEY,
+                    access_token_hash TEXT,
+                    raw_text TEXT NOT NULL,
+                    normalized_text TEXT,
+                    masked_text TEXT,
+                    language TEXT,
+                    intake_channel TEXT NOT NULL DEFAULT 'TERMINAL_CLI',
+                    category_id TEXT NOT NULL REFERENCES categories(category_id),
+                    department_id TEXT NOT NULL REFERENCES departments(department_id),
+                    assignee TEXT,
+                    broad_location_taluka TEXT,
+                    broad_location_locality TEXT,
+                    status TEXT NOT NULL,
+                    review_queue TEXT NOT NULL,
+                    priority TEXT NOT NULL,
+                    urgency TEXT,
+                    affected_scope TEXT,
+                    sentiment TEXT,
+                    confidence DOUBLE PRECISION,
+                    ai_summary TEXT,
+                    policy_rule_applied TEXT,
+                    retrieved_precedent_ids TEXT,
+                    incident_group_id TEXT,
+                    sla_days INTEGER NOT NULL,
+                    due_date TEXT,
+                    sla_risk_tier TEXT,
+                    sla_risk_reason TEXT,
+                    sla_alert INTEGER NOT NULL DEFAULT 0,
+                    sensitive INTEGER NOT NULL DEFAULT 0,
+                    identity_hiding INTEGER NOT NULL DEFAULT 0,
+                    resolution_text TEXT,
+                    resolution_actor TEXT,
+                    ai_auto_closed INTEGER NOT NULL DEFAULT 0,
+                    citizen_feedback TEXT,
+                    disputed INTEGER NOT NULL DEFAULT 0,
+                    langfuse_trace_url TEXT,
+                    submission_date TEXT NOT NULL,
+                    resolution_date TEXT,
+                    data_origin TEXT NOT NULL DEFAULT 'LIVE_DEMO'
+                );
+
+                CREATE TABLE IF NOT EXISTS work_orders (
+                    work_order_id TEXT PRIMARY KEY,
+                    grievance_id TEXT NOT NULL,
+                    department_id TEXT NOT NULL,
+                    mock_webhook_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS notifications (
+                    notification_id TEXT PRIMARY KEY,
+                    grievance_id TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    log_id BIGSERIAL PRIMARY KEY,
+                    grievance_id TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    model TEXT,
+                    confidence DOUBLE PRECISION,
+                    action TEXT NOT NULL,
+                    policy_rule TEXT,
+                    reasoning TEXT NOT NULL,
+                    latency_ms DOUBLE PRECISION,
+                    timestamp TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS grievance_embeddings (
+                    grievance_id TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    dim INTEGER,
+                    vector_blob BYTEA NOT NULL,
+                    updated_at TEXT
+                );
+
+                ALTER TABLE grievances ADD COLUMN IF NOT EXISTS langfuse_trace_url TEXT;
+                ALTER TABLE grievances ADD COLUMN IF NOT EXISTS access_token_hash TEXT;
+                ALTER TABLE grievance_embeddings ADD COLUMN IF NOT EXISTS dim INTEGER;
+                ALTER TABLE grievance_embeddings ADD COLUMN IF NOT EXISTS updated_at TEXT;
+                """
+            )
+            self.conn.commit()
+            return
+
         self.conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS departments (
@@ -237,11 +496,21 @@ class GrievanceDB:
             depts = list(csv.DictReader(f))
         self.conn.executemany(
             """
-            INSERT OR REPLACE INTO departments (
+            INSERT INTO departments (
                 department_id, department_name, service_scope, jurisdiction_type,
                 jurisdiction_mapping, contact_email_demo, contact_channel,
                 mock_webhook_id, is_real_contact, notes
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (department_id) DO UPDATE SET
+                department_name = EXCLUDED.department_name,
+                service_scope = EXCLUDED.service_scope,
+                jurisdiction_type = EXCLUDED.jurisdiction_type,
+                jurisdiction_mapping = EXCLUDED.jurisdiction_mapping,
+                contact_email_demo = EXCLUDED.contact_email_demo,
+                contact_channel = EXCLUDED.contact_channel,
+                mock_webhook_id = EXCLUDED.mock_webhook_id,
+                is_real_contact = EXCLUDED.is_real_contact,
+                notes = EXCLUDED.notes
             """,
             [
                 (
@@ -269,11 +538,23 @@ class GrievanceDB:
             cats = list(csv.DictReader(f))
         self.conn.executemany(
             """
-            INSERT OR REPLACE INTO categories (
+            INSERT INTO categories (
                 category_id, category, subcategory, responsible_department_id,
                 responsible_department, default_assignee, sla_days, sensitive,
                 identity_hiding, default_priority, auto_resolution_allowed, policy_note
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (category_id) DO UPDATE SET
+                category = EXCLUDED.category,
+                subcategory = EXCLUDED.subcategory,
+                responsible_department_id = EXCLUDED.responsible_department_id,
+                responsible_department = EXCLUDED.responsible_department,
+                default_assignee = EXCLUDED.default_assignee,
+                sla_days = EXCLUDED.sla_days,
+                sensitive = EXCLUDED.sensitive,
+                identity_hiding = EXCLUDED.identity_hiding,
+                default_priority = EXCLUDED.default_priority,
+                auto_resolution_allowed = EXCLUDED.auto_resolution_allowed,
+                policy_note = EXCLUDED.policy_note
             """,
             [
                 (
@@ -298,13 +579,36 @@ class GrievanceDB:
             hist = list(csv.DictReader(f))
         self.conn.executemany(
             """
-            INSERT OR REPLACE INTO grievances (
+            INSERT INTO grievances (
                 grievance_id, raw_text, normalized_text, masked_text, language,
                 intake_channel, category_id, department_id, broad_location_taluka,
                 broad_location_locality, status, review_queue, priority, sla_days,
                 sensitive, identity_hiding, resolution_text, resolution_actor,
                 ai_auto_closed, citizen_feedback, submission_date, resolution_date, data_origin
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (grievance_id) DO UPDATE SET
+                raw_text = EXCLUDED.raw_text,
+                normalized_text = EXCLUDED.normalized_text,
+                masked_text = EXCLUDED.masked_text,
+                language = EXCLUDED.language,
+                intake_channel = EXCLUDED.intake_channel,
+                category_id = EXCLUDED.category_id,
+                department_id = EXCLUDED.department_id,
+                broad_location_taluka = EXCLUDED.broad_location_taluka,
+                broad_location_locality = EXCLUDED.broad_location_locality,
+                status = EXCLUDED.status,
+                review_queue = EXCLUDED.review_queue,
+                priority = EXCLUDED.priority,
+                sla_days = EXCLUDED.sla_days,
+                sensitive = EXCLUDED.sensitive,
+                identity_hiding = EXCLUDED.identity_hiding,
+                resolution_text = EXCLUDED.resolution_text,
+                resolution_actor = EXCLUDED.resolution_actor,
+                ai_auto_closed = EXCLUDED.ai_auto_closed,
+                citizen_feedback = EXCLUDED.citizen_feedback,
+                submission_date = EXCLUDED.submission_date,
+                resolution_date = EXCLUDED.resolution_date,
+                data_origin = EXCLUDED.data_origin
             """,
             [
                 (
@@ -383,7 +687,9 @@ class GrievanceDB:
         vecs, used_model = self.embedder.embed_batch_with_model(texts)
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.conn.executemany(
-            "INSERT OR REPLACE INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (grievance_id) DO UPDATE SET model = EXCLUDED.model, dim = EXCLUDED.dim, "
+            "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
             [
                 (r["grievance_id"], used_model, len(vec), pack_vector(vec), now_iso)
                 for r, vec in zip(rows, vecs)
@@ -723,7 +1029,9 @@ class GrievanceDB:
         # Cache Bucket-B embedding immediately so subsequent duplicate checks find this ticket.
         vec, used_model = self.embedder.embed_one_with_model(masked_text if category["identity_hiding"] else normalized_text)
         self.conn.execute(
-            "INSERT OR REPLACE INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (grievance_id) DO UPDATE SET model = EXCLUDED.model, dim = EXCLUDED.dim, "
+            "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
             (grievance_id, used_model, len(vec), pack_vector(vec), now_iso),
         )
 
@@ -832,7 +1140,7 @@ class GrievanceDB:
             FROM grievances g
             JOIN categories c ON g.category_id = c.category_id
             WHERE g.resolution_date IS NOT NULL
-            GROUP BY c.category_id
+            GROUP BY c.category_id, c.subcategory, c.sla_days
             ORDER BY breach_pct DESC, n_resolved DESC
             LIMIT ?
             """,
@@ -1247,7 +1555,7 @@ class GrievanceDB:
               SELECT (CASE WHEN data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(submission_date) AS age
               FROM grievances
               {origin_clause + (' AND ' if origin_clause else 'WHERE ')}status NOT IN ('Resolved', 'Closed') AND submission_date IS NOT NULL
-            )
+            ) AS aged
             GROUP BY band
             """,
             (ref_date, *origin_params),
@@ -1308,10 +1616,12 @@ class GrievanceDB:
                             THEN 1 ELSE 0 END) AS overdue_count,
                    ROUND(100.0 * SUM(CASE WHEN g.resolution_date IS NOT NULL
                              AND (julianday(g.resolution_date) - julianday(g.submission_date)) > g.sla_days
-                            THEN 1 ELSE 0 END) / MAX(1, SUM(CASE WHEN g.resolution_date IS NOT NULL THEN 1 ELSE 0 END)), 1) AS breach_pct
+                            THEN 1 ELSE 0 END) / CASE WHEN SUM(CASE WHEN g.resolution_date IS NOT NULL THEN 1 ELSE 0 END) > 0
+                                                      THEN SUM(CASE WHEN g.resolution_date IS NOT NULL THEN 1 ELSE 0 END)
+                                                      ELSE 1 END, 1) AS breach_pct
             FROM departments d
             LEFT JOIN grievances g ON d.department_id = g.department_id
-            GROUP BY d.department_id
+            GROUP BY d.department_id, d.department_name, d.mock_webhook_id
             ORDER BY overdue_count DESC, open_count DESC, d.department_id ASC
             """,
             (ref_date,),
@@ -1401,21 +1711,24 @@ class GrievanceDB:
             SELECT g.grievance_id, g.category_id, c.subcategory, g.department_id, d.department_name,
                    g.priority, g.status, g.review_queue, g.sla_days, g.sla_risk_tier, g.submission_date,
                    g.broad_location_locality, g.broad_location_taluka, g.masked_text, g.identity_hiding, g.data_origin,
-                   ROUND((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date), 1) AS age_days
+                   ((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) AS age_days
             FROM grievances g
             JOIN categories c ON g.category_id = c.category_id
             JOIN departments d ON g.department_id = d.department_id
             WHERE g.status NOT IN ('Resolved', 'Closed')
               AND g.submission_date IS NOT NULL
               AND ((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) > g.sla_days
-            ORDER BY (age_days - g.sla_days) DESC, CASE g.priority WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END
+            ORDER BY (((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) - g.sla_days) DESC,
+                     CASE g.priority WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END
             LIMIT ?
             """,
-            (ref_date, ref_date, max(1, min(limit, 200))),
+            (ref_date, ref_date, ref_date, max(1, min(limit, 200))),
         ).fetchall()
         out = []
         for r in rows:
             d = dict(r)
-            d["days_overdue"] = round(max(0.0, float(d["age_days"]) - float(d["sla_days"])), 1)
+            age_days = round(float(d["age_days"]), 1)
+            d["age_days"] = age_days
+            d["days_overdue"] = round(max(0.0, age_days - float(d["sla_days"])), 1)
             out.append(d)
         return out
