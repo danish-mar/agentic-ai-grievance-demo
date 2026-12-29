@@ -233,11 +233,14 @@ class _PostgresCursorAdapter:
 
 
 class _PostgresConnAdapter:
-    """Thin psycopg v3 connection adapter with automatic rollback & reconnect recovery (D-05)."""
+    """Thin psycopg v3 connection adapter with safe rollback, reconnect, and tx-integrity guards (D-05 / F-01)."""
+
+    _tx_dirty: bool = False
 
     def __init__(self, database_url: str, conn: Any | None = None) -> None:
         self.database_url = database_url
         self._injected_conn = conn is not None
+        self._tx_dirty = False
         self._conn = conn if conn is not None else self._connect()
 
     def _connect(self) -> Any:
@@ -254,8 +257,18 @@ class _PostgresConnAdapter:
             options="-c idle_in_transaction_session_timeout=30000",
         )
 
+    @staticmethod
+    def _is_read_only_sql(sql: str) -> bool:
+        head = sql.lstrip().split(None, 1)
+        if not head:
+            return True
+        return head[0].upper() in {"SELECT", "SHOW", "EXPLAIN"}
+
+    def _is_conn_dead(self) -> bool:
+        return bool(getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False))
+
     def _is_connection_error(self, exc: BaseException) -> bool:
-        if getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False):
+        if self._is_conn_dead():
             return True
         name = type(exc).__name__
         return name in {"OperationalError", "InterfaceError", "AdminShutdown"}
@@ -273,20 +286,31 @@ class _PostgresConnAdapter:
             self._conn.close()
         except Exception:
             pass
+        self._tx_dirty = False
         self._conn = self._connect()
 
     def _prepare(self) -> None:
-        if getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False):
+        if self._is_conn_dead():
+            was_dirty = self._tx_dirty
+            self._tx_dirty = False
             self._reconnect()
+            if was_dirty:
+                # F-01: Never transparently continue a partially lost write transaction.
+                raise ConnectionError(
+                    "PostgreSQL connection lost mid-transaction; aborted without replaying partial writes."
+                )
         elif self._is_in_failed_tx():
             self.rollback()
 
-    def _handle_error(self, exc: BaseException) -> bool:
-        """Recover connection state after an error. Returns True if caller should retry once."""
+    def _handle_error(self, exc: BaseException, *, is_read: bool) -> bool:
+        """Recover connection state after an error. Retry ONLY safe idle read-only queries."""
         if self._is_connection_error(exc):
+            was_dirty = self._tx_dirty
+            self._tx_dirty = False
             if not self._injected_conn:
                 self._reconnect()
-                return True
+                # F-01: Never silently replay a write or any statement inside a dirty transaction.
+                return bool(is_read and not was_dirty)
             return False
         self.rollback()
         return False
@@ -294,14 +318,17 @@ class _PostgresConnAdapter:
     def execute(self, sql: str, params: Any = ()) -> _PostgresCursorAdapter:
         translated = _translate_sql_placeholders(sql)
         bound = tuple(params) if params is not None else ()
+        is_read = self._is_read_only_sql(translated)
         self._prepare()
         for attempt in range(2):
             try:
                 cur = self._conn.cursor()
                 cur.execute(translated, bound)
+                if not is_read:
+                    self._tx_dirty = True
                 return _PostgresCursorAdapter(cur)
             except Exception as exc:
-                should_retry = attempt == 0 and self._handle_error(exc)
+                should_retry = attempt == 0 and self._handle_error(exc, is_read=is_read)
                 if not should_retry:
                     raise
         raise RuntimeError("Unreachable execute retry state")
@@ -309,35 +336,49 @@ class _PostgresConnAdapter:
     def executemany(self, sql: str, seq_of_params: list[tuple[Any, ...]]) -> None:
         translated = _translate_sql_placeholders(sql)
         self._prepare()
-        for attempt in range(2):
-            try:
-                cur = self._conn.cursor()
-                cur.executemany(translated, seq_of_params)
-                return
-            except Exception as exc:
-                should_retry = attempt == 0 and self._handle_error(exc)
-                if not should_retry:
-                    raise
+        try:
+            cur = self._conn.cursor()
+            cur.executemany(translated, seq_of_params)
+            self._tx_dirty = True
+        except Exception as exc:
+            self._handle_error(exc, is_read=False)
+            raise
 
     def executescript(self, script: str) -> None:
         self._prepare()
-        for attempt in range(2):
-            try:
-                cur = self._conn.cursor()
-                cur.execute(script)
-                return
-            except Exception as exc:
-                should_retry = attempt == 0 and self._handle_error(exc)
-                if not should_retry:
-                    raise
+        try:
+            cur = self._conn.cursor()
+            cur.execute(script)
+            self._tx_dirty = True
+        except Exception as exc:
+            self._handle_error(exc, is_read=False)
+            raise
 
     def commit(self) -> None:
-        if getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False):
-            return
-        self._conn.commit()
+        if self._is_conn_dead():
+            self._tx_dirty = False
+            if not self._injected_conn:
+                self._reconnect()
+            # F-01: Never acknowledge an unconfirmed commit on a dead connection.
+            raise ConnectionError(
+                "PostgreSQL connection lost before commit could be confirmed."
+            )
+        try:
+            self._conn.commit()
+            self._tx_dirty = False
+        except Exception as exc:
+            # F-01: Ambiguous commit outcome — never retry or swallow; reset handle for next request.
+            self._tx_dirty = False
+            if self._is_connection_error(exc):
+                if not self._injected_conn:
+                    self._reconnect()
+            else:
+                self.rollback()
+            raise
 
     def rollback(self) -> None:
-        if getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False):
+        self._tx_dirty = False
+        if self._is_conn_dead():
             return
         try:
             self._conn.rollback()
@@ -345,6 +386,7 @@ class _PostgresConnAdapter:
             pass
 
     def close(self) -> None:
+        self._tx_dirty = False
         try:
             self._conn.close()
         except Exception:
