@@ -2195,22 +2195,26 @@ class GrievanceDB:
             return None
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         new_assignee = assignee.strip() or row.get("assignee") or officer_id
-        self.conn.execute(
-            "UPDATE grievances SET department_id = ?, assignee = ? WHERE grievance_id = ?",
-            (department_id, new_assignee, grievance_id),
-        )
-        self.conn.execute(
-            """
-            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
-            VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'ASSIGN', 'Officer Reassignment', ?, ?)
-            """,
-            (
-                grievance_id,
-                f"[officer={officer_id}] Reassigned to {department_id} ({dept['department_name']}) / {new_assignee}",
-                now_iso,
-            ),
-        )
-        self.conn.commit()
+        try:
+            self.conn.execute(
+                "UPDATE grievances SET department_id = ?, assignee = ? WHERE grievance_id = ?",
+                (department_id, new_assignee, grievance_id),
+            )
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'ASSIGN', 'Officer Reassignment', ?, ?)
+                """,
+                (
+                    grievance_id,
+                    f"[officer={officer_id}] Reassigned to {department_id} ({dept['department_name']}) / {new_assignee}",
+                    now_iso,
+                ),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return self.get_grievance(grievance_id)
 
     def complete_manual_triage(
@@ -2356,29 +2360,32 @@ class GrievanceDB:
 
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        cur = self.conn.execute(
-            """
-            UPDATE grievances
-            SET status = 'Closed', citizen_feedback = 'Confirmed by citizen',
-                resolution_date = COALESCE(resolution_date, ?),
-                resolved_at = COALESCE(resolved_at, ?)
-            WHERE grievance_id = ? AND status = ?
-            """,
-            (now.date().isoformat(), now_iso, grievance_id, current_status),
-        )
-        if cur.rowcount == 0:
-            self.conn.rollback()
-            raise InvalidStatusTransitionError(
-                f"Concurrent status change on {grievance_id}; confirmation rejected."
+        try:
+            cur = self.conn.execute(
+                """
+                UPDATE grievances
+                SET status = 'Closed', citizen_feedback = 'Confirmed by citizen',
+                    resolution_date = COALESCE(resolution_date, ?),
+                    resolved_at = COALESCE(resolved_at, ?)
+                WHERE grievance_id = ? AND status = ?
+                """,
+                (now.date().isoformat(), now_iso, grievance_id, current_status),
             )
-        self.conn.execute(
-            """
-            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
-            VALUES (?, 'CITIZEN', NULL, NULL, 'CITIZEN_CONFIRM', 'Citizen Confirmation Loop', 'Citizen confirmed resolution.', ?)
-            """,
-            (grievance_id, now_iso),
-        )
-        self.conn.commit()
+            if cur.rowcount == 0:
+                raise InvalidStatusTransitionError(
+                    f"Concurrent status change on {grievance_id}; confirmation rejected."
+                )
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                VALUES (?, 'CITIZEN', NULL, NULL, 'CITIZEN_CONFIRM', 'Citizen Confirmation Loop', 'Citizen confirmed resolution.', ?)
+                """,
+                (grievance_id, now_iso),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return self.get_grievance(grievance_id)
 
     def dispute_grievance(self, grievance_id: str, reason: str = "Citizen disputed auto-resolution") -> dict[str, Any] | None:
@@ -2390,46 +2397,49 @@ class GrievanceDB:
 
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        cur = self.conn.execute(
-            """
-            UPDATE grievances
-            SET status = 'In Progress', review_queue = 'HUMAN_REVIEW', disputed = 1,
-                ai_auto_closed = 0, citizen_feedback = ?,
-                resolution_date = NULL, resolved_at = NULL
-            WHERE grievance_id = ? AND status = ?
-            """,
-            (f"Disputed: {reason}", grievance_id, current_status),
-        )
-        if cur.rowcount == 0:
-            self.conn.rollback()
-            raise InvalidStatusTransitionError(
-                f"Concurrent status change on {grievance_id}; dispute rejected."
+        try:
+            cur = self.conn.execute(
+                """
+                UPDATE grievances
+                SET status = 'In Progress', review_queue = 'HUMAN_REVIEW', disputed = 1,
+                    ai_auto_closed = 0, citizen_feedback = ?,
+                    resolution_date = NULL, resolved_at = NULL
+                WHERE grievance_id = ? AND status = ?
+                """,
+                (f"Disputed: {reason}", grievance_id, current_status),
             )
-        if row.get("department_id") and row.get("mock_webhook_id"):
+            if cur.rowcount == 0:
+                raise InvalidStatusTransitionError(
+                    f"Concurrent status change on {grievance_id}; dispute rejected."
+                )
+            if row.get("department_id") and row.get("mock_webhook_id"):
+                self.conn.execute(
+                    "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, 'REOPEN', ?, ?)",
+                    (
+                        f"WO-REOPEN-{grievance_id}-{int(now.timestamp())}-{secrets.token_hex(2)}",
+                        grievance_id,
+                        row["department_id"],
+                        row["mock_webhook_id"],
+                        json.dumps({"grievance_id": grievance_id, "event": "DISPUTE_REOPEN", "reason": reason}),
+                        now_iso,
+                    ),
+                )
+            reopen_note = (
+                f"Reopened to HUMAN_REVIEW: {reason}"
+                if row.get("department_id") and row.get("mock_webhook_id")
+                else f"Reopened unclassified ticket to HUMAN_REVIEW (no departmental work order): {reason}"
+            )
             self.conn.execute(
-                "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, 'REOPEN', ?, ?)",
-                (
-                    f"WO-REOPEN-{grievance_id}-{int(now.timestamp())}-{secrets.token_hex(2)}",
-                    grievance_id,
-                    row["department_id"],
-                    row["mock_webhook_id"],
-                    json.dumps({"grievance_id": grievance_id, "event": "DISPUTE_REOPEN", "reason": reason}),
-                    now_iso,
-                ),
+                """
+                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                VALUES (?, 'CITIZEN', NULL, NULL, 'DISPUTE_REOPEN', 'Dispute Loop', ?, ?)
+                """,
+                (grievance_id, reopen_note, now_iso),
             )
-        reopen_note = (
-            f"Reopened to HUMAN_REVIEW: {reason}"
-            if row.get("department_id") and row.get("mock_webhook_id")
-            else f"Reopened unclassified ticket to HUMAN_REVIEW (no departmental work order): {reason}"
-        )
-        self.conn.execute(
-            """
-            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
-            VALUES (?, 'CITIZEN', NULL, NULL, 'DISPUTE_REOPEN', 'Dispute Loop', ?, ?)
-            """,
-            (grievance_id, reopen_note, now_iso),
-        )
-        self.conn.commit()
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return self.get_grievance(grievance_id)
 
     def list_queue_enriched(
@@ -2519,67 +2529,70 @@ class GrievanceDB:
 
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        if status in {"Resolved", "Closed"}:
-            cur = self.conn.execute(
-                """
-                UPDATE grievances
-                SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
-                    resolution_date = COALESCE(?, resolution_date),
-                    resolved_at = COALESCE(?, resolved_at)
-                WHERE grievance_id = ? AND status = ?
-                """,
-                (status, resolution_text, now.date().isoformat(), now_iso, grievance_id, current_status),
-            )
-        else:
-            # Reopening clears authoritative resolution timestamps while preserving historical audit_logs.
-            cur = self.conn.execute(
-                """
-                UPDATE grievances
-                SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
-                    resolution_date = NULL, resolved_at = NULL
-                WHERE grievance_id = ? AND status = ?
-                """,
-                (status, resolution_text, grievance_id, current_status),
-            )
-        if cur.rowcount == 0:
-            self.conn.rollback()
-            raise InvalidStatusTransitionError(
-                f"Concurrent status change on {grievance_id}; officer update rejected."
-            )
-        self.conn.execute(
-            """
-            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
-            VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'OFFICER_UPDATE', 'Human Officer Review', ?, ?)
-            """,
-            (grievance_id, f"[officer={officer_id}] Updated status to {status}: {resolution_text}", now_iso),
-        )
-
-        # Fan-out notifications to all linked tickets if part of an APPROVED duplicate group
-        if row.get("incident_group_id") and row.get("group_status") == "APPROVED":
-            linked = self.conn.execute(
-                "SELECT grievance_id FROM grievances WHERE incident_group_id = ?",
-                (row["incident_group_id"],),
-            ).fetchall()
-            from .policy import scrub_pii
-
-            safe_own_note = scrub_pii(resolution_text) if resolution_text else ""
-            for idx, lr in enumerate(linked):
-                gid = lr["grievance_id"]
-                if gid == grievance_id:
-                    msg = f"[{gid}] Status update ({status}): {safe_own_note}" if safe_own_note else f"[{gid}] Status update ({status})."
-                else:
-                    # D-02 privacy fix: never leak one ticket's officer note to other citizens in the group.
-                    msg = f"[{gid}] Status update ({status})."
-                self.conn.execute(
-                    "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
-                    (
-                        f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}-{secrets.token_hex(2)}",
-                        gid,
-                        msg,
-                        now_iso,
-                    ),
+        try:
+            if status in {"Resolved", "Closed"}:
+                cur = self.conn.execute(
+                    """
+                    UPDATE grievances
+                    SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
+                        resolution_date = COALESCE(?, resolution_date),
+                        resolved_at = COALESCE(?, resolved_at)
+                    WHERE grievance_id = ? AND status = ?
+                    """,
+                    (status, resolution_text, now.date().isoformat(), now_iso, grievance_id, current_status),
                 )
-        self.conn.commit()
+            else:
+                # Reopening clears authoritative resolution timestamps while preserving historical audit_logs.
+                cur = self.conn.execute(
+                    """
+                    UPDATE grievances
+                    SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
+                        resolution_date = NULL, resolved_at = NULL
+                    WHERE grievance_id = ? AND status = ?
+                    """,
+                    (status, resolution_text, grievance_id, current_status),
+                )
+            if cur.rowcount == 0:
+                raise InvalidStatusTransitionError(
+                    f"Concurrent status change on {grievance_id}; officer update rejected."
+                )
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'OFFICER_UPDATE', 'Human Officer Review', ?, ?)
+                """,
+                (grievance_id, f"[officer={officer_id}] Updated status to {status}: {resolution_text}", now_iso),
+            )
+
+            # Fan-out notifications to all linked tickets if part of an APPROVED duplicate group
+            if row.get("incident_group_id") and row.get("group_status") == "APPROVED":
+                linked = self.conn.execute(
+                    "SELECT grievance_id FROM grievances WHERE incident_group_id = ?",
+                    (row["incident_group_id"],),
+                ).fetchall()
+                from .policy import scrub_pii
+
+                safe_own_note = scrub_pii(resolution_text) if resolution_text else ""
+                for idx, lr in enumerate(linked):
+                    gid = lr["grievance_id"]
+                    if gid == grievance_id:
+                        msg = f"[{gid}] Status update ({status}): {safe_own_note}" if safe_own_note else f"[{gid}] Status update ({status})."
+                    else:
+                        # D-02 privacy fix: never leak one ticket's officer note to other citizens in the group.
+                        msg = f"[{gid}] Status update ({status})."
+                    self.conn.execute(
+                        "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
+                        (
+                            f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}-{secrets.token_hex(2)}",
+                            gid,
+                            msg,
+                            now_iso,
+                        ),
+                    )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return self.get_grievance(grievance_id)
 
     def update_group_status(
