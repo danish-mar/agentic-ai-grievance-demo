@@ -117,6 +117,7 @@ class Settings:
     sarvam_stt_model: str = "saaras:v4"
     enable_dup_time_window: bool = True
     dup_window_days: int = 7
+    langfuse_public_traces: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -182,6 +183,7 @@ class Settings:
             qdrant_collection=os.getenv("QDRANT_COLLECTION", "axiom_grievances").strip() or "axiom_grievances",
             enable_dup_time_window=_parse_bool_env("ENABLE_DUP_TIME_WINDOW", True),
             dup_window_days=_parse_positive_int_env("DUP_WINDOW_DAYS", 7),
+            langfuse_public_traces=_parse_bool_env("LANGFUSE_PUBLIC_TRACES", False),
         )
 
     def missing_keys(self, require_xkiro: bool = True, require_gemini: bool | None = None) -> list[str]:

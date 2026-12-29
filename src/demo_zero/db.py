@@ -2123,7 +2123,7 @@ class GrievanceDB:
                     (
                         f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}-{secrets.token_hex(2)}",
                         gid,
-                        f"[{gid}] Group {row['incident_group_id']} update ({status}): {resolution_text}",
+                        f"[{gid}] Status update ({status}): {resolution_text}",
                         now_iso,
                     ),
                 )

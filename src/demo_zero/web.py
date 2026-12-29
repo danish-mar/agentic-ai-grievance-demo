@@ -19,7 +19,7 @@ from .db import GrievanceDB, InvalidStatusTransitionError, allowed_transitions_f
 from .decision import DecisionEngine, build_decision_engine
 from .embeddings import EmbeddingProvider
 from .intake import XKiroIntake
-from .observability import TraceRecorder, mask_value
+from .observability import TraceRecorder, mask_value, redact_unrelated_ticket_refs
 from .policy import scrub_pii
 from .pipeline import process_confirmed_grievance
 
@@ -44,6 +44,108 @@ def _safe_limit(raw: Any, default: int = 50, max_val: int = 200) -> int:
     except (TypeError, ValueError):
         return default
     return max(1, min(v, max_val))
+
+
+def serialize_citizen_submission(out: dict[str, Any]) -> dict[str, Any]:
+    """Citizen-facing schema for POST /api/grievances (no unrelated IDs, internal audit, or trace URLs)."""
+    category = out["category"]
+    department = out["department"]
+    signals = out.get("signals") or {}
+    sla = out.get("sla") or {}
+    timings = out.get("timings") or {}
+    own_id = str(out["grievance_id"])
+    res_text = out.get("resolution_text")
+    due_date = sla.get("due_date")
+    return {
+        "grievance_id": own_id,
+        "access_token": out.get("access_token"),
+        "status": out["status"],
+        "decision": out["decision"],
+        "category": {
+            "category_id": category["category_id"],
+            "category": category["category"],
+            "subcategory": category["subcategory"],
+            "sla_days": category["sla_days"],
+        },
+        "department": {
+            "department_id": department["department_id"],
+            "department_name": department["department_name"],
+        },
+        "priority": signals.get("priority"),
+        "due_date": due_date,
+        "sla": {
+            "due_date": due_date,
+        },
+        "duplicate_detected": bool(out.get("duplicate")),
+        "grounding_count": sum(
+            1
+            for p in out.get("precedents") or ()
+            if not bool(p.get("sensitive")) and not bool(p.get("identity_hiding"))
+        ),
+        "masked_text": out["masked_text"],
+        "ai_summary": out.get("ai_summary") or "",
+        "resolution_text": redact_unrelated_ticket_refs(res_text, own_id=own_id) if res_text else None,
+        "allowed_citizen_transitions": allowed_transitions_for(str(out["status"]), "CITIZEN"),
+        "timings": {
+            "intake_ms": timings.get("intake_ms", 0.0),
+            "decision1_ms": timings.get("decision1_ms", 0.0),
+            "decision_model": timings.get("decision_model", ""),
+            "post_ms": timings.get("post_ms", 0.0),
+            "db_ms": timings.get("db_ms", 0.0),
+            "total_ms": timings.get("total_ms", 0.0),
+        },
+    }
+
+
+def serialize_citizen_ticket(g: dict[str, Any]) -> dict[str, Any]:
+    """Citizen-facing schema for GET/confirm/dispute (excludes officer/internal fields & unrelated IDs)."""
+    own_id = str(g["grievance_id"])
+    notifs = [
+        {
+            "notification_id": n.get("notification_id"),
+            "channel": n.get("channel"),
+            "message": redact_unrelated_ticket_refs(str(n.get("message") or ""), own_id=own_id),
+            "created_at": n.get("created_at"),
+        }
+        for n in (g.get("notifications") or [])
+    ]
+    res_text = g.get("resolution_text")
+    return {
+        "grievance_id": own_id,
+        "status": g["status"],
+        "priority": g["priority"],
+        "category_id": g["category_id"],
+        "category": g.get("category"),
+        "subcategory": g.get("subcategory"),
+        "department_id": g["department_id"],
+        "department_name": g.get("department_name"),
+        "broad_location_taluka": g.get("broad_location_taluka"),
+        "broad_location_locality": g.get("broad_location_locality"),
+        "raw_text": g.get("raw_text"),
+        "normalized_text": g.get("normalized_text"),
+        "masked_text": g.get("masked_text"),
+        "ai_summary": g.get("ai_summary"),
+        "resolution_text": redact_unrelated_ticket_refs(res_text, own_id=own_id) if res_text else None,
+        "citizen_feedback": g.get("citizen_feedback"),
+        "disputed": g.get("disputed", 0),
+        "sla_days": g.get("sla_days"),
+        "due_date": g.get("due_date"),
+        "submission_date": g.get("submission_date"),
+        "submitted_at": g.get("submitted_at"),
+        "resolution_date": g.get("resolution_date"),
+        "resolved_at": g.get("resolved_at"),
+        "notifications": notifs,
+        "allowed_citizen_transitions": allowed_transitions_for(str(g["status"]), "CITIZEN"),
+    }
+
+
+def serialize_officer_ticket(g: dict[str, Any]) -> dict[str, Any]:
+    """Officer-facing schema (X-Officer-Token only) retaining operational & audit fields."""
+    out = dict(g)
+    out.pop("access_token_hash", None)
+    out["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
+    out["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
+    return out
 
 
 def create_app(settings: Settings | None = None, decision_engine_override: DecisionEngine | None = None) -> Flask:
@@ -440,7 +542,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 intake_ms=safe_intake_ms,
                 intake_channel="WEB_UI",
             )
-            return jsonify(out), 201
+            return jsonify(serialize_citizen_submission(out)), 201
         except Exception as exc:
             req_id = uuid.uuid4().hex[:8]
             logger.warning("create_grievance failed req_id=%s err_type=%s", req_id, type(exc).__name__)
@@ -489,9 +591,9 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             g = db.get_grievance(gid)
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
-        g["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
-        g["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
-        return jsonify(g)
+        if _is_officer():
+            return jsonify(serialize_officer_ticket(g))
+        return jsonify(serialize_citizen_ticket(g))
 
     @app.post("/api/grievances/<grievance_id>/confirm")
     def api_confirm_grievance(grievance_id: str):
@@ -506,15 +608,13 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             return jsonify({"error": str(exc)}), 409
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
-        g["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
-        g["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
         tracer.score_trace(
             trace_url_or_id=g.get("langfuse_trace_url"),
             name="citizen_confirmed",
             value=1.0,
             comment="Citizen confirmed auto-resolution",
         )
-        return jsonify(g)
+        return jsonify(serialize_citizen_ticket(g))
 
     @app.post("/api/grievances/<grievance_id>/dispute")
     def api_dispute_grievance(grievance_id: str):
@@ -531,15 +631,13 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             return jsonify({"error": str(exc)}), 409
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
-        g["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
-        g["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
         tracer.score_trace(
             trace_url_or_id=g.get("langfuse_trace_url"),
             name="citizen_confirmed",
             value=0.0,
             comment=f"Citizen disputed: {reason}",
         )
-        return jsonify(g)
+        return jsonify(serialize_citizen_ticket(g))
 
     @app.patch("/api/grievances/<grievance_id>/assign")
     def api_officer_assign(grievance_id: str):
@@ -555,7 +653,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             g = db.officer_assign(grievance_id.strip().upper(), dept_id, assignee, officer_id=officer_id)
         if not g:
             return jsonify({"error": f"Ticket or department not found."}), 404
-        return jsonify(g)
+        return jsonify(serialize_officer_ticket(g))
 
     @app.patch("/api/grievances/<grievance_id>/status")
     def api_officer_status(grievance_id: str):
@@ -576,9 +674,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             return jsonify({"error": str(exc)}), 400
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
-        g["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
-        g["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
-        return jsonify(g)
+        return jsonify(serialize_officer_ticket(g))
 
     @app.patch("/api/groups/<group_id>")
     def api_group_action(group_id: str):

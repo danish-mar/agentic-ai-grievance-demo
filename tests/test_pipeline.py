@@ -505,8 +505,9 @@ def test_rag_cross_category_and_dispute_and_group_fanout(tmp_path: Path) -> None
 
         t1 = db.get_grievance(d1["saved"]["grievance_id"])
         t2 = db.get_grievance(d2["saved"]["grievance_id"])
-        assert t1 is not None and any("Group" in n["message"] for n in t1["notifications"])
-        assert t2 is not None and any("Group" in n["message"] for n in t2["notifications"])
+        assert t1 is not None and any("Status update" in n["message"] for n in t1["notifications"])
+        assert t2 is not None and any("Status update" in n["message"] for n in t2["notifications"])
+        assert all(grp_id not in n["message"] for n in t1["notifications"])
 
         # Backlog-aware SLA stats check
         sla_stats = db.compute_sla_stats(
@@ -572,7 +573,10 @@ def test_web_ui_endpoints_and_auth(tmp_path: Path) -> None:
     )
     assert created.status_code == 201
     c_json = created.get_json()
-    assert "langfuse_trace_url" in c_json
+    # C0.7: citizen submission response omits internal trace URL, precedent IDs, and officer fields.
+    assert "langfuse_trace_url" not in c_json
+    assert "precedents" not in c_json
+    assert "audit_logs" not in c_json
     gid = c_json["grievance_id"]
     tok = c_json["access_token"]
     assert tok
@@ -1013,10 +1017,12 @@ def test_red_team_no_cross_citizen_leak_query_token_or_raw_payload(tmp_path: Pat
     assert "SecretAlice" not in data["ai_summary"]
     assert "9876543210" not in data["ai_summary"]
 
-    # 2. Precedents returned to anonymous submitter must NOT include other citizens' raw_text or resolution_text
-    for p in data["precedents"]:
-        assert "raw_text" not in p
-        assert "resolution_text" not in p
+    # 2. Citizen submission response must NOT expose precedents list, unrelated ticket IDs, or internal trace URLs
+    assert "precedents" not in data
+    assert "langfuse_trace_url" not in data
+    assert "audit_logs" not in data
+    assert "duplicate_detected" in data
+    assert isinstance(data["grounding_count"], int)
 
     # 3. ?token= query param must be rejected (header-only X-Ticket-Token)
     assert client.get(f"/api/grievances/{gid}?token={tok}").status_code == 401
@@ -2434,7 +2440,10 @@ def test_c06_status_transitions_actor_permissions_idempotency_and_concurrency(tm
 
     got = client.get(f"/api/grievances/{gid}", headers={"X-Ticket-Token": tok}).get_json()
     assert got["allowed_citizen_transitions"] == []
-    assert "Resolved" in got["allowed_officer_transitions"]
+    assert "allowed_officer_transitions" not in got
+    assert "audit_logs" not in got
+    got_officer = client.get(f"/api/grievances/{gid}", headers=officer_hdr).get_json()
+    assert "Resolved" in got_officer["allowed_officer_transitions"]
 
     assert client.post(f"/api/grievances/{gid}/confirm", headers={"X-Ticket-Token": tok}).status_code == 409
     assert (
@@ -2489,9 +2498,11 @@ def test_c06_status_transitions_actor_permissions_idempotency_and_concurrency(tm
     j_conf1 = r_conf1.get_json()
     assert j_conf1["status"] == "Closed"
     assert j_conf1["resolved_at"] == j_res1["resolved_at"]
-    assert len(j_conf1["audit_logs"]) == audits_after_res + 1
+    assert "audit_logs" not in j_conf1
     assert len(j_conf1["notifications"]) == notifs_after_res
     assert client.post(f"/api/grievances/{gid}/confirm", headers={"X-Ticket-Token": tok}).status_code == 409
+    officer_after_conf = client.get(f"/api/grievances/{gid}", headers=officer_hdr).get_json()
+    assert len(officer_after_conf["audit_logs"]) == audits_after_res + 1
 
     # 5. Citizen disputes Closed ticket once -> In Progress (200, clears timestamps); repeated dispute -> 409 (1 REOPEN WO)
     r_disp1 = client.post(
@@ -2552,5 +2563,157 @@ def test_c06_status_transitions_actor_permissions_idempotency_and_concurrency(tm
         assert sum(1 for a in after_race["audit_logs"] if a["action"] == "OFFICER_UPDATE") == 1
     finally:
         db.close()
+
+
+def test_c07_citizen_officer_serializers_wording_and_trace_privacy(tmp_path: Path, monkeypatch) -> None:
+    """C0.7: separate citizen & officer schemas across submit/get/confirm/dispute, remove unrelated
+    ticket IDs and internal trace URLs from citizen responses, enforce citizen wording 'Based on
+    similar previously resolved complaints', and default LANGFUSE_PUBLIC_TRACES=false while keeping
+    sanitized public demo traces available when opted in."""
+    from contextlib import nullcontext
+
+    from demo_zero.observability import TraceRecorder, redact_unrelated_ticket_refs
+
+    # 1. Default LANGFUSE_PUBLIC_TRACES is False
+    monkeypatch.delenv("LANGFUSE_PUBLIC_TRACES", raising=False)
+    assert Settings.from_env().langfuse_public_traces is False
+    assert (
+        redact_unrelated_ticket_refs("Own GRV-00801 matched GRV-00110 in GRP-0004", own_id="GRV-00801")
+        == "Own GRV-00801 matched [OTHER_TICKET] in [GROUP_REF]"
+    )
+
+    # 2. Separate schemas on submission, GET, confirm, dispute + citizen wording check
+    s = replace(_test_settings(tmp_path), grounding_floor=0.10)
+    cats = _load_pack_categories(s.csv_dir)
+    routine_cat = _pick_category_row(cats, "C013", sensitive=False, auto_resolution_allowed=True)
+    routine_id = routine_cat["category_id"]
+    officer_hdr = {"X-Officer-Token": s.officer_api_token}
+
+    class _RoutineEngine:
+        MODEL_NAME = "stub-system-one"
+
+        def evaluate(self, _text: str) -> DecisionResult:
+            return _decision(category_id=routine_id, confidence=0.98, urgency="LOW", scope="INDIVIDUAL")
+
+    app = create_app(settings=s, decision_engine_override=_RoutineEngine())
+    client = app.test_client()
+
+    r1 = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "My income certificate application is delayed at the office.",
+            "normalized_english": "My income certificate application is delayed at the office.",
+            "language": "en",
+            "taluka": "Nanded",
+            "broad_location_taluka": "Nanded",
+            "broad_location_locality": "Vazirabad",
+        },
+    )
+    assert r1.status_code == 201
+    c1 = r1.get_json()
+    gid1, tok1 = c1["grievance_id"], c1["access_token"]
+    for forbidden in ("langfuse_trace_url", "precedents", "policy_reasons", "audit_logs", "duplicate", "work_order", "allowed_officer_transitions"):
+        assert forbidden not in c1
+    if c1["decision"] == "AUTO_RESOLVED":
+        assert "Based on similar previously resolved complaints" in (c1["resolution_text"] or "")
+        assert "verified department procedure" not in (c1["resolution_text"] or "").lower()
+        assert "from precedent GRV-" not in (c1["resolution_text"] or "")
+        assert "referenced precedent GRV-" not in (c1["resolution_text"] or "")
+
+    # Duplicate submission exposes only duplicate_detected=True (no matched_id / group_id)
+    r2 = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "My income certificate application is delayed at the office.",
+            "normalized_english": "My income certificate application is delayed at the office.",
+            "language": "en",
+            "broad_location_taluka": "Nanded",
+            "broad_location_locality": "Vazirabad",
+        },
+    )
+    c2 = r2.get_json()
+    assert gid1 not in str(c2)
+    assert "duplicate" not in c2
+    assert isinstance(c2["duplicate_detected"], bool)
+
+    # Citizen GET strips internal fields; officer GET keeps operational fields
+    cit_get = client.get(f"/api/grievances/{gid1}", headers={"X-Ticket-Token": tok1}).get_json()
+    for forbidden in (
+        "access_token_hash", "policy_rule_applied", "retrieved_precedent_ids",
+        "incident_group_id", "group_status", "assignee", "sla_risk_tier",
+        "sla_risk_reason", "sla_alert", "langfuse_trace_url", "audit_logs",
+        "resolution_actor", "data_origin", "confidence", "review_queue",
+        "allowed_officer_transitions",
+    ):
+        assert forbidden not in cit_get
+
+    off_get = client.get(f"/api/grievances/{gid1}", headers=officer_hdr).get_json()
+    assert "access_token_hash" not in off_get
+    for expected in ("policy_rule_applied", "retrieved_precedent_ids", "audit_logs", "sla_risk_tier", "allowed_officer_transitions"):
+        assert expected in off_get
+
+    # 3. TraceRecorder private by default & sanitized when LANGFUSE_PUBLIC_TRACES=true
+    for is_public in (False, True):
+        spans: list[tuple[str, dict]] = []
+        public_calls: list[bool] = []
+
+        class _FakeLangfuse:
+            def start_as_current_observation(self, **kw):
+                spans.append((kw.get("name", ""), kw))
+                return nullcontext()
+
+            def set_current_trace_as_public(self):
+                public_calls.append(True)
+
+            def get_current_trace_id(self):
+                return "a" * 32
+
+            def get_trace_url(self, trace_id):
+                return f"https://cloud.langfuse.com/traces/{trace_id}"
+
+            def flush(self):
+                pass
+
+        tr = TraceRecorder(replace(s, langfuse_public_traces=is_public))
+        tr.client = _FakeLangfuse()
+        tr.record_pipeline_trace(
+            grievance_id="GRV-00900",
+            masked_text="Safe text",
+            intake_model="direct",
+            intake_ms=0.0,
+            language="en",
+            taluka="Nanded",
+            locality="Vazirabad",
+            decision_model="stub",
+            decision_ms=1.0,
+            category_id=routine_id,
+            confidence=0.95,
+            top2=[],
+            urgency="LOW",
+            sentiment="CALM",
+            affected_scope="INDIVIDUAL",
+            precedents=[{"grievance_id": "GRV-00110", "category_id": routine_id, "similarity": 0.85, "sensitive": True}],
+            embedding_backend="local-ngram-256",
+            duplicate_match={"grievance_id": "GRV-00888", "group_id": "GRP-0001"},
+            sla_risk_tier="LOW",
+            sla_alert=False,
+            decision_label="HUMAN_REVIEW",
+            policy_reasons=["RAG_SENSITIVE_GUARD: Similar precedent GRV-00110 (sim 0.85) is sensitive."],
+            work_order_id="WO-GRV-00900",
+            mock_webhook_id="WH-1",
+            identity_hiding=False,
+        )
+        span_map = {name: kw for name, kw in spans}
+        if is_public:
+            assert public_calls == [True]
+            assert "GRV-00110" not in str(span_map["CaseMemoryRAG"]["output"])
+            assert "GRV-00888" not in str(span_map["ClusterAndRiskEngine"]["output"])
+            assert "GRP-0001" not in str(span_map["ClusterAndRiskEngine"]["output"])
+            assert span_map["ClusterAndRiskEngine"]["output"]["duplicate_detected"] is True
+            assert "GRV-00110" not in str(span_map["PolicyAgent"]["output"])
+            assert "[OTHER_TICKET]" in str(span_map["PolicyAgent"]["output"])
+        else:
+            assert public_calls == []
+            assert "GRV-00110" in str(span_map["CaseMemoryRAG"]["output"])
 
 

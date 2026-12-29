@@ -154,9 +154,9 @@ def process_confirmed_grievance(
                     note = ""
                 parts = [f"Work order WO-{grievance_id} dispatched;"]
                 if base_res:
-                    parts.append(f"suggested action from precedent {cat_match['grievance_id']}: {base_res}.")
+                    parts.append(f"Based on similar previously resolved complaints: {base_res}.")
                 else:
-                    parts.append(f"referenced precedent {cat_match['grievance_id']}.")
+                    parts.append("Based on similar previously resolved complaints.")
                 if note:
                     parts.append(f"({note}.)")
                 parts.append("Please confirm once resolved or dispute to reopen.")

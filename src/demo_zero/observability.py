@@ -20,6 +20,25 @@ _SECRET_KEY_TOKENS = (
     "x-ticket-token",
 )
 _TRACE_ID_RE = re.compile(r"([0-9a-f]{32})(?:$|[/?#])", re.IGNORECASE)
+_GRV_ID_RE = re.compile(r"\bGRV-[A-Z0-9-]+\b", re.IGNORECASE)
+_GRP_ID_RE = re.compile(r"\bGRP-[A-Z0-9-]+\b", re.IGNORECASE)
+
+
+def redact_unrelated_ticket_refs(text: str, *, own_id: str | None = None) -> str:
+    """Replace unrelated GRV-*/GRP-* references while optionally preserving the ticket's own ID."""
+    if not text:
+        return ""
+    own_norm = own_id.strip().upper() if own_id else ""
+
+    def _sub_grv(match: re.Match[str]) -> str:
+        val = match.group(0)
+        if own_norm and val.upper() == own_norm:
+            return val
+        return "[OTHER_TICKET]"
+
+    cleaned = _GRV_ID_RE.sub(_sub_grv, str(text))
+    cleaned = _GRP_ID_RE.sub("[GROUP_REF]", cleaned)
+    return cleaned
 
 
 def extract_trace_id(trace_url_or_id: str | None) -> str | None:
@@ -98,6 +117,7 @@ class TraceRecorder:
 
     def __init__(self, settings: Settings) -> None:
         self.enabled = bool(settings.langfuse_public_key and settings.langfuse_secret_key)
+        self.public_traces = bool(getattr(settings, "langfuse_public_traces", False))
         self.environment = os.getenv("LANGFUSE_TRACING_ENVIRONMENT", "demo").strip() or "demo"
         self.release = os.getenv("LANGFUSE_RELEASE", "demo-zero-v1").strip() or "demo-zero-v1"
         self.client: Any = None
@@ -220,7 +240,8 @@ class TraceRecorder:
                         "db_ms": round(db_ms, 2),
                     },
                 ):
-                    self.client.set_current_trace_as_public()
+                    if self.public_traces:
+                        self.client.set_current_trace_as_public()
                     trace_id = self.client.get_current_trace_id()
 
                     with self.client.start_as_current_observation(
@@ -290,20 +311,32 @@ class TraceRecorder:
                             "top_k": 3,
                         },
                         output={
-                            "precedents": [
-                                {
-                                    "grievance_id": p["grievance_id"],
-                                    "category_id": p["category_id"],
-                                    "similarity": p.get("similarity"),
-                                    "sensitive": bool(p.get("sensitive")),
-                                }
-                                for p in precedents
-                            ],
+                            "precedents": (
+                                [
+                                    {
+                                        "category_id": p["category_id"],
+                                        "similarity": p.get("similarity"),
+                                        "sensitive": bool(p.get("sensitive")),
+                                    }
+                                    for p in precedents
+                                ]
+                                if self.public_traces
+                                else [
+                                    {
+                                        "grievance_id": p["grievance_id"],
+                                        "category_id": p["category_id"],
+                                        "similarity": p.get("similarity"),
+                                        "sensitive": bool(p.get("sensitive")),
+                                    }
+                                    for p in precedents
+                                ]
+                            ),
                             "rag_sensitive_triggered": rag_sensitive_triggered,
                         },
                         metadata={
                             "precedent_count": len(precedents),
                             "embedding_backend": embedding_backend,
+                            "public_sanitized": self.public_traces,
                         },
                     ):
                         with self.client.start_as_current_observation(
@@ -319,16 +352,30 @@ class TraceRecorder:
                         name="ClusterAndRiskEngine",
                         as_type="span",
                         input={"category_id": category_id, "taluka": taluka, "locality": locality},
-                        output={
-                            "duplicate_id": duplicate_match["grievance_id"] if duplicate_match else None,
-                            "group_id": duplicate_match.get("group_id") if duplicate_match else None,
-                            "sla_risk_tier": sla_risk_tier,
-                            "sla_alert": sla_alert,
-                        },
+                        output=(
+                            {
+                                "duplicate_detected": bool(duplicate_match),
+                                "has_group": bool(duplicate_match and duplicate_match.get("group_id")),
+                                "sla_risk_tier": sla_risk_tier,
+                                "sla_alert": sla_alert,
+                            }
+                            if self.public_traces
+                            else {
+                                "duplicate_id": duplicate_match["grievance_id"] if duplicate_match else None,
+                                "group_id": duplicate_match.get("group_id") if duplicate_match else None,
+                                "sla_risk_tier": sla_risk_tier,
+                                "sla_alert": sla_alert,
+                            }
+                        ),
                         metadata={"post_ms": round(post_ms, 2)},
                     ):
                         pass
 
+                    safe_policy_reasons = (
+                        [redact_unrelated_ticket_refs(r, own_id=grievance_id) for r in policy_reasons]
+                        if self.public_traces
+                        else policy_reasons
+                    )
                     with self.client.start_as_current_observation(
                         name="PolicyAgent",
                         as_type="guardrail",
@@ -342,7 +389,7 @@ class TraceRecorder:
                         },
                         output={
                             "decision": decision_label,
-                            "reasons": mask_value(policy_reasons),
+                            "reasons": mask_value(safe_policy_reasons),
                         },
                         metadata={"sensitive_term_hit_count": sensitive_term_hit_count},
                     ):
