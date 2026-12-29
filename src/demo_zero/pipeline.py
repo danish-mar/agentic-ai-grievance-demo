@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import json
+import math
 import threading
 import time
+import urllib.error
 from typing import Any
 
 from .config import Settings
 from .db import GrievanceDB
-from .decision import DecisionEngine
+from .decision import DecisionEngine, DecisionResult
 from .observability import TraceRecorder
 from .policy import (
+    SLAAssessment,
     assess_sla_risk,
     compute_holistic_priority,
     evaluate_policy_gate,
@@ -17,10 +21,61 @@ from .policy import (
 )
 
 
+def _provider_exception_types() -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = [
+        TimeoutError,
+        ConnectionError,
+        OSError,
+        urllib.error.URLError,
+        RuntimeError,
+    ]
+    try:
+        from google.genai.errors import APIError
+
+        types.append(APIError)
+    except Exception:
+        pass
+    return tuple(types)
+
+
+_PROVIDER_ERRORS = _provider_exception_types()
+_MALFORMED_ERRORS = (KeyError, ValueError, TypeError, AttributeError, json.JSONDecodeError)
+_SENSITIVE_GUARD_PREFIXES = (
+    "MULTILINGUAL_TERM_SCREEN:",
+    "SENSITIVE_NEIGHBOR_GUARD:",
+    "RAG_SENSITIVE_GUARD:",
+    "SENSITIVE_RETRIEVAL_FAILED:",
+    "SENSITIVE_RETRIEVAL_INCOMPLETE:",
+    "SENSITIVE_RETRIEVAL_UNAVAILABLE:",
+)
+
+
+def _validate_decision_result(dec: Any) -> str | None:
+    """Return an error summary if System One returned a malformed DecisionResult, else None."""
+    if dec is None:
+        return "empty_result"
+    cid = getattr(dec, "category_id", None)
+    if not isinstance(cid, str) or not cid.strip():
+        return "invalid_category_id_type"
+    conf = getattr(dec, "confidence", None)
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not math.isfinite(float(conf)):
+        return "invalid_confidence"
+    conf_val = float(conf)
+    if conf_val < 0.0 or conf_val > 1.0:
+        return "confidence_out_of_range"
+    for field in ("urgency", "sentiment", "affected_scope"):
+        val = getattr(dec, field, None)
+        if not isinstance(val, str) or not val.strip():
+            return f"invalid_{field}"
+    if getattr(dec, "top2_candidates", None) is None:
+        return "missing_top2_candidates"
+    return None
+
+
 def process_confirmed_grievance(
     *,
     db: GrievanceDB,
-    decision_engine: DecisionEngine,
+    decision_engine: DecisionEngine | None,
     settings: Settings,
     tracer: TraceRecorder | None = None,
     db_lock: threading.Lock | None = None,
@@ -47,22 +102,234 @@ def process_confirmed_grievance(
     if area_parts:
         decision_input = f"{decision_input}\nLocation: {', '.join(area_parts)}"
 
-    dec = decision_engine.evaluate(decision_input)
-    if has_local_pii and not dec.contains_pii:
-        dec.contains_pii = True
-        dec.contains_pii_prob = max(dec.contains_pii_prob, 0.90)
     sensitive_term_hits = sorted(
         set(screen_sensitive_terms(raw_text)) | set(screen_sensitive_terms(normalized_english))
     )
 
-    def _run_db_and_policy() -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any] | None, Any, str, str, list[str], str | None, str, float, float, float]:
+    dec: DecisionResult | None = None
+    fallback_reason: str | None = None
+    fallback_code: str | None = None
+    model_label = "unavailable"
+    decision_ms = 0.0
+    triage_detail = ""
+
+    if decision_engine is None:
+        fallback_code = "MANUAL_TRIAGE_CONFIG_MISSING"
+        fallback_reason = (
+            "MANUAL_TRIAGE_CONFIG_MISSING: Decision engine is not configured; queued for manual officer triage."
+        )
+        model_label = "unavailable:missing_engine"
+        triage_detail = "decision_engine_none"
+    else:
+        t_dec0 = time.perf_counter()
+        try:
+            candidate = decision_engine.evaluate(decision_input)
+        except _MALFORMED_ERRORS as exc:
+            decision_ms = (time.perf_counter() - t_dec0) * 1000.0
+            err_type = type(exc).__name__
+            fallback_code = "CLASSIFIER_MALFORMED_RESPONSE"
+            fallback_reason = (
+                f"CLASSIFIER_MALFORMED_RESPONSE: System One returned unusable output ({err_type}); queued for manual officer triage."
+            )
+            model_label = str(getattr(decision_engine, "MODEL_NAME", "unavailable"))
+            triage_detail = err_type
+        except _PROVIDER_ERRORS as exc:
+            decision_ms = (time.perf_counter() - t_dec0) * 1000.0
+            err_type = type(exc).__name__
+            fallback_code = "CLASSIFIER_PROVIDER_FAILURE"
+            fallback_reason = (
+                f"CLASSIFIER_PROVIDER_FAILURE: System One unavailable ({err_type}); queued for manual officer triage."
+            )
+            model_label = str(getattr(decision_engine, "MODEL_NAME", "unavailable"))
+            triage_detail = err_type
+        else:
+            decision_ms = (time.perf_counter() - t_dec0) * 1000.0
+            shape_err = _validate_decision_result(candidate)
+            if shape_err is not None:
+                fallback_code = "CLASSIFIER_MALFORMED_RESPONSE"
+                fallback_reason = (
+                    f"CLASSIFIER_MALFORMED_RESPONSE: Invalid System One response ({shape_err}); queued for manual officer triage."
+                )
+                model_label = str(getattr(candidate, "model", None) or getattr(decision_engine, "MODEL_NAME", "unavailable"))
+                triage_detail = shape_err
+            else:
+                dec = candidate
+                decision_ms = float(dec.latency_ms) if dec.latency_ms else decision_ms
+                model_label = dec.model
+                if has_local_pii and not dec.contains_pii:
+                    dec.contains_pii = True
+                    dec.contains_pii_prob = max(dec.contains_pii_prob, 0.90)
+
+    def _run_db_and_policy() -> tuple[
+        tuple[
+            dict[str, Any] | None,
+            dict[str, Any] | None,
+            list[dict[str, Any]],
+            dict[str, Any] | None,
+            SLAAssessment,
+            str,
+            str,
+            list[str],
+            str | None,
+            str,
+            float,
+            float,
+            float,
+            DecisionResult | None,
+            bool,
+        ],
+        dict[str, Any],
+    ]:
+        nonlocal fallback_code, fallback_reason, triage_detail
         t_post0 = time.perf_counter()
-        category = db.get_category(dec.category_id)
-        if not category:
-            raise RuntimeError(f"Unknown category_id returned by System One: {dec.category_id}")
-        department = db.get_department(category["responsible_department_id"])
-        if not department:
-            raise RuntimeError(f"Unknown department_id: {category['responsible_department_id']}")
+        active_dec = dec
+        category: dict[str, Any] | None = None
+        department: dict[str, Any] | None = None
+
+        if active_dec is not None:
+            category = db.get_category(active_dec.category_id)
+            if not category:
+                triage_detail = f"unknown_category_id={active_dec.category_id}"
+                fallback_code = "INVALID_CATEGORY_MAPPING"
+                fallback_reason = (
+                    "INVALID_CATEGORY_MAPPING: Predicted category is not present in master configuration; queued for manual officer triage."
+                )
+                active_dec = None
+            else:
+                department = db.get_department(category["responsible_department_id"])
+                if not department:
+                    triage_detail = f"unknown_department_id={category['responsible_department_id']}"
+                    fallback_code = "INVALID_DEPARTMENT_MAPPING"
+                    fallback_reason = (
+                        "INVALID_DEPARTMENT_MAPPING: Responsible department is not present in master configuration; queued for manual officer triage."
+                    )
+                    category = None
+                    active_dec = None
+
+        if active_dec is None or category is None or department is None:
+            # Manual-triage fallback: keep local PII scrubbing, multilingual term screen, and A2 safety retrieval.
+            masked = scrub_pii(normalized_english)
+            sensitive_res: dict[str, Any]
+            try:
+                db.ensure_embeddings()
+                q_vec, q_model = db.embedder.embed_one_with_model(normalized_english)
+                sensitive_res = db.find_sensitive_precedents(
+                    normalized_english,
+                    min_similarity=settings.rag_sim_floor,
+                    top_k=5,
+                    query_vec=q_vec,
+                    query_model=q_model,
+                    ensure_ready=False,
+                )
+            except Exception as exc:
+                sensitive_res = {
+                    "status": "FAILED",
+                    "matches": [],
+                    "query_model": None,
+                    "eligible_count": 0,
+                    "scored_count": 0,
+                    "missing_embedding_count": 0,
+                    "error": type(exc).__name__,
+                }
+
+            sensitive_precedents = sensitive_res["matches"]
+            reasons: list[str] = [fallback_reason or "CLASSIFIER_PROVIDER_FAILURE: Queued for manual officer triage."]
+            has_a2_hit = False
+            for prec in sensitive_precedents:
+                sim = float(prec.get("similarity_raw", prec.get("similarity", 0.0)))
+                if (bool(prec.get("sensitive")) or bool(prec.get("identity_hiding"))) and sim >= settings.rag_sim_floor:
+                    has_a2_hit = True
+                    reasons.append(
+                        f"RAG_SENSITIVE_GUARD: Similar precedent {prec['grievance_id']} (sim {sim:.2f}) is sensitive."
+                    )
+            if sensitive_term_hits:
+                reasons.append("MULTILINGUAL_TERM_SCREEN: Independent safety screen detected sensitive terms.")
+            if has_local_pii:
+                reasons.append("PII_REVIEW_GUARD: Personal identifiers detected locally.")
+            if sensitive_res["status"] == "FAILED":
+                reasons.append(
+                    f"SENSITIVE_RETRIEVAL_FAILED: Authoritative sensitive search failed ({sensitive_res.get('error') or 'error'})."
+                )
+            elif sensitive_res["status"] == "INCOMPLETE":
+                reasons.append(
+                    f"SENSITIVE_RETRIEVAL_INCOMPLETE: Sensitive embedding coverage incomplete ({sensitive_res.get('error') or 'missing vectors'})."
+                )
+
+            # Conservative protection on unclassified tickets until an officer reviews and classifies them.
+            conservative_sensitive = bool(sensitive_term_hits or has_a2_hit)
+            conservative_identity_hiding = bool(
+                has_local_pii or conservative_sensitive or sensitive_res["status"] != "OK"
+            )
+            priority = "HIGH" if conservative_sensitive else "MEDIUM"
+            sla_risk = SLAAssessment(
+                risk_tier="UNASSESSED",
+                alert=conservative_sensitive,
+                reason="Pending manual category classification.",
+            )
+            post_ms = (time.perf_counter() - t_post0) * 1000.0
+            total_ai_ms = intake_ms + decision_ms + post_ms
+            grievance_id = db.next_grievance_id()
+            a2_note = (
+                f"; A2Status={sensitive_res['status']}"
+                f"(scored={sensitive_res['scored_count']}/{sensitive_res['eligible_count']}, "
+                f"missing={sensitive_res['missing_embedding_count']}, matches={len(sensitive_precedents)})"
+            )
+
+            t_db0 = time.perf_counter()
+            saved = db.save_ticket_bundle(
+                grievance_id=grievance_id,
+                raw_text=raw_text,
+                normalized_text=normalized_english,
+                masked_text=masked,
+                language=language,
+                intake_channel=intake_channel,
+                category=None,
+                department=None,
+                taluka=taluka,
+                locality=locality,
+                decision="HUMAN_REVIEW",
+                priority=priority,
+                urgency=None,
+                affected_scope=None,
+                sentiment=None,
+                confidence=None,
+                ai_summary=f"[AI-Assisted Estimate] {ai_summary}",
+                policy_reasons=reasons,
+                precedent_ids=[p["grievance_id"] for p in sensitive_precedents],
+                duplicate_match=None,
+                sla_risk_tier=sla_risk.risk_tier,
+                sla_risk_reason=sla_risk.reason,
+                sla_alert=sla_risk.alert,
+                resolution_text=None,
+                audit_reasoning=(
+                    f"Decision=HUMAN_REVIEW; ManualTriage={fallback_code or 'UNKNOWN'}"
+                    f"({triage_detail or 'n/a'}); Precedents={[p['grievance_id'] for p in sensitive_precedents]}; "
+                    f"Reasons={reasons}{a2_note}"
+                ),
+                total_latency_ms=total_ai_ms,
+                model_name=model_label,
+                sensitive_override=conservative_sensitive,
+                identity_hiding_override=conservative_identity_hiding,
+                audit_action="ROUTE_MANUAL_TRIAGE",
+            )
+            db_ms = (time.perf_counter() - t_db0) * 1000.0
+            return (
+                None,
+                None,
+                sensitive_precedents,
+                None,
+                sla_risk,
+                priority,
+                "HUMAN_REVIEW",
+                reasons,
+                None,
+                masked,
+                post_ms,
+                db_ms,
+                total_ai_ms,
+                None,
+                True,
+            ), saved
 
         # Embed once and share across Bucket A1 (grounding), A2 (sensitive), and Bucket B (duplicates).
         db.ensure_embeddings()
@@ -110,11 +377,11 @@ def process_confirmed_grievance(
             category, sla_stats, recurrence, open_load_floor=settings.sla_open_load_floor
         )
         priority = compute_holistic_priority(
-            category["default_priority"], dec.urgency, dec.affected_scope
+            category["default_priority"], active_dec.urgency, active_dec.affected_scope
         )
         decision_label, reasons, policy_note = evaluate_policy_gate(
             category,
-            dec,
+            active_dec,
             grounding_precedents,
             sensitive_precedents=sensitive_precedents,
             sensitive_retrieval_status=sensitive_res["status"],
@@ -128,8 +395,105 @@ def process_confirmed_grievance(
         )
         post_ms = (time.perf_counter() - t_post0) * 1000.0
 
+        # D-01 sensitive protection: if an independent sensitive/unverified-safety signal fires
+        # while the predicted category is NOT already marked sensitive or identity_hiding, hold
+        # the complaint in D-03's protected manual-triage queue with zero departmental dispatch.
+        cat_is_protected = bool(category["sensitive"]) or bool(category["identity_hiding"])
+        has_external_sensitive_signal = any(
+            r.startswith(_SENSITIVE_GUARD_PREFIXES) for r in reasons
+        )
+        hold_for_protected_triage = has_external_sensitive_signal and not cat_is_protected
+
+        if hold_for_protected_triage:
+            orig_cat_id = category["category_id"]
+            orig_dept_id = department["department_id"]
+            orig_conf = active_dec.confidence
+            orig_top2 = [f"{c.category_id}:{c.prob:.2f}" for c in active_dec.top2_candidates]
+            reasons = [
+                "PROTECTED_TRIAGE_HOLD: Sensitive or unverified-safety signal conflicted with a non-sensitive predicted category; held without departmental dispatch until officer review.",
+                *reasons,
+            ]
+            fallback_code = "PROTECTED_TRIAGE_HOLD"
+            priority = "HIGH" if priority in {"LOW", "MEDIUM"} else priority
+            sla_risk = SLAAssessment(
+                risk_tier="UNASSESSED",
+                alert=True,
+                reason="Pending protected manual category classification.",
+            )
+            masked = scrub_pii(normalized_english)
+            grievance_id = db.next_grievance_id()
+            dup_stats = dict(getattr(db, "last_duplicate_stats", {}) or {})
+            dup_warn = ""
+            if dup_stats.get("skipped_missing_embedding", 0) > 0:
+                dup_warn = (
+                    f"; DupScanPartial(skipped={dup_stats['skipped_missing_embedding']}"
+                    f"/{dup_stats.get('eligible_count', 0)}, model={dup_stats.get('query_model')})"
+                )
+            a2_note = (
+                f"; A2Status={sensitive_res['status']}"
+                f"(scored={sensitive_res['scored_count']}/{sensitive_res['eligible_count']}, "
+                f"missing={sensitive_res['missing_embedding_count']}, matches={len(sensitive_precedents)})"
+            )
+            total_ai_ms = intake_ms + active_dec.latency_ms + post_ms
+            t_db0 = time.perf_counter()
+            saved = db.save_ticket_bundle(
+                grievance_id=grievance_id,
+                raw_text=raw_text,
+                normalized_text=normalized_english,
+                masked_text=masked,
+                language=language,
+                intake_channel=intake_channel,
+                category=None,
+                department=None,
+                taluka=taluka,
+                locality=locality,
+                decision="HUMAN_REVIEW",
+                priority=priority,
+                urgency=None,
+                affected_scope=None,
+                sentiment=None,
+                confidence=None,
+                ai_summary=f"[AI-Assisted Estimate] {ai_summary}",
+                policy_reasons=reasons,
+                precedent_ids=[p["grievance_id"] for p in sensitive_precedents],
+                duplicate_match=None,
+                sla_risk_tier=sla_risk.risk_tier,
+                sla_risk_reason=sla_risk.reason,
+                sla_alert=True,
+                resolution_text=None,
+                audit_reasoning=(
+                    f"Decision=HUMAN_REVIEW; HeldForProtectedTriage=True; "
+                    f"PredictedCategory={orig_cat_id} ({orig_conf:.2f}); PredictedDept={orig_dept_id}; "
+                    f"Top2={orig_top2}; Precedents={[p['grievance_id'] for p in sensitive_precedents]}; "
+                    f"Reasons={reasons}{a2_note}{dup_warn}"
+                ),
+                total_latency_ms=total_ai_ms,
+                model_name=active_dec.model,
+                sensitive_override=True,
+                identity_hiding_override=True,
+                audit_action="ROUTE_PROTECTED_TRIAGE",
+            )
+            db_ms = (time.perf_counter() - t_db0) * 1000.0
+            return (
+                None,
+                None,
+                sensitive_precedents,
+                None,
+                sla_risk,
+                priority,
+                "HUMAN_REVIEW",
+                reasons,
+                None,
+                masked,
+                post_ms,
+                db_ms,
+                total_ai_ms,
+                None,
+                True,
+            ), saved
+
         masked = scrub_pii(normalized_english)
-        if category["identity_hiding"] or dec.contains_pii:
+        if category["identity_hiding"] or active_dec.contains_pii:
             masked = scrub_pii(masked)
 
         grievance_id = db.next_grievance_id()
@@ -170,7 +534,7 @@ def process_confirmed_grievance(
             f"missing={sensitive_res['missing_embedding_count']}, matches={len(sensitive_precedents)})"
         )
 
-        total_ai_ms = intake_ms + dec.latency_ms + post_ms
+        total_ai_ms = intake_ms + active_dec.latency_ms + post_ms
 
         t_db0 = time.perf_counter()
         saved = db.save_ticket_bundle(
@@ -186,10 +550,10 @@ def process_confirmed_grievance(
             locality=locality,
             decision=decision_label,
             priority=priority,
-            urgency=dec.urgency,
-            affected_scope=dec.affected_scope,
-            sentiment=dec.sentiment,
-            confidence=dec.confidence,
+            urgency=active_dec.urgency,
+            affected_scope=active_dec.affected_scope,
+            sentiment=active_dec.sentiment,
+            confidence=active_dec.confidence,
             ai_summary=f"[AI-Assisted Estimate] {ai_summary}",
             policy_reasons=reasons,
             precedent_ids=[p["grievance_id"] for p in precedents],
@@ -199,12 +563,12 @@ def process_confirmed_grievance(
             sla_alert=sla_risk.alert,
             resolution_text=resolution_text,
             audit_reasoning=(
-                f"Decision={decision_label}; Category={category['category_id']} ({dec.confidence:.2f}); "
-                f"Top2={[f'{c.category_id}:{c.prob:.2f}' for c in dec.top2_candidates]}; "
+                f"Decision={decision_label}; Category={category['category_id']} ({active_dec.confidence:.2f}); "
+                f"Top2={[f'{c.category_id}:{c.prob:.2f}' for c in active_dec.top2_candidates]}; "
                 f"Precedents={[p['grievance_id'] for p in precedents]}; Reasons={reasons}{a2_note}{dup_warn}"
             ),
             total_latency_ms=total_ai_ms,
-            model_name=dec.model,
+            model_name=active_dec.model,
         )
         db_ms = (time.perf_counter() - t_db0) * 1000.0
         return (
@@ -221,6 +585,8 @@ def process_confirmed_grievance(
             post_ms,
             db_ms,
             total_ai_ms,
+            active_dec,
+            False,
         ), saved
 
     if db_lock is not None:
@@ -239,6 +605,8 @@ def process_confirmed_grievance(
                 post_ms,
                 db_ms,
                 total_ai_ms,
+                final_dec,
+                manual_triage,
             ), saved = _run_db_and_policy()
     else:
         (
@@ -255,11 +623,14 @@ def process_confirmed_grievance(
             post_ms,
             db_ms,
             total_ai_ms,
+            final_dec,
+            manual_triage,
         ), saved = _run_db_and_policy()
 
     trace_url: str | None = None
     if tracer is not None:
         rag_sensitive_triggered = any(r.startswith("RAG_SENSITIVE_GUARD:") for r in reasons)
+        is_id_hidden = bool(category["identity_hiding"]) if category is not None else bool(has_local_pii or manual_triage)
         trace_url = tracer.record_pipeline_trace(
             grievance_id=saved["grievance_id"],
             masked_text=masked,
@@ -268,17 +639,21 @@ def process_confirmed_grievance(
             language=language,
             taluka=taluka,
             locality=locality,
-            decision_model=dec.model,
-            decision_ms=dec.latency_ms,
-            category_id=category["category_id"],
-            confidence=dec.confidence,
-            top2=[
-                {"category_id": c.category_id, "prob": round(c.prob, 4), "sensitive": c.sensitive}
-                for c in dec.top2_candidates
-            ],
-            urgency=dec.urgency,
-            sentiment=dec.sentiment,
-            affected_scope=dec.affected_scope,
+            decision_model=final_dec.model if final_dec is not None else model_label,
+            decision_ms=final_dec.latency_ms if final_dec is not None else decision_ms,
+            category_id=category["category_id"] if category is not None else None,
+            confidence=final_dec.confidence if final_dec is not None else None,
+            top2=(
+                [
+                    {"category_id": c.category_id, "prob": round(c.prob, 4), "sensitive": c.sensitive}
+                    for c in final_dec.top2_candidates
+                ]
+                if final_dec is not None
+                else []
+            ),
+            urgency=final_dec.urgency if final_dec is not None else None,
+            sentiment=final_dec.sentiment if final_dec is not None else None,
+            affected_scope=final_dec.affected_scope if final_dec is not None else None,
             precedents=precedents,
             embedding_backend=db.embedder.model_name,
             duplicate_match=dup_match,
@@ -288,14 +663,14 @@ def process_confirmed_grievance(
             policy_reasons=reasons,
             work_order_id=saved["work_order_id"],
             mock_webhook_id=saved["mock_webhook_id"],
-            identity_hiding=bool(category["identity_hiding"]),
-            input_tokens=dec.input_tokens,
+            identity_hiding=is_id_hidden,
+            input_tokens=final_dec.input_tokens if final_dec is not None else 0,
             output_tokens=0,
             intake_channel=intake_channel,
             intake_output_summary=ai_summary,
             post_ms=post_ms,
             db_ms=db_ms,
-            pii_detected=bool(dec.contains_pii or has_local_pii),
+            pii_detected=bool((final_dec.contains_pii if final_dec is not None else False) or has_local_pii),
             rag_sensitive_triggered=rag_sensitive_triggered,
             sensitive_term_hit_count=len(sensitive_term_hits),
         )
@@ -309,7 +684,7 @@ def process_confirmed_grievance(
 
     return {
         "saved": saved,
-        "decision": dec,
+        "decision": final_dec,
         "category": category,
         "department": department,
         "precedents": precedents,
@@ -321,12 +696,14 @@ def process_confirmed_grievance(
         "resolution_text": resolution_text,
         "masked_text": masked,
         "langfuse_trace_url": trace_url,
+        "manual_triage": manual_triage,
+        "manual_triage_reason": fallback_code,
         "timings": {
             "intake_ms": round(intake_ms, 2),
             "intake_model": intake_model,
-            "decision1_ms": round(dec.latency_ms, 2),
-            "decision_model": dec.model,
-            "input_tokens": dec.input_tokens,
+            "decision1_ms": round(final_dec.latency_ms if final_dec is not None else decision_ms, 2),
+            "decision_model": final_dec.model if final_dec is not None else model_label,
+            "input_tokens": final_dec.input_tokens if final_dec is not None else None,
             "post_ms": round(post_ms, 2),
             "db_ms": round(db_ms, 2),
             "total_ms": round(total_ai_ms + db_ms, 2),

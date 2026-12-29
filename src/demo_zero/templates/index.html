@@ -632,9 +632,11 @@
         ? 'text-[11.5px] font-semibold px-3 py-1 rounded-full bg-[#e6f4ee] text-[#1f6b56] border border-[#1f6b56]/20'
         : 'text-[11.5px] font-semibold px-3 py-1 rounded-full bg-[#fde8e8] text-[#b42318] border border-red-200';
 
-      document.getElementById('resConf').textContent = out.signals ? `Confidence: ${(out.signals.confidence * 100).toFixed(1)}%` : 'Submitted';
+      document.getElementById('resConf').textContent = (out.signals && out.signals.confidence != null) ? `Confidence: ${(out.signals.confidence * 100).toFixed(1)}%` : 'Queued for manual triage';
       document.getElementById('resCatDept').textContent =
-        `${out.category.category_id} (${out.category.subcategory}) → ${out.department.department_id} (${out.department.department_name})`;
+        (out.category && out.department)
+          ? `${out.category.category_id} (${out.category.subcategory}) → ${out.department.department_id} (${out.department.department_name})`
+          : 'Pending manual officer classification';
 
       const sig = out.signals || {};
       document.getElementById('resSignalPills').innerHTML = `
@@ -698,7 +700,7 @@
       document.getElementById('latModel').textContent = t.decision_model;
       document.getElementById('latTokens').textContent = `${t.input_tokens ?? '-'} in · 0 out`;
       document.getElementById('latLocal').textContent = `${(t.post_ms + t.db_ms).toFixed(1)} ms`;
-      document.getElementById('latDue').textContent = out.sla.due_date;
+      document.getElementById('latDue').textContent = out.due_date || (out.sla && out.sla.due_date) || '—';
 
       const maxT = Math.max(t.total_ms, 1);
       const stages = [
@@ -802,7 +804,7 @@
       box.innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-mono font-bold text-[#0f1f30]">${esc(data.grievance_id)} · ${esc(data.status)}${queueLabel}</span>
-          <span class="text-[#5f7185] font-medium">${esc(data.department_name)}</span>
+          <span class="text-[#5f7185] font-medium">${esc(data.department_name || 'Pending manual classification')}</span>
         </div>
         <p class="text-[#33465a]">${esc(data.masked_text || '')}</p>
         ${data.resolution_text ? `<div class="rounded-lg bg-[#e6f4ee] border border-[#1f6b56]/25 p-3 text-[#0f1f30]">${esc(data.resolution_text)}</div>` : ''}
