@@ -18,7 +18,7 @@ from .config import Settings
 from .db import GrievanceDB, InvalidStatusTransitionError, allowed_transitions_for
 from .decision import DecisionEngine, build_decision_engine
 from .embeddings import EmbeddingProvider
-from .intake import XKiroIntake
+from .intake import IntakeIncompleteError, XKiroIntake
 from .observability import TraceRecorder, mask_value, redact_unrelated_ticket_refs
 from .policy import scrub_pii
 from .pipeline import process_confirmed_grievance
@@ -48,8 +48,8 @@ def _safe_limit(raw: Any, default: int = 50, max_val: int = 200) -> int:
 
 def serialize_citizen_submission(out: dict[str, Any]) -> dict[str, Any]:
     """Citizen-facing schema for POST /api/grievances (no unrelated IDs, internal audit, or trace URLs)."""
-    category = out["category"]
-    department = out["department"]
+    category = out.get("category")
+    department = out.get("department")
     signals = out.get("signals") or {}
     sla = out.get("sla") or {}
     timings = out.get("timings") or {}
@@ -61,16 +61,25 @@ def serialize_citizen_submission(out: dict[str, Any]) -> dict[str, Any]:
         "access_token": out.get("access_token"),
         "status": out["status"],
         "decision": out["decision"],
-        "category": {
-            "category_id": category["category_id"],
-            "category": category["category"],
-            "subcategory": category["subcategory"],
-            "sla_days": category["sla_days"],
-        },
-        "department": {
-            "department_id": department["department_id"],
-            "department_name": department["department_name"],
-        },
+        "triage_pending": bool(category is None or department is None),
+        "category": (
+            {
+                "category_id": category["category_id"],
+                "category": category["category"],
+                "subcategory": category["subcategory"],
+                "sla_days": category["sla_days"],
+            }
+            if category is not None
+            else None
+        ),
+        "department": (
+            {
+                "department_id": department["department_id"],
+                "department_name": department["department_name"],
+            }
+            if department is not None
+            else None
+        ),
         "priority": signals.get("priority"),
         "due_date": due_date,
         "sla": {
@@ -143,8 +152,13 @@ def serialize_officer_ticket(g: dict[str, Any]) -> dict[str, Any]:
     """Officer-facing schema (X-Officer-Token only) retaining operational & audit fields."""
     out = dict(g)
     out.pop("access_token_hash", None)
+    is_unclassified = bool(g.get("category_id") is None or g.get("department_id") is None)
+    off_transitions = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
+    if is_unclassified:
+        off_transitions = [t for t in off_transitions if t == "In Progress"]
     out["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
-    out["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
+    out["allowed_officer_transitions"] = off_transitions
+    out["unclassified"] = is_unclassified
     return out
 
 
@@ -264,10 +278,8 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         intake_model: str,
         intake_ms: float,
         intake_channel: str,
+        draft_edited: bool = False,
     ) -> dict[str, Any]:
-        if decision_engine is None:
-            raise RuntimeError("GEMINI_API_KEY is missing in .env for gemini-decision-1.")
-
         out = process_confirmed_grievance(
             db=db,
             decision_engine=decision_engine,
@@ -283,6 +295,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             intake_model=intake_model,
             intake_ms=intake_ms,
             intake_channel=intake_channel,
+            draft_edited=draft_edited,
         )
         saved = out["saved"]
         dec = out["decision"]
@@ -299,31 +312,43 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             "access_token": saved.get("access_token"),
             "status": saved["status"],
             "decision": out["decision_label"],
-            "category": {
-                "category_id": category["category_id"],
-                "category": category["category"],
-                "subcategory": category["subcategory"],
-                "sla_days": category["sla_days"],
-                "sensitive": bool(category["sensitive"]),
-                "identity_hiding": bool(category["identity_hiding"]),
-            },
-            "department": {
-                "department_id": department["department_id"],
-                "department_name": department["department_name"],
-                "mock_webhook_id": department["mock_webhook_id"],
-            },
+            "category": (
+                {
+                    "category_id": category["category_id"],
+                    "category": category["category"],
+                    "subcategory": category["subcategory"],
+                    "sla_days": category["sla_days"],
+                    "sensitive": bool(category["sensitive"]),
+                    "identity_hiding": bool(category["identity_hiding"]),
+                }
+                if category is not None
+                else None
+            ),
+            "department": (
+                {
+                    "department_id": department["department_id"],
+                    "department_name": department["department_name"],
+                    "mock_webhook_id": department["mock_webhook_id"],
+                }
+                if department is not None
+                else None
+            ),
             "signals": {
-                "confidence": round(dec.confidence, 4),
+                "confidence": round(dec.confidence, 4) if dec is not None else None,
                 "priority": out["priority"],
-                "urgency": dec.urgency,
-                "sentiment": dec.sentiment,
-                "affected_scope": dec.affected_scope,
-                "contains_pii": dec.contains_pii,
-                "contains_pii_prob": round(dec.contains_pii_prob, 3),
-                "top2": [
-                    {"category_id": c.category_id, "prob": round(c.prob, 4), "sensitive": c.sensitive}
-                    for c in dec.top2_candidates
-                ],
+                "urgency": dec.urgency if dec is not None else None,
+                "sentiment": dec.sentiment if dec is not None else None,
+                "affected_scope": dec.affected_scope if dec is not None else None,
+                "contains_pii": dec.contains_pii if dec is not None else bool(g_row and g_row.get("identity_hiding")),
+                "contains_pii_prob": round(dec.contains_pii_prob, 3) if dec is not None else None,
+                "top2": (
+                    [
+                        {"category_id": c.category_id, "prob": round(c.prob, 4), "sensitive": c.sensitive}
+                        for c in dec.top2_candidates
+                    ]
+                    if dec is not None
+                    else []
+                ),
             },
             "policy_reasons": out["reasons"],
             # Do not expose other citizens' raw_text or resolution_text to anonymous submitters.
@@ -349,10 +374,14 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 "reason": sla_risk.reason,
                 "due_date": saved["due_date"],
             },
-            "work_order": {
-                "work_order_id": saved["work_order_id"],
-                "mock_webhook_id": saved["mock_webhook_id"],
-            },
+            "work_order": (
+                {
+                    "work_order_id": saved["work_order_id"],
+                    "mock_webhook_id": saved["mock_webhook_id"],
+                }
+                if saved.get("work_order_id")
+                else None
+            ),
             "masked_text": out["masked_text"],
             "ai_summary": f"[AI-Assisted Estimate] {ai_summary}",
             "audit_logs": audit_logs,
@@ -476,6 +505,12 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                     sarvam_api_key=settings.sarvam_api_key,
                     sarvam_stt_model=settings.sarvam_stt_model,
                 )
+                if len(res.raw_text) > MAX_TEXT_CHARS or len(res.normalized_english) > MAX_TEXT_CHARS:
+                    raise IntakeIncompleteError("voice transcript exceeds the complaint length limit")
+            except IntakeIncompleteError:
+                return jsonify(
+                    {"error": "The voice note was too long or unclear. Please record a shorter note or type your complaint."}
+                ), 422
             except Exception as exc:
                 req_id = uuid.uuid4().hex[:8]
                 logger.warning("parse_audio failed req_id=%s err_type=%s", req_id, type(exc).__name__)
@@ -530,17 +565,40 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         except (TypeError, ValueError):
             safe_intake_ms = 0.0
 
+        taluka = str(body.get("broad_location_taluka") or "").strip()[:80]
+        locality = str(body.get("broad_location_locality") or "").strip()[:80]
+        orig_norm = body.get("original_normalized_english")
+        orig_taluka = body.get("original_broad_location_taluka")
+        orig_locality = body.get("original_broad_location_locality")
+        text_edited = isinstance(orig_norm, str) and orig_norm.strip() != normalized
+        loc_edited = (
+            (isinstance(orig_taluka, str) and orig_taluka.strip() != taluka)
+            or (isinstance(orig_locality, str) and orig_locality.strip() != locality)
+        )
+        draft_edited = (body.get("draft_edited") is True) or text_edited or loc_edited
+
+        raw_summary = str(body.get("ai_summary") or "").strip()
+        if draft_edited and (text_edited or loc_edited or not raw_summary):
+            summary_src = normalized
+            area_bits = [p for p in (locality, taluka) if p and p.lower() not in summary_src.lower()]
+            if area_bits:
+                summary_src = f"{summary_src} ({', '.join(area_bits)})"
+            ai_summary = scrub_pii(summary_src)[:300]
+        else:
+            ai_summary = scrub_pii(raw_summary or normalized)[:300]
+
         try:
             out = _process_confirmed(
                 raw_text=raw_text,
                 normalized_english=normalized,
                 language=str(body.get("language") or "unknown").strip()[:24],
-                taluka=str(body.get("broad_location_taluka") or "").strip()[:80],
-                locality=str(body.get("broad_location_locality") or "").strip()[:80],
-                ai_summary=scrub_pii(str(body.get("ai_summary") or normalized).strip())[:300],
+                taluka=taluka,
+                locality=locality,
+                ai_summary=ai_summary,
                 intake_model=str(body.get("intake_model") or "direct-skip").strip()[:80],
                 intake_ms=safe_intake_ms,
                 intake_channel="WEB_UI",
+                draft_edited=draft_edited,
             )
             return jsonify(serialize_citizen_submission(out)), 201
         except Exception as exc:
@@ -645,14 +703,30 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         if officer_id is None:
             return jsonify({"error": "Valid X-Officer-Token header required."}), 401
         body = request.get_json(silent=True) or {}
+        cat_id = str(body.get("category_id") or "").strip().upper()
         dept_id = str(body.get("department_id") or "").strip().upper()
         assignee = str(body.get("assignee") or "").strip()
-        if not dept_id:
-            return jsonify({"error": "department_id is required."}), 400
-        with lock:
-            g = db.officer_assign(grievance_id.strip().upper(), dept_id, assignee, officer_id=officer_id)
+        gid = grievance_id.strip().upper()
+        try:
+            with lock:
+                if cat_id:
+                    g = db.complete_manual_triage(
+                        gid,
+                        cat_id,
+                        dept_id or None,
+                        assignee,
+                        officer_id=officer_id,
+                    )
+                else:
+                    if not dept_id:
+                        return jsonify({"error": "department_id is required."}), 400
+                    g = db.officer_assign(gid, dept_id, assignee, officer_id=officer_id)
+        except InvalidStatusTransitionError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         if not g:
-            return jsonify({"error": f"Ticket or department not found."}), 404
+            return jsonify({"error": "Ticket or department not found."}), 404
         return jsonify(serialize_officer_ticket(g))
 
     @app.patch("/api/grievances/<grievance_id>/status")
@@ -763,7 +837,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                     {
                         "label": label,
                         "grievance_id": out["grievance_id"],
-                        "category_id": out["category"]["category_id"],
+                        "category_id": out["category"]["category_id"] if out["category"] is not None else None,
                         "confidence": out["signals"]["confidence"],
                         "decision": out["decision"],
                         "timings": out["timings"],

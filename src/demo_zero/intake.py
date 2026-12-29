@@ -4,13 +4,53 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from openai import OpenAI
 
 from .config import Settings
 from .policy import scrub_pii
 
+PLACEHOLDER_TRANSLATIONS = {"english", "mr", "hi", "en", "mixed", "<translated english complaint>"}
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+
+
+# Gemini rejects request deadlines under 10 s, so 10 s is the shortest usable text timeout.
+TEXT_TIMEOUT_MS = 10_000
+VOICE_TIMEOUT_MS = 30_000
+
+
+def make_gemini_client(api_key: str, timeout_ms: int) -> Any:
+    """Create a Gemini client that cannot hang; the SDK default is no timeout at all."""
+    from google import genai
+
+    return genai.Client(api_key=api_key, http_options={"timeout": timeout_ms})
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """True for a timeout, dropped connection, rate limit (429) or server error (5xx)."""
+    import httpx
+
+    code = getattr(exc, "code", None)
+    return isinstance(exc, httpx.TransportError) or code == 429 or (isinstance(code, int) and code >= 500)
+
+
+def _with_retry(call: Any, *, attempts: int = 2, delay_s: float = 1.0) -> Any:
+    for attempt in range(1, attempts + 1):
+        try:
+            return call()
+        except Exception as exc:
+            if attempt == attempts or not _is_retryable(exc):
+                raise
+            time.sleep(delay_s)
+
+
+TEXT_MAX_OUTPUT_TOKENS = 1024
+VOICE_MAX_OUTPUT_TOKENS = 4096  # carries the verbatim transcript as well as the translation
+
+
+class IntakeIncompleteError(RuntimeError):
+    """The model reply was cut off or unreadable, so the complaint's content is not known."""
 
 
 @dataclass
@@ -43,10 +83,9 @@ def transcribe_audio_bytes(
     """Transcribe multilingual Marathi/Hindi/English voice note audio via Gemini Flash."""
     if not settings.gemini_api_key:
         raise RuntimeError("GEMINI_API_KEY is required for server-side voice note transcription.")
-    from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    client = make_gemini_client(settings.gemini_api_key, VOICE_TIMEOUT_MS)
     candidates = [settings.voice_stt_model, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
     seen: list[str] = []
     prompt = (
@@ -93,9 +132,7 @@ class XKiroIntake:
         self._gemini_client = None
         gemini_key = settings.gemini_api_key or (settings.xkiro_api_key if self._use_native_gemini else "")
         if gemini_key:
-            from google import genai
-
-            self._gemini_client = genai.Client(api_key=gemini_key)
+            self._gemini_client = make_gemini_client(gemini_key, TEXT_TIMEOUT_MS)
 
     def warmup(self) -> None:
         """Pre-warm TLS/HTTP connection pool in background so first intake call avoids cold handshake."""
@@ -129,16 +166,17 @@ class XKiroIntake:
         if use_native:
             from google.genai import types
 
-            resp = self._gemini_client.models.generate_content(
-                model=self.model,
-                contents=[upstream_text],
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    temperature=0.0,
-                    max_output_tokens=96,
-                    response_mime_type="application/json",
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                ),
+            config = types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=0.0,
+                max_output_tokens=TEXT_MAX_OUTPUT_TOKENS,
+                response_mime_type="application/json",
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
+            )
+            resp = _with_retry(
+                lambda: self._gemini_client.models.generate_content(
+                    model=self.model, contents=[upstream_text], config=config
+                )
             )
             content = (resp.text or "").strip()
         else:
@@ -146,7 +184,7 @@ class XKiroIntake:
                 resp = self.client.chat.completions.create(
                     model=self.model,
                     temperature=0.0,
-                    max_tokens=96,
+                    max_tokens=TEXT_MAX_OUTPUT_TOKENS,
                     response_format={"type": "json_object"},
                     messages=[
                         {"role": "system", "content": SYSTEM_PROMPT},
@@ -160,7 +198,7 @@ class XKiroIntake:
                 resp = self.client.chat.completions.create(
                     model=self.model,
                     temperature=0.0,
-                    max_tokens=96,
+                    max_tokens=TEXT_MAX_OUTPUT_TOKENS,
                     messages=[
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": upstream_text},
@@ -168,9 +206,10 @@ class XKiroIntake:
                 )
             content = (resp.choices[0].message.content or "").strip()
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        parsed = self._extract_json(content, fallback_text=upstream_text)
-        norm = str(parsed.get("n") or parsed.get("normalized_english") or upstream_text).strip()
-        if norm.lower() in {"english", "mr", "hi", "en", "mixed", "<translated english complaint>"}:
+        parsed = self._extract_json(content) or {}
+        norm = str(parsed.get("n") or parsed.get("normalized_english") or "").strip()
+        untranslated = not norm or norm.lower() in PLACEHOLDER_TRANSLATIONS
+        if untranslated:
             norm = upstream_text
         lang = str(parsed.get("l") or parsed.get("language") or "unknown").strip()
         taluka = str(parsed.get("t") or parsed.get("broad_location_taluka") or "").strip()
@@ -182,6 +221,12 @@ class XKiroIntake:
                     locality = area
                     break
         missing_raw = parsed.get("m") if "m" in parsed else parsed.get("missing_details")
+        missing = [str(x) for x in (missing_raw or [])]
+        if untranslated:
+            # Show the citizen their own words and say what is missing instead of hiding the failure.
+            missing.append("translation")
+            if not (taluka or locality) and "location" not in missing:
+                missing.append("location")
 
         return IntakeResult(
             raw_text=raw_text,
@@ -190,7 +235,7 @@ class XKiroIntake:
             broad_location_taluka=taluka,
             broad_location_locality=locality,
             ai_summary=str(parsed.get("summary") or norm).strip(),
-            missing_details=[str(x) for x in (missing_raw or [])],
+            missing_details=missing,
             model=self.model,
             latency_ms=round(latency_ms, 2),
             pii_scrubbed_upstream=pii_scrubbed_upstream,
@@ -280,11 +325,10 @@ class XKiroIntake:
                 known_localities=known_localities,
                 sarvam_model=sarvam_stt_model,
             )
-        from google import genai
         from google.genai import types
 
         if self._gemini_client is None:
-            self._gemini_client = genai.Client(api_key=gemini_api_key)
+            self._gemini_client = make_gemini_client(gemini_api_key, TEXT_TIMEOUT_MS)
 
         prompt = (
             f"{SYSTEM_PROMPT} "
@@ -300,11 +344,15 @@ class XKiroIntake:
                 ],
                 config=types.GenerateContentConfig(
                     temperature=0.0,
-                    max_output_tokens=160,
+                    http_options=types.HttpOptions(timeout=VOICE_TIMEOUT_MS),
+                    max_output_tokens=VOICE_MAX_OUTPUT_TOKENS,
                     response_mime_type="application/json",
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
                 ),
             )
+            parsed = self._extract_json((resp.text or "").strip())
+            if not parsed or not (parsed.get("x") or parsed.get("transcript") or parsed.get("n") or parsed.get("normalized_english")):
+                raise IntakeIncompleteError("voice reply was cut off or unreadable")
         except Exception:
             if sarvam_api_key:
                 return self._parse_audio_sarvam(
@@ -316,12 +364,10 @@ class XKiroIntake:
                 )
             raise
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        content = (resp.text or "").strip()
-        parsed = self._extract_json(content, fallback_text="(voice note)")
         raw_transcript = str(parsed.get("x") or parsed.get("transcript") or parsed.get("n") or parsed.get("normalized_english") or "").strip()
         safe_transcript = scrub_pii(raw_transcript)
         norm = scrub_pii(str(parsed.get("n") or parsed.get("normalized_english") or safe_transcript).strip())
-        if norm.lower() in {"english", "mr", "hi", "en", "mixed", "<translated english complaint>"}:
+        if norm.lower() in PLACEHOLDER_TRANSLATIONS:
             norm = safe_transcript
         lang = str(parsed.get("l") or parsed.get("language") or "unknown").strip()
         taluka = str(parsed.get("t") or parsed.get("broad_location_taluka") or "").strip()
@@ -348,7 +394,8 @@ class XKiroIntake:
         )
 
     @staticmethod
-    def _extract_json(text: str, fallback_text: str) -> dict:
+    def _extract_json(text: str) -> dict | None:
+        """Parse the model reply; None means it was cut off or is not a JSON object."""
         m = JSON_FENCE_RE.search(text)
         candidate = m.group(1) if m else text
         try:
@@ -357,11 +404,4 @@ class XKiroIntake:
                 return data
         except json.JSONDecodeError:
             pass
-        return {
-            "normalized_english": fallback_text,
-            "language": "unknown",
-            "broad_location_taluka": "",
-            "broad_location_locality": "",
-            "summary": fallback_text,
-            "missing_details": [],
-        }
+        return None

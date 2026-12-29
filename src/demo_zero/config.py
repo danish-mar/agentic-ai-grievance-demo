@@ -109,6 +109,7 @@ class Settings:
     sla_open_load_floor: float
     csv_dir: Path
     db_path: Path
+    protected_triage_conf_floor: float = 0.50
     database_url: str = ""
     qdrant_url: str = ""
     qdrant_api_key: str = ""
@@ -167,6 +168,7 @@ class Settings:
                 os.getenv("OFFICER_API_TOKEN", ""),
             ),
             confidence_threshold=float(os.getenv("CONFIDENCE_THRESHOLD", "0.80")),
+            protected_triage_conf_floor=float(os.getenv("PROTECTED_TRIAGE_CONF_FLOOR", "0.50")),
             top2_sensitive_floor=float(os.getenv("TOP2_SENSITIVE_FLOOR", "0.15")),
             rag_sim_floor=float(os.getenv("RAG_SIM_FLOOR", "0.80")),
             grounding_floor=float(os.getenv("GROUNDING_FLOOR", "0.75")),

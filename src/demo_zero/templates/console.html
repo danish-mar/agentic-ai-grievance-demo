@@ -542,6 +542,7 @@
     let overviewTab = 'AUTO_RESOLVED';
     let cachedSummary = null;
     let cachedDepartments = [];
+    let cachedCategories = [];
 
     const VIEW_TITLES = {
       overview: 'Overview',
@@ -760,7 +761,7 @@
           ${data.items.map(r => `
             <tr class="hover:bg-slate-50 cursor-pointer" onclick="openTicketDrawer('${esc(r.grievance_id)}')">
               <td class="py-2.5 pr-3 font-mono font-semibold text-slate-800">${esc(r.grievance_id)}</td>
-              <td class="py-2.5 px-2 text-slate-700">${esc(r.subcategory)}</td>
+              <td class="py-2.5 px-2 text-slate-700">${esc(r.subcategory || 'Pending Classification')}</td>
               <td class="py-2.5 px-2 text-slate-500">${esc(r.broad_location_locality || r.broad_location_taluka || '—')}</td>
               <td class="py-2.5 px-2">${priorityBadge(r.priority)}</td>
               <td class="py-2.5 px-2">${statusBadge(r.status)}</td>
@@ -806,13 +807,14 @@
             <tr class="hover:bg-slate-50/80">
               <td class="py-3 px-4 font-mono font-semibold text-slate-900 whitespace-nowrap cursor-pointer" onclick="openTicketDrawer('${esc(r.grievance_id)}')">${esc(r.grievance_id)}</td>
               <td class="py-3 px-3 max-w-xs cursor-pointer" onclick="openTicketDrawer('${esc(r.grievance_id)}')">
-                <div class="font-medium text-slate-800 truncate">${esc(r.subcategory)}</div>
+                <div class="font-medium text-slate-800 truncate">${esc(r.subcategory || 'Pending Classification')}</div>
                 <div class="text-[11px] text-slate-500 truncate">${esc(r.masked_text || '')}</div>
               </td>
-              <td class="py-3 px-3 text-slate-600">${esc(r.department_name)}</td>
+              <td class="py-3 px-3 text-slate-600">${esc(r.department_name || 'Unassigned')}</td>
               <td class="py-3 px-3">${priorityBadge(r.priority)}</td>
               <td class="py-3 px-3">${statusBadge(r.status)}</td>
               <td class="py-3 px-3 space-x-1 whitespace-nowrap">
+                ${!r.category_id || !r.department_id ? '<span class="badge bg-[#fde8e8] text-[#b42318]">Manual Triage</span>' : ''}
                 ${r.disputed ? '<span class="badge bg-[#fde8e8] text-[#b42318]">Disputed</span>' : ''}
                 ${r.sla_alert ? '<span class="badge bg-[#fef3dc] text-[#c26d09]">SLA</span>' : ''}
                 ${r.identity_hiding ? '<span class="badge bg-slate-100 text-slate-700">Masked</span>' : ''}
@@ -820,7 +822,7 @@
               </td>
               <td class="py-3 px-4 text-right whitespace-nowrap space-x-1">
                 <button onclick="openTicketDrawer('${esc(r.grievance_id)}')" class="px-2.5 py-1 rounded border border-slate-200 text-[11px] font-medium text-slate-700 hover:bg-slate-100">Inspect</button>
-                ${r.status !== 'Resolved' && r.status !== 'Closed' ? `<button onclick="quickResolve('${esc(r.grievance_id)}')" class="px-2.5 py-1 rounded bg-[#1f7a5c] text-white text-[11px] font-semibold hover:opacity-95">Resolve</button>` : ''}
+                ${r.category_id && r.department_id && r.status !== 'Resolved' && r.status !== 'Closed' ? `<button onclick="quickResolve('${esc(r.grievance_id)}')" class="px-2.5 py-1 rounded bg-[#1f7a5c] text-white text-[11px] font-semibold hover:opacity-95">Resolve</button>` : ''}
               </td>
             </tr>`).join('')}
         </tbody></table>`;
@@ -1063,8 +1065,11 @@
       const res = await fetch(`/api/grievances/${encodeURIComponent(id)}`, { headers: officerHeaders() });
       if (!res.ok) { alert('Unable to load ticket details.'); return; }
       const t = await res.json();
+      const isUnclassified = !t.category_id || !t.department_id;
       document.getElementById('drId').textContent = t.grievance_id;
-      document.getElementById('drSub').textContent = `${t.category_id} · ${t.subcategory} → ${t.department_name}`;
+      document.getElementById('drSub').textContent = isUnclassified
+        ? 'Pending manual classification → Unassigned'
+        : `${t.category_id} · ${t.subcategory} → ${t.department_name}`;
 
       const traceHtml = t.langfuse_trace_url
         ? `<a href="${esc(t.langfuse_trace_url)}" target="_blank" rel="noopener noreferrer" class="text-[#3b6ea5] underline font-mono text-[11px] break-all">${esc(t.langfuse_trace_url)}</a>`
@@ -1076,7 +1081,7 @@
       </div>`).join('') || '<div class="text-[12px] text-slate-400">No audit entries.</div>';
 
       document.getElementById('drBody').innerHTML = `
-        <div class="flex flex-wrap gap-1.5">${statusBadge(t.status)} ${priorityBadge(t.priority)} ${t.sensitive ? '<span class="badge bg-[#fde8e8] text-[#b42318]">Sensitive</span>' : ''} ${t.identity_hiding ? '<span class="badge bg-slate-100 text-slate-700">Identity Hidden</span>' : ''}</div>
+        <div class="flex flex-wrap gap-1.5">${statusBadge(t.status)} ${priorityBadge(t.priority)} ${isUnclassified ? '<span class="badge bg-[#fde8e8] text-[#b42318]">Manual Triage</span>' : ''} ${t.sensitive ? '<span class="badge bg-[#fde8e8] text-[#b42318]">Sensitive</span>' : ''} ${t.identity_hiding ? '<span class="badge bg-slate-100 text-slate-700">Identity Hidden</span>' : ''}</div>
         <div class="p-3 rounded-lg bg-slate-50 border border-slate-200"><div class="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-1">Masked Description</div><p class="text-slate-800">${esc(t.masked_text || '')}</p></div>
         <div class="grid grid-cols-2 gap-3 text-[12px]">
           <div><span class="text-slate-400 block">Assignee</span><span class="font-medium">${esc(t.assignee || 'Unassigned')}</span></div>
@@ -1092,6 +1097,11 @@
       `;
 
       const opts = cachedDepartments.map(d => `<option value="${esc(d.department_id)}" ${d.department_id === t.department_id ? 'selected' : ''}>${esc(d.department_id)} · ${esc(d.department_name)}</option>`).join('');
+      if (isUnclassified && !cachedCategories.length) {
+        const cr = await fetch('/api/categories');
+        if (cr.ok) { const cd = await cr.json(); cachedCategories = cd.items || []; }
+      }
+      const catOpts = cachedCategories.map(c => `<option value="${esc(c.category_id)}" data-dept="${esc(c.responsible_department_id)}">${esc(c.category_id)} · ${esc(c.subcategory)} (${esc(c.responsible_department_id)})</option>`).join('');
       const allowedOff = Array.isArray(t.allowed_officer_transitions)
         ? t.allowed_officer_transitions
         : (t.status === 'Closed' ? ['In Progress'] : (t.status === 'Resolved' ? ['In Progress', 'Closed'] : ['In Progress', 'Resolved', 'Closed']));
@@ -1101,16 +1111,36 @@
         allowedOff.includes('Closed') ? `<button onclick="drawerStatus('${esc(t.grievance_id)}','Closed','Closed by duty officer via Operations Console.')" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-800 text-white text-[12px] font-semibold hover:opacity-95">Close</button>` : '',
       ].filter(Boolean).join('');
       document.getElementById('drActions').innerHTML = `
-        <div class="flex items-center gap-1.5 flex-1 min-w-[200px]">
-          <select id="drDeptSel" class="flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[12px]">${opts}</select>
-          <button onclick="drawerAssign('${esc(t.grievance_id)}')" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-[12px] font-semibold text-slate-700 hover:bg-slate-100">Assign</button>
-        </div>
-        <div class="flex items-center gap-1.5">${actionBtns}</div>
+        ${isUnclassified
+          ? `<div class="flex items-center gap-1.5 w-full">
+              <select id="drCatSel" class="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[12px]">${catOpts}</select>
+              <button id="drTriageBtn" onclick="drawerCompleteTriage('${esc(t.grievance_id)}')" class="shrink-0 px-3 py-1.5 rounded-lg bg-[#0f1f30] text-white text-[12px] font-semibold hover:bg-slate-800">Complete Triage</button>
+            </div>`
+          : `<div class="flex items-center gap-1.5 w-full">
+              <select id="drDeptSel" class="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[12px]">${opts}</select>
+              <button id="drAssignBtn" onclick="drawerAssign('${esc(t.grievance_id)}')" class="shrink-0 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-[12px] font-semibold text-slate-700 hover:bg-slate-100">Assign</button>
+            </div>`}
+        <div class="flex flex-wrap items-center justify-end gap-1.5 w-full">${actionBtns}</div>
       `;
       document.getElementById('ticketDrawer').classList.remove('hidden');
     }
 
     function closeDrawer() { document.getElementById('ticketDrawer').classList.add('hidden'); }
+
+    async function drawerCompleteTriage(id) {
+      const sel = document.getElementById('drCatSel');
+      const category_id = sel.value;
+      const opt = sel.options[sel.selectedIndex];
+      const department_id = opt ? (opt.getAttribute('data-dept') || '') : '';
+      const res = await fetch(`/api/grievances/${encodeURIComponent(id)}/assign`, {
+        method: 'PATCH',
+        headers: officerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ category_id, department_id, assignee: 'Duty Officer' }),
+      });
+      if (!res.ok) { const d = await res.json(); alert(d.error || 'Triage completion failed.'); return; }
+      openTicketDrawer(id);
+      refreshActiveView();
+    }
 
     async function drawerAssign(id) {
       const dept = document.getElementById('drDeptSel').value;

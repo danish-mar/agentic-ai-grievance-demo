@@ -2341,6 +2341,8 @@ def test_c05_split_bucket_a_safety_fail_closed_and_embedding_reuse(tmp_path: Pat
         assert any(r.startswith("SENSITIVE_RETRIEVAL_FAILED:") for r in reasons_fail)
 
         # 5. Identical complaint text & locality across DIFFERENT talukas resolves to CROSS_AREA
+        # (Seed an explicit open routine ticket; step 3's sensitive-guarded ticket is rightly held unclassified.)
+        _seed("G-OPEN-BHOKAR", "valid routine 0", routine_cat, r_dept, status="In Progress")
         db.embedder = _ControlledEmbedder()
         dup_cross = db.find_duplicate_candidate(
             "valid routine 0",
@@ -2717,3 +2719,334 @@ def test_c07_citizen_officer_serializers_wording_and_trace_privacy(tmp_path: Pat
             assert "GRV-00110" in str(span_map["CaseMemoryRAG"]["output"])
 
 
+def test_d09_assign_button_has_its_own_row() -> None:
+    html = (Path(__file__).parents[1] / "src/demo_zero/templates/console.html").read_text(encoding="utf-8")
+    actions = html.split("document.getElementById('drActions').innerHTML = `", 1)[1].split("`;", 1)[0]
+    assert "min-w-0" in actions, "the department list must be able to shrink"
+    assert 'id="drAssignBtn"' in actions and "shrink-0" in actions
+    assert "min-w-[200px]" not in actions
+
+
+def test_d06_gemini_calls_have_a_deadline_and_retry_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from demo_zero import intake
+
+    # Gemini answers 400 to deadlines under 10 s, so a shorter value would break every request.
+    assert 10_000 <= intake.TEXT_TIMEOUT_MS <= 15_000
+    assert 10_000 <= intake.VOICE_TIMEOUT_MS <= 60_000
+    client = intake.make_gemini_client("dummy", intake.TEXT_TIMEOUT_MS)
+    assert client._api_client._http_options.timeout == intake.TEXT_TIMEOUT_MS
+
+    monkeypatch.setattr(intake.time, "sleep", lambda _s: None)
+
+    class ApiError(Exception):
+        def __init__(self, code: int) -> None:
+            self.code = code
+
+    def run(*outcomes):
+        calls = list(outcomes)
+
+        def call():
+            item = calls.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        return intake._with_retry(call)
+
+    assert run(httpx.ReadTimeout("slow"), "ok") == "ok"
+    assert run(ApiError(429), "ok") == "ok"
+    with pytest.raises(ApiError):
+        run(ApiError(400), "must not be reached")
+    with pytest.raises(ApiError):
+        run(ApiError(503), ApiError(503), "must not be reached")
+
+
+def test_d03_manual_triage_core_contract(tmp_path: Path) -> None:
+    class _OutageEngine:
+        MODEL_NAME = "stub-outage"
+
+        def evaluate(self, _text: str) -> DecisionResult:
+            raise TimeoutError("simulated timeout")
+
+    settings = _test_settings(tmp_path)
+    app = create_app(settings=settings, decision_engine_override=_OutageEngine())
+    client = app.test_client()
+    officer = {"X-Officer-Token": "test-officer-secret"}
+
+    resp = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "Streetlight out near town square.",
+            "normalized_english": "Streetlight out near town square.",
+            "language": "en",
+            "broad_location_taluka": "TestTaluka",
+            "broad_location_locality": "Town Square",
+            "ai_summary": "Streetlight out.",
+            "intake_model": "stub",
+            "intake_ms": 2.0,
+        },
+    )
+    assert resp.status_code == 201
+    created = resp.get_json()
+    gid = created["grievance_id"]
+    assert created["status"] == "In Progress"
+    assert created["decision"] == "HUMAN_REVIEW"
+    assert created["category"] is None
+    assert created["department"] is None
+    assert created["due_date"] is None
+    assert created["resolution_text"] is None
+
+    wos = [w for w in client.get("/api/console/work-orders", headers=officer).get_json()["items"] if w["grievance_id"] == gid]
+    assert wos == []
+
+    cats = client.get("/api/categories").get_json()["items"]
+    cat = cats[0]
+    assert client.patch(f"/api/grievances/{gid}/assign", headers=officer, json={"department_id": cat["responsible_department_id"]}).status_code == 400
+    done = client.patch(
+        f"/api/grievances/{gid}/assign",
+        headers=officer,
+        json={"category_id": cat["category_id"], "department_id": cat["responsible_department_id"]},
+    )
+    assert done.status_code == 200
+    assert done.get_json()["category_id"] == cat["category_id"]
+    assert done.get_json()["sla_days"] == int(cat["sla_days"])
+    assert client.patch(
+        f"/api/grievances/{gid}/assign",
+        headers=officer,
+        json={"category_id": cat["category_id"], "department_id": cat["responsible_department_id"]},
+    ).status_code == 409
+    wos_after = [w for w in client.get("/api/console/work-orders", headers=officer).get_json()["items"] if w["grievance_id"] == gid]
+    assert len(wos_after) == 1
+
+
+def test_d01_sensitive_signal_holds_unprotected_prediction_without_dispatch(tmp_path: Path) -> None:
+    settings = _test_settings(tmp_path)
+    seed_db = GrievanceDB(settings.db_path)
+    seed_db.seed_from_csvs(settings.csv_dir)
+    routine = _pick_category_row(seed_db.get_categories(), "C008", sensitive=False)
+    seed_db.close()
+
+    class _WrongRoutineEngine:
+        MODEL_NAME = "stub-d01"
+
+        def evaluate(self, _text: str) -> DecisionResult:
+            return _decision(category_id=routine["category_id"], confidence=0.18, urgency="MEDIUM", scope="INDIVIDUAL")
+
+    app = create_app(settings=settings, decision_engine_override=_WrongRoutineEngine())
+    client = app.test_client()
+    officer = {"X-Officer-Token": "test-officer-secret"}
+    resp = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "Someone is sexually harassing students near the college. My name is Asha Test.",
+            "normalized_english": "Someone is sexually harassing students near the college. My name is Asha Test.",
+            "language": "en",
+            "broad_location_taluka": "TestTaluka",
+            "broad_location_locality": "College",
+            "ai_summary": "Harassment complaint.",
+            "intake_model": "stub",
+            "intake_ms": 2.0,
+        },
+    )
+    assert resp.status_code == 201
+    gid = resp.get_json()["grievance_id"]
+    off = client.get(f"/api/grievances/{gid}", headers=officer).get_json()
+    assert off["sensitive"] == 1
+    assert off["identity_hiding"] == 1
+    assert off["category_id"] is None
+    assert off["department_id"] is None
+    assert "PROTECTED_TRIAGE_HOLD" in off["policy_rule_applied"]
+    assert any(a["action"] == "ROUTE_PROTECTED_TRIAGE" and routine["category_id"] in a["reasoning"] for a in off["audit_logs"])
+    wos = [w for w in client.get("/api/console/work-orders", headers=officer).get_json()["items"] if w["grievance_id"] == gid]
+    assert wos == []
+
+
+def test_d08_corrected_draft_drives_classifier_and_preserves_safety(tmp_path: Path) -> None:
+    settings = _test_settings(tmp_path)
+    seed_db = GrievanceDB(settings.db_path)
+    seed_db.seed_from_csvs(settings.csv_dir)
+    routine = _pick_category_row(seed_db.get_categories(), "C009", sensitive=False)
+    seed_db.close()
+    seen: list[str] = []
+
+    class _SpyEngine:
+        MODEL_NAME = "stub-d08"
+
+        def evaluate(self, text: str) -> DecisionResult:
+            seen.append(text)
+            return _decision(category_id=routine["category_id"], confidence=0.92, urgency="LOW", scope="INDIVIDUAL")
+
+    app = create_app(settings=settings, decision_engine_override=_SpyEngine())
+    client = app.test_client()
+    r = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "Streetlight is off in Loha",
+            "normalized_english": "Water pipeline leaking in Loha",
+            "original_normalized_english": "Streetlight is off in Loha",
+            "broad_location_taluka": "Loha",
+            "broad_location_locality": "Market",
+            "draft_edited": True,
+            "ai_summary": "Streetlight is off in Loha",
+        },
+    )
+    assert r.status_code == 201
+    assert "Water pipeline leaking" in seen[0]
+    assert "Streetlight" not in seen[0]
+    assert "Water pipeline leaking" in r.get_json()["ai_summary"]
+
+
+def test_d07_truncated_model_reply_is_never_silent(tmp_path: Path) -> None:
+    import io
+    from types import SimpleNamespace as NS
+
+    from demo_zero import web
+    from demo_zero.intake import IntakeIncompleteError, XKiroIntake
+
+    s = replace(_test_settings(tmp_path), xkiro_api_key="sk-test", xkiro_model="stub")
+    intake = XKiroIntake(s)
+    sent: dict = {}
+
+    def reply(content: str):
+        def create(**kwargs):
+            sent.update(kwargs)
+            return NS(choices=[NS(message=NS(content=content))])
+
+        intake.client = NS(chat=NS(completions=NS(create=create)))
+
+    original = "भोकर मधील पथदिवा बंद आहे"
+    reply('{"n":"The streetlight near')
+    res = intake.parse(original)
+    assert res.normalized_english == original
+    assert {"translation", "location"} <= set(res.missing_details)
+    assert sent["max_tokens"] >= 1024
+
+    reply('{"n":"Streetlight off","l":"mr","t":"Bhokar","a":"","m":[]}')
+    assert intake.parse(original).missing_details == []
+
+    # Voice: there is no original text to fall back to, so the caller must be told.
+    intake._gemini_client = NS(models=NS(generate_content=lambda **_k: NS(text='{"n":"The water')))
+    with pytest.raises(IntakeIncompleteError):
+        intake.parse_audio(audio_bytes=b"x", mime_type="audio/wav", gemini_api_key="k")
+
+    app = create_app(settings=replace(s, gemini_api_key="k", xkiro_api_key=""), decision_engine_override=NS(MODEL_NAME="stub"))
+    original_init = web.XKiroIntake
+    try:
+        web.XKiroIntake = lambda _s: intake
+        r = app.test_client().post(
+            "/api/intake/draft",
+            data={"audio": (io.BytesIO(b"x"), "v.wav", "audio/wav")},
+            content_type="multipart/form-data",
+        )
+    finally:
+        web.XKiroIntake = original_init
+    assert r.status_code == 422 and "shorter note" in r.get_json()["error"]
+
+
+def test_d07_untranslated_text_always_goes_to_an_officer(tmp_path: Path) -> None:
+    from demo_zero.policy import is_untranslated
+
+    assert is_untranslated("भोकर मधील पथदिवा बंद आहे") is True
+    assert is_untranslated("Streetlight off near भोकर bus stand") is False
+    assert is_untranslated("") is False
+    s = _test_settings(tmp_path)
+    cat = _pick_category_row(_load_pack_categories(s.csv_dir), "C013", sensitive=False, auto_resolution_allowed=True)
+    cat = {**cat, "sensitive": 0, "identity_hiding": 0, "auto_resolution_allowed": 1}
+    args = (cat, _decision(category_id=cat["category_id"]), _grounding(cat["category_id"]))
+    assert evaluate_policy_gate(*args)[0] == "AUTO_RESOLVED"
+    label, reasons, _ = evaluate_policy_gate(*args, forced_review_reasons=["UNTRANSLATED_TEXT: x"])
+    assert label == "HUMAN_REVIEW" and reasons == ["UNTRANSLATED_TEXT: x"]
+
+
+def test_f04_sensitive_paraphrases_and_negative_controls() -> None:
+    for hit_text in (
+        "a man follows girls outside the hostel every night",
+        "officer demanded money to pass my file",
+        "ragging in hostel",
+        "छेड़छाड़ हो रही है",
+        "रिश्वत मांगी",
+    ):
+        assert screen_sensitive_terms(hit_text), hit_text
+    for safe_text in (
+        "My caste certificate application is delayed by two weeks.",
+        "Please follow up on my pending road repair application.",
+        "Wrong amount on my municipal water bill, please review the fee.",
+        "Streetlight near the girls hostel gate is off.",
+    ):
+        assert screen_sensitive_terms(safe_text) == [], safe_text
+
+
+def test_f03_unclassified_lifecycle_guard_and_dispute_safety(tmp_path: Path) -> None:
+    class _Outage:
+        MODEL_NAME = "stub-outage"
+
+        def evaluate(self, _text: str) -> DecisionResult:
+            raise TimeoutError("down")
+
+    s = _test_settings(tmp_path)
+    app = create_app(settings=s, decision_engine_override=_Outage())
+    client = app.test_client()
+    officer = {"X-Officer-Token": "test-officer-secret"}
+    created = client.post(
+        "/api/grievances",
+        json={"raw_text": "Lamp out.", "normalized_english": "Lamp out.", "broad_location_taluka": "Bhokar", "broad_location_locality": "Chowk"},
+    ).get_json()
+    gid, tok = created["grievance_id"], created["access_token"]
+    assert client.patch(f"/api/grievances/{gid}/status", headers=officer, json={"status": "Resolved"}).status_code == 409
+
+    db = GrievanceDB(s.db_path)
+    db.conn.execute("UPDATE grievances SET status = 'Resolved' WHERE grievance_id = ?", (gid,))
+    db.conn.commit()
+    db.close()
+    reopened = client.post(f"/api/grievances/{gid}/dispute", headers={"X-Ticket-Token": tok}, json={"reason": "Still broken"})
+    assert reopened.status_code == 200
+    assert reopened.get_json()["status"] == "In Progress"
+
+
+def test_low_confidence_hold_below_50_percent_preserves_080_threshold(tmp_path: Path) -> None:
+    s = _test_settings(tmp_path)
+    assert s.confidence_threshold == 0.80
+    assert s.protected_triage_conf_floor == 0.50
+    seed_db = GrievanceDB(s.db_path)
+    seed_db.seed_from_csvs(s.csv_dir)
+    routine = _pick_category_row(seed_db.get_categories(), "C008", sensitive=False)
+    seed_db.close()
+
+    class _ConfEngine:
+        MODEL_NAME = "stub-lowconf"
+
+        def __init__(self, conf: float) -> None:
+            self._conf = conf
+
+        def evaluate(self, _text: str) -> DecisionResult:
+            return _decision(category_id=routine["category_id"], confidence=self._conf, urgency="MEDIUM", scope="INDIVIDUAL")
+
+    officer = {"X-Officer-Token": "test-officer-secret"}
+    app_low = create_app(settings=s, decision_engine_override=_ConfEngine(0.49))
+    c_low = app_low.test_client()
+    r_low = c_low.post(
+        "/api/grievances",
+        json={"raw_text": "Pothole near bus depot.", "normalized_english": "Pothole near bus depot.", "broad_location_taluka": "Bhokar", "broad_location_locality": "Depot"},
+    ).get_json()
+    off_low = c_low.get(f"/api/grievances/{r_low['grievance_id']}", headers=officer).get_json()
+    assert off_low["category_id"] is None and off_low["department_id"] is None
+    assert "LOW_CONFIDENCE_PROTECTED_HOLD" in off_low["policy_rule_applied"]
+
+    (tmp_path / "mid").mkdir()
+    s2 = _test_settings(tmp_path / "mid")
+    seed_db2 = GrievanceDB(s2.db_path)
+    seed_db2.seed_from_csvs(s2.csv_dir)
+    routine2 = _pick_category_row(seed_db2.get_categories(), "C008", sensitive=False)
+    seed_db2.close()
+    app_mid = create_app(settings=s2, decision_engine_override=_ConfEngine(0.50))
+    c_mid = app_mid.test_client()
+    r_mid = c_mid.post(
+        "/api/grievances",
+        json={"raw_text": "Pothole near bus depot.", "normalized_english": "Pothole near bus depot.", "broad_location_taluka": "Bhokar", "broad_location_locality": "Depot"},
+    ).get_json()
+    off_mid = c_mid.get(f"/api/grievances/{r_mid['grievance_id']}", headers=officer).get_json()
+    assert off_mid["review_queue"] == "HUMAN_REVIEW"
+    assert off_mid["category_id"] == routine2["category_id"]
+    assert off_mid["department_id"] == routine2["responsible_department_id"]

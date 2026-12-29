@@ -233,45 +233,164 @@ class _PostgresCursorAdapter:
 
 
 class _PostgresConnAdapter:
-    """Thin psycopg v3 connection adapter presenting sqlite3-compatible execute/executemany/commit."""
+    """Thin psycopg v3 connection adapter with safe rollback, reconnect, and tx-integrity guards (D-05 / F-01)."""
+
+    _tx_dirty: bool = False
 
     def __init__(self, database_url: str, conn: Any | None = None) -> None:
         self.database_url = database_url
-        if conn is not None:
-            self._conn = conn
-        else:
-            try:
-                import psycopg
-            except ImportError as exc:
-                raise RuntimeError(
-                    "DATABASE_URL targets PostgreSQL, but 'psycopg' is not installed. "
-                    "Install the optional extra with: uv sync --extra postgres"
-                ) from exc
-            self._conn = psycopg.connect(database_url)
+        self._injected_conn = conn is not None
+        self._tx_dirty = False
+        self._conn = conn if conn is not None else self._connect()
+
+    def _connect(self) -> Any:
+        try:
+            import psycopg
+        except ImportError as exc:
+            raise RuntimeError(
+                "DATABASE_URL targets PostgreSQL, but 'psycopg' is not installed. "
+                "Install the optional extra with: uv sync --extra postgres"
+            ) from exc
+        return psycopg.connect(
+            self.database_url,
+            connect_timeout=10,
+            options="-c idle_in_transaction_session_timeout=30000",
+        )
+
+    @staticmethod
+    def _is_read_only_sql(sql: str) -> bool:
+        head = sql.lstrip().split(None, 1)
+        if not head:
+            return True
+        return head[0].upper() in {"SELECT", "SHOW", "EXPLAIN"}
+
+    def _is_conn_dead(self) -> bool:
+        return bool(getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False))
+
+    def _is_connection_error(self, exc: BaseException) -> bool:
+        if self._is_conn_dead():
+            return True
+        name = type(exc).__name__
+        return name in {"OperationalError", "InterfaceError", "AdminShutdown"}
+
+    def _is_in_failed_tx(self) -> bool:
+        info = getattr(self._conn, "info", None)
+        tx_status = getattr(info, "transaction_status", None)
+        # psycopg.pq.TransactionStatus.INERROR == 3
+        return tx_status is not None and int(tx_status) == 3
+
+    def _reconnect(self) -> None:
+        if self._injected_conn:
+            return
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+        self._tx_dirty = False
+        self._conn = self._connect()
+
+    def _prepare(self) -> None:
+        if self._is_conn_dead():
+            was_dirty = self._tx_dirty
+            self._tx_dirty = False
+            self._reconnect()
+            if was_dirty:
+                # F-01: Never transparently continue a partially lost write transaction.
+                raise ConnectionError(
+                    "PostgreSQL connection lost mid-transaction; aborted without replaying partial writes."
+                )
+        elif self._is_in_failed_tx():
+            self.rollback()
+
+    def _handle_error(self, exc: BaseException, *, is_read: bool) -> bool:
+        """Recover connection state after an error. Retry ONLY safe idle read-only queries."""
+        if self._is_connection_error(exc):
+            was_dirty = self._tx_dirty
+            self._tx_dirty = False
+            if not self._injected_conn:
+                self._reconnect()
+                # F-01: Never silently replay a write or any statement inside a dirty transaction.
+                return bool(is_read and not was_dirty)
+            return False
+        self.rollback()
+        return False
 
     def execute(self, sql: str, params: Any = ()) -> _PostgresCursorAdapter:
         translated = _translate_sql_placeholders(sql)
-        cur = self._conn.cursor()
-        cur.execute(translated, tuple(params) if params is not None else ())
-        return _PostgresCursorAdapter(cur)
+        bound = tuple(params) if params is not None else ()
+        is_read = self._is_read_only_sql(translated)
+        self._prepare()
+        for attempt in range(2):
+            try:
+                cur = self._conn.cursor()
+                cur.execute(translated, bound)
+                if not is_read:
+                    self._tx_dirty = True
+                return _PostgresCursorAdapter(cur)
+            except Exception as exc:
+                should_retry = attempt == 0 and self._handle_error(exc, is_read=is_read)
+                if not should_retry:
+                    raise
+        raise RuntimeError("Unreachable execute retry state")
 
     def executemany(self, sql: str, seq_of_params: list[tuple[Any, ...]]) -> None:
         translated = _translate_sql_placeholders(sql)
-        cur = self._conn.cursor()
-        cur.executemany(translated, seq_of_params)
+        self._prepare()
+        try:
+            cur = self._conn.cursor()
+            cur.executemany(translated, seq_of_params)
+            self._tx_dirty = True
+        except Exception as exc:
+            self._handle_error(exc, is_read=False)
+            raise
 
     def executescript(self, script: str) -> None:
-        cur = self._conn.cursor()
-        cur.execute(script)
+        self._prepare()
+        try:
+            cur = self._conn.cursor()
+            cur.execute(script)
+            self._tx_dirty = True
+        except Exception as exc:
+            self._handle_error(exc, is_read=False)
+            raise
 
     def commit(self) -> None:
-        self._conn.commit()
+        if self._is_conn_dead():
+            self._tx_dirty = False
+            if not self._injected_conn:
+                self._reconnect()
+            # F-01: Never acknowledge an unconfirmed commit on a dead connection.
+            raise ConnectionError(
+                "PostgreSQL connection lost before commit could be confirmed."
+            )
+        try:
+            self._conn.commit()
+            self._tx_dirty = False
+        except Exception as exc:
+            # F-01: Ambiguous commit outcome — never retry or swallow; reset handle for next request.
+            self._tx_dirty = False
+            if self._is_connection_error(exc):
+                if not self._injected_conn:
+                    self._reconnect()
+            else:
+                self.rollback()
+            raise
 
     def rollback(self) -> None:
-        self._conn.rollback()
+        self._tx_dirty = False
+        if self._is_conn_dead():
+            return
+        try:
+            self._conn.rollback()
+        except Exception:
+            pass
 
     def close(self) -> None:
-        self._conn.close()
+        self._tx_dirty = False
+        try:
+            self._conn.close()
+        except Exception:
+            pass
 
 
 class GrievanceDB:
@@ -369,8 +488,8 @@ class GrievanceDB:
                     masked_text TEXT,
                     language TEXT,
                     intake_channel TEXT NOT NULL DEFAULT 'TERMINAL_CLI',
-                    category_id TEXT NOT NULL REFERENCES categories(category_id),
-                    department_id TEXT NOT NULL REFERENCES departments(department_id),
+                    category_id TEXT REFERENCES categories(category_id),
+                    department_id TEXT REFERENCES departments(department_id),
                     assignee TEXT,
                     broad_location_taluka TEXT,
                     broad_location_locality TEXT,
@@ -385,7 +504,7 @@ class GrievanceDB:
                     policy_rule_applied TEXT,
                     retrieved_precedent_ids TEXT,
                     incident_group_id TEXT,
-                    sla_days INTEGER NOT NULL,
+                    sla_days INTEGER,
                     due_date TEXT,
                     sla_risk_tier TEXT,
                     sla_risk_reason TEXT,
@@ -451,6 +570,9 @@ class GrievanceDB:
                 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS submitted_at TEXT;
                 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS resolved_at TEXT;
                 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS precedent_invalidated INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE grievances ALTER COLUMN category_id DROP NOT NULL;
+                ALTER TABLE grievances ALTER COLUMN department_id DROP NOT NULL;
+                ALTER TABLE grievances ALTER COLUMN sla_days DROP NOT NULL;
                 ALTER TABLE grievance_embeddings ADD COLUMN IF NOT EXISTS dim INTEGER;
                 ALTER TABLE grievance_embeddings ADD COLUMN IF NOT EXISTS updated_at TEXT;
 
@@ -542,8 +664,8 @@ class GrievanceDB:
                 masked_text TEXT,
                 language TEXT,
                 intake_channel TEXT NOT NULL DEFAULT 'TERMINAL_CLI',
-                category_id TEXT NOT NULL,
-                department_id TEXT NOT NULL,
+                category_id TEXT,
+                department_id TEXT,
                 assignee TEXT,
                 broad_location_taluka TEXT,
                 broad_location_locality TEXT,
@@ -558,7 +680,7 @@ class GrievanceDB:
                 policy_rule_applied TEXT,
                 retrieved_precedent_ids TEXT,
                 incident_group_id TEXT,
-                sla_days INTEGER NOT NULL,
+                sla_days INTEGER,
                 due_date TEXT,
                 sla_risk_tier TEXT,
                 sla_risk_reason TEXT,
@@ -640,8 +762,108 @@ class GrievanceDB:
         if "updated_at" not in emb_cols:
             self.conn.execute("ALTER TABLE grievance_embeddings ADD COLUMN updated_at TEXT")
         self._migrate_embeddings_pk_sqlite()
+        self._migrate_grievances_nullable_sqlite()
         self._backfill_utc_timestamps_sqlite()
         self.conn.commit()
+
+    def _migrate_grievances_nullable_sqlite(self) -> None:
+        """Idempotently allow NULL category_id/department_id/sla_days while preserving FKs, data, and indexes."""
+        info = self.conn.execute("PRAGMA table_info(grievances)").fetchall()
+        notnull_by_col = {str(r[1]): int(r[3]) for r in info}
+        if (
+            notnull_by_col.get("category_id", 0) == 0
+            and notnull_by_col.get("department_id", 0) == 0
+            and notnull_by_col.get("sla_days", 0) == 0
+        ):
+            return
+
+        # Capture existing non-autoindex indexes on grievances so they survive the table rebuild.
+        saved_indexes = [
+            str(r[0])
+            for r in self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'grievances' AND sql IS NOT NULL"
+            ).fetchall()
+        ]
+        col_names = [str(r[1]) for r in info]
+        cols_csv = ", ".join(col_names)
+
+        # Preserve any extra columns present in older/custom DBs without silently dropping data.
+        known_defs = {
+            "grievance_id": "grievance_id TEXT PRIMARY KEY",
+            "access_token_hash": "access_token_hash TEXT",
+            "raw_text": "raw_text TEXT NOT NULL",
+            "normalized_text": "normalized_text TEXT",
+            "masked_text": "masked_text TEXT",
+            "language": "language TEXT",
+            "intake_channel": "intake_channel TEXT NOT NULL DEFAULT 'TERMINAL_CLI'",
+            "category_id": "category_id TEXT",
+            "department_id": "department_id TEXT",
+            "assignee": "assignee TEXT",
+            "broad_location_taluka": "broad_location_taluka TEXT",
+            "broad_location_locality": "broad_location_locality TEXT",
+            "status": "status TEXT NOT NULL",
+            "review_queue": "review_queue TEXT NOT NULL",
+            "priority": "priority TEXT NOT NULL",
+            "urgency": "urgency TEXT",
+            "affected_scope": "affected_scope TEXT",
+            "sentiment": "sentiment TEXT",
+            "confidence": "confidence REAL",
+            "ai_summary": "ai_summary TEXT",
+            "policy_rule_applied": "policy_rule_applied TEXT",
+            "retrieved_precedent_ids": "retrieved_precedent_ids TEXT",
+            "incident_group_id": "incident_group_id TEXT",
+            "sla_days": "sla_days INTEGER",
+            "due_date": "due_date TEXT",
+            "sla_risk_tier": "sla_risk_tier TEXT",
+            "sla_risk_reason": "sla_risk_reason TEXT",
+            "sla_alert": "sla_alert INTEGER NOT NULL DEFAULT 0",
+            "sensitive": "sensitive INTEGER NOT NULL DEFAULT 0",
+            "identity_hiding": "identity_hiding INTEGER NOT NULL DEFAULT 0",
+            "resolution_text": "resolution_text TEXT",
+            "resolution_actor": "resolution_actor TEXT",
+            "ai_auto_closed": "ai_auto_closed INTEGER NOT NULL DEFAULT 0",
+            "citizen_feedback": "citizen_feedback TEXT",
+            "disputed": "disputed INTEGER NOT NULL DEFAULT 0",
+            "precedent_invalidated": "precedent_invalidated INTEGER NOT NULL DEFAULT 0",
+            "langfuse_trace_url": "langfuse_trace_url TEXT",
+            "submission_date": "submission_date TEXT NOT NULL",
+            "resolution_date": "resolution_date TEXT",
+            "submitted_at": "submitted_at TEXT",
+            "resolved_at": "resolved_at TEXT",
+            "data_origin": "data_origin TEXT NOT NULL DEFAULT 'LIVE_DEMO'",
+        }
+        col_defs: list[str] = []
+        for r in info:
+            name = str(r[1])
+            if name in known_defs:
+                col_defs.append(known_defs[name])
+            else:
+                ctype = str(r[2] or "TEXT")
+                nn = " NOT NULL" if int(r[3]) else ""
+                dflt = f" DEFAULT {r[4]}" if r[4] is not None else ""
+                col_defs.append(f"{name} {ctype}{nn}{dflt}")
+        col_defs.append("FOREIGN KEY (category_id) REFERENCES categories(category_id)")
+        col_defs.append("FOREIGN KEY (department_id) REFERENCES departments(department_id)")
+
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            self.conn.execute("BEGIN")
+            self.conn.execute("DROP TABLE IF EXISTS grievances_v2")
+            self.conn.execute(f"CREATE TABLE grievances_v2 ({', '.join(col_defs)})")
+            self.conn.execute(
+                f"INSERT INTO grievances_v2 ({cols_csv}) SELECT {cols_csv} FROM grievances"
+            )
+            self.conn.execute("DROP TABLE grievances")
+            self.conn.execute("ALTER TABLE grievances_v2 RENAME TO grievances")
+            for idx_sql in saved_indexes:
+                self.conn.execute(idx_sql)
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON;")
 
     def _migrate_embeddings_pk_sqlite(self) -> None:
         """Upgrade legacy single-column PK(grievance_id) to composite PK(grievance_id, model)."""
@@ -959,7 +1181,7 @@ class GrievanceDB:
                             str(r["grievance_id"]),
                             vec,
                             {
-                                "category_id": str(r["category_id"]),
+                                "category_id": str(r["category_id"]) if r["category_id"] is not None else "",
                                 "sensitive": bool(r["sensitive"]),
                                 "identity_hiding": bool(r["identity_hiding"]),
                                 "data_origin": str(r["data_origin"]),
@@ -1525,16 +1747,16 @@ class GrievanceDB:
         masked_text: str,
         language: str,
         intake_channel: str,
-        category: dict[str, Any],
-        department: dict[str, Any],
+        category: dict[str, Any] | None,
+        department: dict[str, Any] | None,
         taluka: str,
         locality: str,
         decision: str,
         priority: str,
-        urgency: str,
-        affected_scope: str,
-        sentiment: str,
-        confidence: float,
+        urgency: str | None,
+        affected_scope: str | None,
+        sentiment: str | None,
+        confidence: float | None,
         ai_summary: str,
         policy_reasons: list[str],
         precedent_ids: list[str],
@@ -1547,93 +1769,220 @@ class GrievanceDB:
         total_latency_ms: float,
         model_name: str = "gemini-decision-1",
         langfuse_trace_url: str | None = None,
+        sensitive_override: bool = False,
+        identity_hiding_override: bool = False,
+        audit_action: str | None = None,
+        notification_message: str | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        due_iso = (now + timedelta(days=int(category["sla_days"]))).date().isoformat()
-        is_auto = decision == "AUTO_RESOLVED"
-        # Honest Rule-04 status: never mark Resolved before citizen confirmation or field completion.
-        status = "Pending Citizen Confirmation" if is_auto else "In Progress"
+        is_unclassified = category is None or department is None
+        if is_unclassified:
+            cat_id = None
+            dept_id = None
+            assignee = None
+            sla_days: int | None = None
+            due_iso: str | None = None
+            effective_decision = "HUMAN_REVIEW"
+            is_auto = False
+            status = "In Progress"
+            effective_confidence: float | None = None
+            effective_resolution: str | None = None
+            effective_dup = None
+            effective_sensitive = 1 if (sensitive_override or (category and category.get("sensitive"))) else 0
+            effective_identity_hiding = (
+                1 if (identity_hiding_override or (category and category.get("identity_hiding"))) else 0
+            )
+        else:
+            cat_id = category["category_id"]
+            dept_id = department["department_id"]
+            assignee = category["default_assignee"]
+            sla_days = int(category["sla_days"])
+            due_iso = (now + timedelta(days=sla_days)).date().isoformat()
+            effective_decision = decision
+            is_auto = decision == "AUTO_RESOLVED"
+            # Honest Rule-04 status: never mark Resolved before citizen confirmation or field completion.
+            status = "Pending Citizen Confirmation" if is_auto else "In Progress"
+            effective_confidence = confidence
+            effective_resolution = resolution_text
+            effective_dup = duplicate_match
+            effective_sensitive = 1 if (sensitive_override or int(category["sensitive"])) else 0
+            effective_identity_hiding = 1 if (identity_hiding_override or int(category["identity_hiding"])) else 0
+
         access_token = secrets.token_urlsafe(18)
         access_token_hash = hash_token(access_token)
 
         group_id: str | None = None
-        if duplicate_match:
-            group_id = duplicate_match.get("incident_group_id")
-            if not group_id:
-                group_id = self.next_group_id()
+        event_type = None if is_unclassified else ("AUTO_DISPATCH" if is_auto else ("ESCALATION" if sla_alert else "ROUTING"))
+        wo_id: str | None = None if is_unclassified else f"WO-{grievance_id}"
+        mock_webhook_id: str | None = None if is_unclassified else department["mock_webhook_id"]
+        vec: list[float] | None = None
+        used_model: str | None = None
+        try:
+            if effective_dup:
+                group_id = effective_dup.get("incident_group_id")
+                if not group_id:
+                    group_id = self.next_group_id()
+                    self.conn.execute(
+                        "INSERT INTO incident_groups (group_id, category_id, broad_locality, status, created_at) VALUES (?, ?, ?, 'SUGGESTED', ?)",
+                        (group_id, cat_id, locality or taluka, now_iso),
+                    )
+                    self.conn.execute(
+                        "UPDATE grievances SET incident_group_id = ? WHERE grievance_id = ?",
+                        (group_id, effective_dup["grievance_id"]),
+                    )
+
+            self.conn.execute(
+                """
+                INSERT INTO grievances (
+                    grievance_id, access_token_hash, raw_text, normalized_text, masked_text, language, intake_channel,
+                    category_id, department_id, assignee, broad_location_taluka, broad_location_locality,
+                    status, review_queue, priority, urgency, affected_scope, sentiment, confidence,
+                    ai_summary, policy_rule_applied, retrieved_precedent_ids, incident_group_id,
+                    sla_days, due_date, sla_risk_tier, sla_risk_reason, sla_alert, sensitive, identity_hiding,
+                    resolution_text, resolution_actor, ai_auto_closed, langfuse_trace_url,
+                    submission_date, resolution_date, submitted_at, resolved_at, data_origin
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DEMO')
+                """,
+                (
+                    grievance_id,
+                    access_token_hash,
+                    "[IDENTITY_HIDDEN]" if effective_identity_hiding else raw_text,
+                    normalized_text if not effective_identity_hiding else masked_text,
+                    masked_text,
+                    language,
+                    intake_channel,
+                    cat_id,
+                    dept_id,
+                    assignee,
+                    taluka,
+                    locality,
+                    status,
+                    effective_decision,
+                    priority,
+                    urgency,
+                    affected_scope,
+                    sentiment,
+                    effective_confidence,
+                    ai_summary,
+                    " | ".join(policy_reasons),
+                    json.dumps(precedent_ids),
+                    group_id,
+                    sla_days,
+                    due_iso,
+                    sla_risk_tier,
+                    sla_risk_reason,
+                    1 if sla_alert else 0,
+                    effective_sensitive,
+                    effective_identity_hiding,
+                    effective_resolution,
+                    "AI_SYSTEM" if is_auto else "NOT_RESOLVED",
+                    1 if is_auto else 0,
+                    langfuse_trace_url,
+                    now.date().isoformat(),
+                    None,
+                    now_iso,
+                    None,
+                ),
+            )
+
+            # Cache Bucket-B embedding immediately so subsequent duplicate checks find classified tickets.
+            # For unclassified manual-triage tickets, optional embedding failure must never abort persistence.
+            embed_text = masked_text if effective_identity_hiding else normalized_text
+            if is_unclassified:
+                self.conn.execute("SAVEPOINT d03_embed_sp")
+                try:
+                    vec, used_model = self.embedder.embed_one_with_model(embed_text)
+                    self.conn.execute(
+                        "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
+                        "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, "
+                        "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
+                        (grievance_id, used_model, len(vec), pack_vector(vec), now_iso),
+                    )
+                    self.conn.execute("RELEASE SAVEPOINT d03_embed_sp")
+                except Exception:
+                    self.conn.execute("ROLLBACK TO SAVEPOINT d03_embed_sp")
+                    self.conn.execute("RELEASE SAVEPOINT d03_embed_sp")
+                    vec, used_model = None, None
+            else:
+                vec, used_model = self.embedder.embed_one_with_model(embed_text)
                 self.conn.execute(
-                    "INSERT INTO incident_groups (group_id, category_id, broad_locality, status, created_at) VALUES (?, ?, ?, 'SUGGESTED', ?)",
-                    (group_id, category["category_id"], locality or taluka, now_iso),
-                )
-                self.conn.execute(
-                    "UPDATE grievances SET incident_group_id = ? WHERE grievance_id = ?",
-                    (group_id, duplicate_match["grievance_id"]),
+                    "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, "
+                    "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
+                    (grievance_id, used_model, len(vec), pack_vector(vec), now_iso),
                 )
 
-        self.conn.execute(
-            """
-            INSERT INTO grievances (
-                grievance_id, access_token_hash, raw_text, normalized_text, masked_text, language, intake_channel,
-                category_id, department_id, assignee, broad_location_taluka, broad_location_locality,
-                status, review_queue, priority, urgency, affected_scope, sentiment, confidence,
-                ai_summary, policy_rule_applied, retrieved_precedent_ids, incident_group_id,
-                sla_days, due_date, sla_risk_tier, sla_risk_reason, sla_alert, sensitive, identity_hiding,
-                resolution_text, resolution_actor, ai_auto_closed, langfuse_trace_url,
-                submission_date, resolution_date, submitted_at, resolved_at, data_origin
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DEMO')
-            """,
-            (
-                grievance_id,
-                access_token_hash,
-                "[IDENTITY_HIDDEN]" if category["identity_hiding"] else raw_text,
-                normalized_text if not category["identity_hiding"] else masked_text,
-                masked_text,
-                language,
-                intake_channel,
-                category["category_id"],
-                department["department_id"],
-                category["default_assignee"],
-                taluka,
-                locality,
-                status,
-                decision,
-                priority,
-                urgency,
-                affected_scope,
-                sentiment,
-                confidence,
-                ai_summary,
-                " | ".join(policy_reasons),
-                json.dumps(precedent_ids),
-                group_id,
-                int(category["sla_days"]),
-                due_iso,
-                sla_risk_tier,
-                sla_risk_reason,
-                1 if sla_alert else 0,
-                int(category["sensitive"]),
-                int(category["identity_hiding"]),
-                resolution_text,
-                "AI_SYSTEM" if is_auto else "NOT_RESOLVED",
-                1 if is_auto else 0,
-                langfuse_trace_url,
-                now.date().isoformat(),
-                None,
-                now_iso,
-                None,
-            ),
-        )
+            if not is_unclassified and wo_id and mock_webhook_id and event_type:
+                self.conn.execute(
+                    "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        wo_id,
+                        grievance_id,
+                        dept_id,
+                        mock_webhook_id,
+                        event_type,
+                        json.dumps(
+                            {
+                                "grievance_id": grievance_id,
+                                "category_id": cat_id,
+                                "department_id": dept_id,
+                                "priority": priority,
+                                "sla_alert": sla_alert,
+                                "summary": masked_text if effective_identity_hiding else ai_summary,
+                            }
+                        ),
+                        now_iso,
+                    ),
+                )
 
-        # Cache Bucket-B embedding immediately so subsequent duplicate checks find this ticket.
-        vec, used_model = self.embedder.embed_one_with_model(masked_text if category["identity_hiding"] else normalized_text)
-        self.conn.execute(
-            "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, "
-            "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
-            (grievance_id, used_model, len(vec), pack_vector(vec), now_iso),
-        )
-        if self.vector_store is not None:
+            if notification_message:
+                notif_msg = notification_message
+            elif is_unclassified:
+                notif_msg = f"[{grievance_id}] Received and queued for manual officer triage."
+            elif is_auto:
+                notif_msg = f"[{grievance_id}] {effective_resolution}"
+            else:
+                notif_msg = f"[{grievance_id}] Routed to {department['department_name']} for human review."
+            self.conn.execute(
+                "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
+                (f"NTF-{grievance_id}", grievance_id, notif_msg, now_iso),
+            )
+
+            final_audit_action = audit_action or (
+                "ROUTE_MANUAL_TRIAGE" if is_unclassified else ("AUTO_DISPATCH" if is_auto else "ROUTE_HUMAN_REVIEW")
+            )
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    grievance_id, actor, model, confidence, action, policy_rule, reasoning, latency_ms, timestamp
+                ) VALUES (?, 'AI_SYSTEM', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    grievance_id,
+                    model_name,
+                    effective_confidence,
+                    final_audit_action,
+                    " | ".join(policy_reasons),
+                    audit_reasoning,
+                    round(total_latency_ms, 2),
+                    now_iso,
+                ),
+            )
+            self.conn.commit()
+        except Exception:
+            # D-04 rollback fix: never leave half-written ghost tickets or poisoned PG transactions.
+            self.conn.rollback()
+            raise
+
+        # D-04 fix: mirror vector to Qdrant ONLY after the relational transaction commits.
+        # Unclassified tickets are only mirrored when sensitive/identity_hiding so A2 can find them safely.
+        if (
+            self.vector_store is not None
+            and vec is not None
+            and used_model is not None
+            and (not is_unclassified or effective_sensitive or effective_identity_hiding)
+        ):
             try:
                 self.vector_store.upsert_points(
                     model=used_model,
@@ -1642,9 +1991,9 @@ class GrievanceDB:
                             grievance_id,
                             vec,
                             {
-                                "category_id": str(category["category_id"]),
-                                "sensitive": bool(category["sensitive"]),
-                                "identity_hiding": bool(category["identity_hiding"]),
+                                "category_id": str(cat_id) if cat_id is not None else "",
+                                "sensitive": bool(effective_sensitive),
+                                "identity_hiding": bool(effective_identity_hiding),
                                 "data_origin": "LIVE_DEMO",
                             },
                         )
@@ -1653,67 +2002,14 @@ class GrievanceDB:
             except Exception:
                 pass
 
-        event_type = "AUTO_DISPATCH" if is_auto else ("ESCALATION" if sla_alert else "ROUTING")
-        wo_id = f"WO-{grievance_id}"
-        self.conn.execute(
-            "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                wo_id,
-                grievance_id,
-                department["department_id"],
-                department["mock_webhook_id"],
-                event_type,
-                json.dumps(
-                    {
-                        "grievance_id": grievance_id,
-                        "category_id": category["category_id"],
-                        "department_id": department["department_id"],
-                        "priority": priority,
-                        "sla_alert": sla_alert,
-                        "summary": masked_text if category["identity_hiding"] else ai_summary,
-                    }
-                ),
-                now_iso,
-            ),
-        )
-
-        notif_msg = (
-            f"[{grievance_id}] {resolution_text}"
-            if is_auto
-            else f"[{grievance_id}] Routed to {department['department_name']} for human review."
-        )
-        self.conn.execute(
-            "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
-            (f"NTF-{grievance_id}", grievance_id, notif_msg, now_iso),
-        )
-
-        self.conn.execute(
-            """
-            INSERT INTO audit_logs (
-                grievance_id, actor, model, confidence, action, policy_rule, reasoning, latency_ms, timestamp
-            ) VALUES (?, 'AI_SYSTEM', ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                grievance_id,
-                model_name,
-                confidence,
-                "AUTO_DISPATCH" if is_auto else "ROUTE_HUMAN_REVIEW",
-                " | ".join(policy_reasons),
-                audit_reasoning,
-                round(total_latency_ms, 2),
-                now_iso,
-            ),
-        )
-        self.conn.commit()
-
         return {
             "grievance_id": grievance_id,
             "access_token": access_token,
             "status": status,
-            "decision": decision,
+            "decision": effective_decision,
             "group_id": group_id,
             "work_order_id": wo_id,
-            "mock_webhook_id": department["mock_webhook_id"],
+            "mock_webhook_id": mock_webhook_id,
             "due_date": due_iso,
             "langfuse_trace_url": langfuse_trace_url,
         }
@@ -1772,8 +2068,8 @@ class GrievanceDB:
             SELECT g.*, c.category, c.subcategory, d.department_name, d.mock_webhook_id,
                    ig.status AS group_status
             FROM grievances g
-            JOIN categories c ON g.category_id = c.category_id
-            JOIN departments d ON g.department_id = d.department_id
+            LEFT JOIN categories c ON g.category_id = c.category_id
+            LEFT JOIN departments d ON g.department_id = d.department_id
             LEFT JOIN incident_groups ig ON g.incident_group_id = ig.group_id
             WHERE g.grievance_id = ?
             """,
@@ -1888,27 +2184,168 @@ class GrievanceDB:
         officer_id: str = "duty_officer",
     ) -> dict[str, Any] | None:
         row = self.get_grievance(grievance_id)
+        if not row:
+            return None
+        if row.get("category_id") is None or row.get("department_id") is None:
+            raise ValueError(
+                "category_id is required to complete manual triage for an unclassified ticket."
+            )
         dept = self.get_department(department_id)
-        if not row or not dept:
+        if not dept:
             return None
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         new_assignee = assignee.strip() or row.get("assignee") or officer_id
-        self.conn.execute(
-            "UPDATE grievances SET department_id = ?, assignee = ? WHERE grievance_id = ?",
-            (department_id, new_assignee, grievance_id),
+        try:
+            self.conn.execute(
+                "UPDATE grievances SET department_id = ?, assignee = ? WHERE grievance_id = ?",
+                (department_id, new_assignee, grievance_id),
+            )
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'ASSIGN', 'Officer Reassignment', ?, ?)
+                """,
+                (
+                    grievance_id,
+                    f"[officer={officer_id}] Reassigned to {department_id} ({dept['department_name']}) / {new_assignee}",
+                    now_iso,
+                ),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return self.get_grievance(grievance_id)
+
+    def complete_manual_triage(
+        self,
+        grievance_id: str,
+        category_id: str,
+        department_id: str | None = None,
+        assignee: str = "",
+        *,
+        officer_id: str = "duty_officer",
+    ) -> dict[str, Any] | None:
+        """Atomically classify an unclassified manual-triage ticket and issue its initial work order once."""
+        row = self.get_grievance(grievance_id)
+        if not row:
+            return None
+        if row.get("category_id") is not None and row.get("department_id") is not None:
+            raise InvalidStatusTransitionError(
+                f"Ticket {grievance_id} is already classified; manual triage completion applies only to unclassified tickets."
+            )
+
+        cat = self.get_category(category_id)
+        if not cat:
+            raise ValueError(f"Unknown category_id: {category_id}")
+        expected_dept_id = str(cat["responsible_department_id"])
+        requested_dept_id = (department_id or expected_dept_id).strip().upper()
+        if requested_dept_id != expected_dept_id:
+            raise ValueError(
+                f"Department {requested_dept_id} does not match responsible department {expected_dept_id} for category {category_id}."
+            )
+        dept = self.get_department(expected_dept_id)
+        if not dept:
+            raise ValueError(f"Responsible department {expected_dept_id} not found for category {category_id}.")
+
+        sla_days = int(cat["sla_days"])
+        orig_dt = (
+            parse_utc_timestamp(row.get("submitted_at"))
+            or parse_utc_timestamp(row.get("submission_date"))
+            or datetime.now(timezone.utc)
         )
-        self.conn.execute(
-            """
-            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
-            VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'ASSIGN', 'Officer Reassignment', ?, ?)
-            """,
-            (
-                grievance_id,
-                f"[officer={officer_id}] Reassigned to {department_id} ({dept['department_name']}) / {new_assignee}",
-                now_iso,
-            ),
-        )
-        self.conn.commit()
+        due_date = (orig_dt + timedelta(days=sla_days)).date().isoformat()
+        new_assignee = assignee.strip() or cat.get("default_assignee") or officer_id
+        effective_sensitive = max(int(row.get("sensitive") or 0), int(cat["sensitive"]))
+        effective_identity_hiding = max(int(row.get("identity_hiding") or 0), int(cat["identity_hiding"]))
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        wo_id = f"WO-{grievance_id}"
+
+        try:
+            cur = self.conn.execute(
+                """
+                UPDATE grievances
+                SET category_id = ?, department_id = ?, assignee = ?, sla_days = ?, due_date = ?,
+                    sensitive = ?, identity_hiding = ?,
+                    raw_text = CASE WHEN ? = 1 THEN '[IDENTITY_HIDDEN]' ELSE raw_text END,
+                    normalized_text = CASE WHEN ? = 1 THEN masked_text ELSE normalized_text END
+                WHERE grievance_id = ? AND (category_id IS NULL OR department_id IS NULL)
+                """,
+                (
+                    cat["category_id"],
+                    dept["department_id"],
+                    new_assignee,
+                    sla_days,
+                    due_date,
+                    effective_sensitive,
+                    effective_identity_hiding,
+                    effective_identity_hiding,
+                    effective_identity_hiding,
+                    grievance_id,
+                ),
+            )
+            if cur.rowcount == 0:
+                self.conn.rollback()
+                raise InvalidStatusTransitionError(
+                    f"Concurrent triage completion on {grievance_id}; request rejected."
+                )
+
+            existing_wo = self.conn.execute(
+                "SELECT 1 FROM work_orders WHERE work_order_id = ? OR grievance_id = ? LIMIT 1",
+                (wo_id, grievance_id),
+            ).fetchone()
+            if not existing_wo:
+                self.conn.execute(
+                    "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        wo_id,
+                        grievance_id,
+                        dept["department_id"],
+                        dept["mock_webhook_id"],
+                        "MANUAL_TRIAGE_ROUTING",
+                        json.dumps(
+                            {
+                                "grievance_id": grievance_id,
+                                "category_id": cat["category_id"],
+                                "department_id": dept["department_id"],
+                                "priority": row.get("priority"),
+                                "sla_alert": bool(row.get("sla_alert")),
+                                "summary": row.get("masked_text") if effective_identity_hiding else row.get("ai_summary"),
+                            }
+                        ),
+                        now_iso,
+                    ),
+                )
+
+            self.conn.execute(
+                "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
+                (
+                    f"NTF-TRIAGE-{grievance_id}",
+                    grievance_id,
+                    f"[{grievance_id}] Classified and routed to {dept['department_name']} for human review.",
+                    now_iso,
+                ),
+            )
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'MANUAL_TRIAGE_COMPLETE', 'Officer Manual Triage', ?, ?)
+                """,
+                (
+                    grievance_id,
+                    (
+                        f"[officer={officer_id}] Completed manual triage: "
+                        f"category={cat['category_id']}, department={dept['department_id']} ({dept['department_name']}), "
+                        f"assignee={new_assignee}, sla_days={sla_days}, due_date={due_date}, "
+                        f"sensitive={effective_sensitive}, identity_hiding={effective_identity_hiding}"
+                    ),
+                    now_iso,
+                ),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return self.get_grievance(grievance_id)
 
     def confirm_grievance(self, grievance_id: str) -> dict[str, Any] | None:
@@ -1923,29 +2360,32 @@ class GrievanceDB:
 
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        cur = self.conn.execute(
-            """
-            UPDATE grievances
-            SET status = 'Closed', citizen_feedback = 'Confirmed by citizen',
-                resolution_date = COALESCE(resolution_date, ?),
-                resolved_at = COALESCE(resolved_at, ?)
-            WHERE grievance_id = ? AND status = ?
-            """,
-            (now.date().isoformat(), now_iso, grievance_id, current_status),
-        )
-        if cur.rowcount == 0:
-            self.conn.rollback()
-            raise InvalidStatusTransitionError(
-                f"Concurrent status change on {grievance_id}; confirmation rejected."
+        try:
+            cur = self.conn.execute(
+                """
+                UPDATE grievances
+                SET status = 'Closed', citizen_feedback = 'Confirmed by citizen',
+                    resolution_date = COALESCE(resolution_date, ?),
+                    resolved_at = COALESCE(resolved_at, ?)
+                WHERE grievance_id = ? AND status = ?
+                """,
+                (now.date().isoformat(), now_iso, grievance_id, current_status),
             )
-        self.conn.execute(
-            """
-            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
-            VALUES (?, 'CITIZEN', NULL, NULL, 'CITIZEN_CONFIRM', 'Citizen Confirmation Loop', 'Citizen confirmed resolution.', ?)
-            """,
-            (grievance_id, now_iso),
-        )
-        self.conn.commit()
+            if cur.rowcount == 0:
+                raise InvalidStatusTransitionError(
+                    f"Concurrent status change on {grievance_id}; confirmation rejected."
+                )
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                VALUES (?, 'CITIZEN', NULL, NULL, 'CITIZEN_CONFIRM', 'Citizen Confirmation Loop', 'Citizen confirmed resolution.', ?)
+                """,
+                (grievance_id, now_iso),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return self.get_grievance(grievance_id)
 
     def dispute_grievance(self, grievance_id: str, reason: str = "Citizen disputed auto-resolution") -> dict[str, Any] | None:
@@ -1957,40 +2397,49 @@ class GrievanceDB:
 
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        cur = self.conn.execute(
-            """
-            UPDATE grievances
-            SET status = 'In Progress', review_queue = 'HUMAN_REVIEW', disputed = 1,
-                ai_auto_closed = 0, citizen_feedback = ?,
-                resolution_date = NULL, resolved_at = NULL
-            WHERE grievance_id = ? AND status = ?
-            """,
-            (f"Disputed: {reason}", grievance_id, current_status),
-        )
-        if cur.rowcount == 0:
-            self.conn.rollback()
-            raise InvalidStatusTransitionError(
-                f"Concurrent status change on {grievance_id}; dispute rejected."
+        try:
+            cur = self.conn.execute(
+                """
+                UPDATE grievances
+                SET status = 'In Progress', review_queue = 'HUMAN_REVIEW', disputed = 1,
+                    ai_auto_closed = 0, citizen_feedback = ?,
+                    resolution_date = NULL, resolved_at = NULL
+                WHERE grievance_id = ? AND status = ?
+                """,
+                (f"Disputed: {reason}", grievance_id, current_status),
             )
-        self.conn.execute(
-            "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, 'REOPEN', ?, ?)",
-            (
-                f"WO-REOPEN-{grievance_id}-{int(now.timestamp())}-{secrets.token_hex(2)}",
-                grievance_id,
-                row["department_id"],
-                row["mock_webhook_id"],
-                json.dumps({"grievance_id": grievance_id, "event": "DISPUTE_REOPEN", "reason": reason}),
-                now_iso,
-            ),
-        )
-        self.conn.execute(
-            """
-            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
-            VALUES (?, 'CITIZEN', NULL, NULL, 'DISPUTE_REOPEN', 'Dispute Loop', ?, ?)
-            """,
-            (grievance_id, f"Reopened to HUMAN_REVIEW: {reason}", now_iso),
-        )
-        self.conn.commit()
+            if cur.rowcount == 0:
+                raise InvalidStatusTransitionError(
+                    f"Concurrent status change on {grievance_id}; dispute rejected."
+                )
+            if row.get("department_id") and row.get("mock_webhook_id"):
+                self.conn.execute(
+                    "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, 'REOPEN', ?, ?)",
+                    (
+                        f"WO-REOPEN-{grievance_id}-{int(now.timestamp())}-{secrets.token_hex(2)}",
+                        grievance_id,
+                        row["department_id"],
+                        row["mock_webhook_id"],
+                        json.dumps({"grievance_id": grievance_id, "event": "DISPUTE_REOPEN", "reason": reason}),
+                        now_iso,
+                    ),
+                )
+            reopen_note = (
+                f"Reopened to HUMAN_REVIEW: {reason}"
+                if row.get("department_id") and row.get("mock_webhook_id")
+                else f"Reopened unclassified ticket to HUMAN_REVIEW (no departmental work order): {reason}"
+            )
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                VALUES (?, 'CITIZEN', NULL, NULL, 'DISPUTE_REOPEN', 'Dispute Loop', ?, ?)
+                """,
+                (grievance_id, reopen_note, now_iso),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return self.get_grievance(grievance_id)
 
     def list_queue_enriched(
@@ -2031,7 +2480,7 @@ class GrievanceDB:
         if search:
             like = f"%{search.lower()}%"
             clauses.append(
-                "(LOWER(g.grievance_id) LIKE ? OR LOWER(c.subcategory) LIKE ? OR LOWER(d.department_name) LIKE ? "
+                "(LOWER(g.grievance_id) LIKE ? OR LOWER(COALESCE(c.subcategory, '')) LIKE ? OR LOWER(COALESCE(d.department_name, '')) LIKE ? "
                 "OR LOWER(COALESCE(g.broad_location_locality, '')) LIKE ? OR LOWER(COALESCE(g.broad_location_taluka, '')) LIKE ? "
                 "OR LOWER(COALESCE(g.masked_text, '')) LIKE ?)"
             )
@@ -2047,8 +2496,8 @@ class GrievanceDB:
                    g.masked_text, g.disputed, g.langfuse_trace_url, g.broad_location_taluka,
                    g.broad_location_locality, g.data_origin, g.submission_date, g.submitted_at, g.resolved_at, g.due_date, g.sla_days
             FROM grievances g
-            JOIN categories c ON g.category_id = c.category_id
-            JOIN departments d ON g.department_id = d.department_id
+            LEFT JOIN categories c ON g.category_id = c.category_id
+            LEFT JOIN departments d ON g.department_id = d.department_id
             LEFT JOIN incident_groups ig ON g.incident_group_id = ig.group_id
             {where_sql}
             ORDER BY CASE g.data_origin WHEN 'LIVE_DEMO' THEN 0 ELSE 1 END,
@@ -2072,62 +2521,78 @@ class GrievanceDB:
             return None
         current_status = str(row["status"])
         validate_status_transition(current_status, status, "HUMAN_OFFICER")
+        is_unclassified = row.get("category_id") is None or row.get("department_id") is None
+        if is_unclassified and status in {"Pending Citizen Confirmation", "Resolved", "Closed"}:
+            raise InvalidStatusTransitionError(
+                f"Cannot move unclassified ticket {grievance_id} to {status!r}; complete manual triage first."
+            )
 
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        if status in {"Resolved", "Closed"}:
-            cur = self.conn.execute(
-                """
-                UPDATE grievances
-                SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
-                    resolution_date = COALESCE(?, resolution_date),
-                    resolved_at = COALESCE(?, resolved_at)
-                WHERE grievance_id = ? AND status = ?
-                """,
-                (status, resolution_text, now.date().isoformat(), now_iso, grievance_id, current_status),
-            )
-        else:
-            # Reopening clears authoritative resolution timestamps while preserving historical audit_logs.
-            cur = self.conn.execute(
-                """
-                UPDATE grievances
-                SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
-                    resolution_date = NULL, resolved_at = NULL
-                WHERE grievance_id = ? AND status = ?
-                """,
-                (status, resolution_text, grievance_id, current_status),
-            )
-        if cur.rowcount == 0:
-            self.conn.rollback()
-            raise InvalidStatusTransitionError(
-                f"Concurrent status change on {grievance_id}; officer update rejected."
-            )
-        self.conn.execute(
-            """
-            INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
-            VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'OFFICER_UPDATE', 'Human Officer Review', ?, ?)
-            """,
-            (grievance_id, f"[officer={officer_id}] Updated status to {status}: {resolution_text}", now_iso),
-        )
-
-        # Fan-out notifications to all linked tickets if part of an APPROVED duplicate group
-        if row.get("incident_group_id") and row.get("group_status") == "APPROVED":
-            linked = self.conn.execute(
-                "SELECT grievance_id FROM grievances WHERE incident_group_id = ?",
-                (row["incident_group_id"],),
-            ).fetchall()
-            for idx, lr in enumerate(linked):
-                gid = lr["grievance_id"]
-                self.conn.execute(
-                    "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
-                    (
-                        f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}-{secrets.token_hex(2)}",
-                        gid,
-                        f"[{gid}] Status update ({status}): {resolution_text}",
-                        now_iso,
-                    ),
+        try:
+            if status in {"Resolved", "Closed"}:
+                cur = self.conn.execute(
+                    """
+                    UPDATE grievances
+                    SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
+                        resolution_date = COALESCE(?, resolution_date),
+                        resolved_at = COALESCE(?, resolved_at)
+                    WHERE grievance_id = ? AND status = ?
+                    """,
+                    (status, resolution_text, now.date().isoformat(), now_iso, grievance_id, current_status),
                 )
-        self.conn.commit()
+            else:
+                # Reopening clears authoritative resolution timestamps while preserving historical audit_logs.
+                cur = self.conn.execute(
+                    """
+                    UPDATE grievances
+                    SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
+                        resolution_date = NULL, resolved_at = NULL
+                    WHERE grievance_id = ? AND status = ?
+                    """,
+                    (status, resolution_text, grievance_id, current_status),
+                )
+            if cur.rowcount == 0:
+                raise InvalidStatusTransitionError(
+                    f"Concurrent status change on {grievance_id}; officer update rejected."
+                )
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                VALUES (?, 'HUMAN_OFFICER', NULL, NULL, 'OFFICER_UPDATE', 'Human Officer Review', ?, ?)
+                """,
+                (grievance_id, f"[officer={officer_id}] Updated status to {status}: {resolution_text}", now_iso),
+            )
+
+            # Fan-out notifications to all linked tickets if part of an APPROVED duplicate group
+            if row.get("incident_group_id") and row.get("group_status") == "APPROVED":
+                linked = self.conn.execute(
+                    "SELECT grievance_id FROM grievances WHERE incident_group_id = ?",
+                    (row["incident_group_id"],),
+                ).fetchall()
+                from .policy import scrub_pii
+
+                safe_own_note = scrub_pii(resolution_text) if resolution_text else ""
+                for idx, lr in enumerate(linked):
+                    gid = lr["grievance_id"]
+                    if gid == grievance_id:
+                        msg = f"[{gid}] Status update ({status}): {safe_own_note}" if safe_own_note else f"[{gid}] Status update ({status})."
+                    else:
+                        # D-02 privacy fix: never leak one ticket's officer note to other citizens in the group.
+                        msg = f"[{gid}] Status update ({status})."
+                    self.conn.execute(
+                        "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
+                        (
+                            f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}-{secrets.token_hex(2)}",
+                            gid,
+                            msg,
+                            now_iso,
+                        ),
+                    )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return self.get_grievance(grievance_id)
 
     def update_group_status(
@@ -2144,27 +2609,31 @@ class GrievanceDB:
         linked = self.conn.execute(
             "SELECT grievance_id FROM grievances WHERE incident_group_id = ?", (group_id,)
         ).fetchall()
-        self.conn.execute(
-            "UPDATE incident_groups SET status = ? WHERE group_id = ?",
-            (status, group_id),
-        )
-        if status == "SPLIT":
-            self.conn.execute("UPDATE grievances SET incident_group_id = NULL WHERE incident_group_id = ?", (group_id,))
-        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        if linked:
+        try:
             self.conn.execute(
-                """
-                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
-                VALUES (?, 'HUMAN_OFFICER', NULL, NULL, ?, 'Duplicate Group Review', ?, ?)
-                """,
-                (
-                    linked[0]["grievance_id"],
-                    f"GROUP_{status}",
-                    f"[officer={officer_id}] Set group {group_id} to {status} ({len(linked)} linked ticket(s)).",
-                    now_iso,
-                ),
+                "UPDATE incident_groups SET status = ? WHERE group_id = ?",
+                (status, group_id),
             )
-        self.conn.commit()
+            if status == "SPLIT":
+                self.conn.execute("UPDATE grievances SET incident_group_id = NULL WHERE incident_group_id = ?", (group_id,))
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            if linked:
+                self.conn.execute(
+                    """
+                    INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                    VALUES (?, 'HUMAN_OFFICER', NULL, NULL, ?, 'Duplicate Group Review', ?, ?)
+                    """,
+                    (
+                        linked[0]["grievance_id"],
+                        f"GROUP_{status}",
+                        f"[officer={officer_id}] Set group {group_id} to {status} ({len(linked)} linked ticket(s)).",
+                        now_iso,
+                    ),
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return {"group_id": group_id, "status": status, "officer_id": officer_id}
 
     def get_console_summary(self, *, data_origin: str = "") -> dict[str, Any]:
@@ -2231,6 +2700,7 @@ class GrievanceDB:
             f"""
             SELECT COUNT(*) FROM grievances
             {origin_clause + (' AND ' if origin_clause else 'WHERE ')}status NOT IN ('Resolved', 'Closed')
+              AND sla_days IS NOT NULL
               AND submission_date IS NOT NULL
               AND ((CASE WHEN data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(submission_date)) > sla_days
             """,
@@ -2240,6 +2710,7 @@ class GrievanceDB:
             """
             SELECT COUNT(*) FROM grievances
             WHERE data_origin = 'SYNTHETIC_DEMO' AND status NOT IN ('Resolved', 'Closed')
+              AND sla_days IS NOT NULL
               AND submission_date IS NOT NULL AND (julianday(?) - julianday(submission_date)) > sla_days
             """,
             (ref_date,),
@@ -2248,6 +2719,7 @@ class GrievanceDB:
             """
             SELECT COUNT(*) FROM grievances
             WHERE data_origin != 'SYNTHETIC_DEMO' AND status NOT IN ('Resolved', 'Closed')
+              AND sla_days IS NOT NULL
               AND submission_date IS NOT NULL AND (julianday('now') - julianday(submission_date)) > sla_days
             """
         ).fetchone()[0]
@@ -2272,7 +2744,7 @@ class GrievanceDB:
                    COUNT(g.grievance_id) AS total,
                    SUM(CASE WHEN g.status NOT IN ('Resolved', 'Closed') THEN 1 ELSE 0 END) AS open_count,
                    SUM(CASE WHEN g.status IN ('Resolved', 'Closed') THEN 1 ELSE 0 END) AS resolved_count,
-                   SUM(CASE WHEN g.status NOT IN ('Resolved', 'Closed') AND g.submission_date IS NOT NULL
+                   SUM(CASE WHEN g.status NOT IN ('Resolved', 'Closed') AND g.sla_days IS NOT NULL AND g.submission_date IS NOT NULL
                              AND ((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) > g.sla_days
                             THEN 1 ELSE 0 END) AS overdue_count,
                    ROUND(100.0 * SUM(CASE WHEN g.resolution_date IS NOT NULL
@@ -2377,6 +2849,7 @@ class GrievanceDB:
             JOIN categories c ON g.category_id = c.category_id
             JOIN departments d ON g.department_id = d.department_id
             WHERE g.status NOT IN ('Resolved', 'Closed')
+              AND g.sla_days IS NOT NULL
               AND g.submission_date IS NOT NULL
               AND ((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) > g.sla_days
             ORDER BY (((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) - g.sla_days) DESC,

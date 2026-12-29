@@ -2,19 +2,40 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, major-fixes]
   pull_request:
-    branches: [main]
+    branches: [main, major-fixes]
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: tester
+          POSTGRES_DB: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["127.0.0.1:5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U tester -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Install dependencies (core, offline-safe)
-        run: uv sync --frozen
-      - name: Run pytest
-        run: uv run --no-sync pytest -v
+      - name: Install dependencies (core and PostgreSQL driver)
+        run: uv sync --frozen --extra postgres
+      - name: All tests, municipal data
+        env:
+          CSV_DIR: tests/data/municipal_csvs
+          FT_PG: postgresql://tester@127.0.0.1:5432/postgres
+        run: uv run --no-sync pytest -v -rfxX
+      - name: Project tests, college data
+        env:
+          CSV_DIR: tests/data/unseen_college_csvs
+        run: uv run --no-sync pytest -v --ignore=tests/functional
