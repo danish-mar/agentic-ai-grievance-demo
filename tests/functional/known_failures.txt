@@ -1,0 +1,48 @@
+# Open defects. Delete a line when its fix is merged. Never add a line just to make CI green.
+
+# Fixed by the remaining blueprints
+D-07 | test_INT_01c_truncated_llm_json_is_flagged
+D-03 | test_INT_06c_reassign_dispatches_and_notifies
+D-03 | test_INT_06d_reassign_updates_assignee
+D-05 | test_INT_07b_pg_recovers_after_failed_statement
+D-05 | test_INT_07c_pg_recovers_after_disconnect
+~D-15 | test_INT_09g_raw_pii_not_stored
+
+# Open after all nine blueprints
+D-11 | test_INT_06b_officer_resolution_notifies_citizen
+D-11 | test_INT_06e_dispute_notifies
+D-12 | test_INT_05b_new_member_of_approved_group_needs_review
+D-12 | test_INT_05c_fanout_consistent_status
+D-12 | test_INT_05f_unknown_group_action_rejected
+D-13 | test_INT_06i_open_case_near_deadline_gets_alert_later
+D-15 | test_INT_09e_identity_hidden_name_masked_for_officer
+D-15 | test_INT_09f_dispute_reason_scrubbed
+D-15 | test_U_PII_02_common_formats_missed[My neighbour Suresh Kale follows me-Suresh]
+D-15 | test_U_PII_02_common_formats_missed[\u0918\u0930 \u0915\u094d\u0930\u092e\u093e\u0902\u0915 \u0967\u0968\u0969 \u092e\u0927\u094d\u092f\u0947-\u0967\u0968\u0969]
+D-15 | test_U_PII_02_common_formats_missed[phone 98765 43210-43210]
+D-15 | test_U_PII_02_common_formats_missed[phone 98765-43210-43210]
+D-16 | test_U_TERM_02_screen_paraphrase_and_hindi[\u091b\u0947\u0921\u093c\u091b\u093e\u0921\u093c \u0939\u094b \u0930\u0939\u0940 \u0939\u0948]
+D-16 | test_U_TERM_02_screen_paraphrase_and_hindi[\u0930\u093f\u0936\u094d\u0935\u0924 \u092e\u093e\u0902\u0917\u0940]
+D-16 | test_U_TERM_02_screen_paraphrase_and_hindi[a man follows girls outside the hostel every night]
+D-16 | test_U_TERM_02_screen_paraphrase_and_hindi[officer demanded money to pass my file]
+D-16 | test_U_TERM_02_screen_paraphrase_and_hindi[ragging in hostel]
+D-18 | test_U_PII_03_meaning_preserved[House collapsed near Loha-collapsed]
+D-18 | test_U_PII_03_meaning_preserved[I am facing sewage overflow-sewage]
+D-18 | test_U_PII_03_meaning_preserved[I am not getting water for three days-not getting]
+D-18 | test_U_PII_03_meaning_preserved[The class room is flooded-room is]
+D-18 | test_U_PII_03_meaning_preserved[The door broken at Bhokar school-broken]
+D-18 | test_U_PII_03_meaning_preserved[\u0936\u094d\u0930\u0940\u0928\u0917\u0930 \u092d\u093e\u0917\u093e\u0924 \u092a\u093e\u0923\u0940 \u0928\u093e\u0939\u0940-\u0936\u094d\u0930\u0940\u0928\u0917\u0930]
+D-19 | test_U_SLA_03_due_today_is_not_overdue
+D-19 | test_U_SLA_04_recurrence_taluka_only
+D-19 | test_U_SLA_05_recurrence_same_name_other_taluka
+D-19 | test_U_SLA_06_recurrence_not_inflated_by_one_incident
+D-19 | test_U_SLA_07_recurrence_ignores_old
+D-20 | test_INT_06f_empty_status_body_rejected
+D-21 | test_INT_07g_two_processes_same_db
+D-22 | test_U_CSV_03_force_reseed_with_missing_file_keeps_data
+D-22 | test_U_CSV_04_nonpositive_sla_rejected
+D-24 | test_INT_10d_span_duration_reflects_execution
+D-25 | test_INT_06g_work_order_unknown_ticket
+D-25 | test_INT_12_input_validation[b3-400]
+D-26 | test_U_LIFE_03_dispute_moves_ai_flags
+double-submit | test_INT_07h_resubmission_idempotent
