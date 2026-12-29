@@ -88,19 +88,24 @@ def process_confirmed_grievance(
     intake_model: str,
     intake_ms: float,
     intake_channel: str,
+    draft_edited: bool = False,
 ) -> dict[str, Any]:
     """Run System One, RAG, duplicate/SLA checks, Policy Gate, persistence, and Langfuse tracing."""
     safe_raw = scrub_pii(raw_text)
-    has_local_pii = safe_raw != raw_text
+    safe_norm = scrub_pii(normalized_english)
+    has_local_pii = (safe_raw != raw_text) or (safe_norm != normalized_english)
 
     # Avoid sending raw PII to hosted cloud System-One endpoints while preserving tone locally.
+    # D-08 fix: when the citizen explicitly edited the draft, classify ONLY the corrected text
+    # and location so stale pre-edit wording in raw_text cannot override their correction.
     tone_source = safe_raw if settings.decision_backend == "gemini" else raw_text
     decision_input = normalized_english
-    if tone_source and tone_source.lower() != normalized_english.lower():
+    if not draft_edited and tone_source and tone_source.lower() != normalized_english.lower():
         decision_input = f"{normalized_english}\nOriginal user message (for tone/mood): {tone_source}"
     area_parts = [p for p in (locality, taluka) if p and p.lower() not in decision_input.lower()]
     if area_parts:
         decision_input = f"{decision_input}\nLocation: {', '.join(area_parts)}"
+    draft_audit_note = "; DraftEdited=True" if draft_edited else ""
 
     sensitive_term_hits = sorted(
         set(screen_sensitive_terms(raw_text)) | set(screen_sensitive_terms(normalized_english))
@@ -304,7 +309,7 @@ def process_confirmed_grievance(
                 audit_reasoning=(
                     f"Decision=HUMAN_REVIEW; ManualTriage={fallback_code or 'UNKNOWN'}"
                     f"({triage_detail or 'n/a'}); Precedents={[p['grievance_id'] for p in sensitive_precedents]}; "
-                    f"Reasons={reasons}{a2_note}"
+                    f"Reasons={reasons}{a2_note}{draft_audit_note}"
                 ),
                 total_latency_ms=total_ai_ms,
                 model_name=model_label,
@@ -465,7 +470,7 @@ def process_confirmed_grievance(
                     f"Decision=HUMAN_REVIEW; HeldForProtectedTriage=True; "
                     f"PredictedCategory={orig_cat_id} ({orig_conf:.2f}); PredictedDept={orig_dept_id}; "
                     f"Top2={orig_top2}; Precedents={[p['grievance_id'] for p in sensitive_precedents]}; "
-                    f"Reasons={reasons}{a2_note}{dup_warn}"
+                    f"Reasons={reasons}{a2_note}{dup_warn}{draft_audit_note}"
                 ),
                 total_latency_ms=total_ai_ms,
                 model_name=active_dec.model,
@@ -565,7 +570,7 @@ def process_confirmed_grievance(
             audit_reasoning=(
                 f"Decision={decision_label}; Category={category['category_id']} ({active_dec.confidence:.2f}); "
                 f"Top2={[f'{c.category_id}:{c.prob:.2f}' for c in active_dec.top2_candidates]}; "
-                f"Precedents={[p['grievance_id'] for p in precedents]}; Reasons={reasons}{a2_note}{dup_warn}"
+                f"Precedents={[p['grievance_id'] for p in precedents]}; Reasons={reasons}{a2_note}{dup_warn}{draft_audit_note}"
             ),
             total_latency_ms=total_ai_ms,
             model_name=active_dec.model,

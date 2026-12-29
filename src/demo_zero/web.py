@@ -274,6 +274,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         intake_model: str,
         intake_ms: float,
         intake_channel: str,
+        draft_edited: bool = False,
     ) -> dict[str, Any]:
         out = process_confirmed_grievance(
             db=db,
@@ -290,6 +291,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             intake_model=intake_model,
             intake_ms=intake_ms,
             intake_channel=intake_channel,
+            draft_edited=draft_edited,
         )
         saved = out["saved"]
         dec = out["decision"]
@@ -553,17 +555,40 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         except (TypeError, ValueError):
             safe_intake_ms = 0.0
 
+        taluka = str(body.get("broad_location_taluka") or "").strip()[:80]
+        locality = str(body.get("broad_location_locality") or "").strip()[:80]
+        orig_norm = body.get("original_normalized_english")
+        orig_taluka = body.get("original_broad_location_taluka")
+        orig_locality = body.get("original_broad_location_locality")
+        text_edited = isinstance(orig_norm, str) and orig_norm.strip() != normalized
+        loc_edited = (
+            (isinstance(orig_taluka, str) and orig_taluka.strip() != taluka)
+            or (isinstance(orig_locality, str) and orig_locality.strip() != locality)
+        )
+        draft_edited = (body.get("draft_edited") is True) or text_edited or loc_edited
+
+        raw_summary = str(body.get("ai_summary") or "").strip()
+        if draft_edited and (text_edited or loc_edited or not raw_summary):
+            summary_src = normalized
+            area_bits = [p for p in (locality, taluka) if p and p.lower() not in summary_src.lower()]
+            if area_bits:
+                summary_src = f"{summary_src} ({', '.join(area_bits)})"
+            ai_summary = scrub_pii(summary_src)[:300]
+        else:
+            ai_summary = scrub_pii(raw_summary or normalized)[:300]
+
         try:
             out = _process_confirmed(
                 raw_text=raw_text,
                 normalized_english=normalized,
                 language=str(body.get("language") or "unknown").strip()[:24],
-                taluka=str(body.get("broad_location_taluka") or "").strip()[:80],
-                locality=str(body.get("broad_location_locality") or "").strip()[:80],
-                ai_summary=scrub_pii(str(body.get("ai_summary") or normalized).strip())[:300],
+                taluka=taluka,
+                locality=locality,
+                ai_summary=ai_summary,
                 intake_model=str(body.get("intake_model") or "direct-skip").strip()[:80],
                 intake_ms=safe_intake_ms,
                 intake_channel="WEB_UI",
+                draft_edited=draft_edited,
             )
             return jsonify(serialize_citizen_submission(out)), 201
         except Exception as exc:

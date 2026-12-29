@@ -511,7 +511,12 @@
     }
 
     function applyIntakeDraft(data) {
-      currentDraft = data;
+      currentDraft = {
+        ...data,
+        _orig_norm: (data.normalized_english || '').trim(),
+        _orig_taluka: (data.broad_location_taluka || '').trim(),
+        _orig_locality: (data.broad_location_locality || '').trim(),
+      };
       document.getElementById('editNorm').value = data.normalized_english;
       document.getElementById('editTaluka').value = data.broad_location_taluka || '';
       document.getElementById('editLocality').value = data.broad_location_locality || '';
@@ -586,13 +591,31 @@
       document.getElementById('btnSubmit').disabled = true;
       const stopTick = startTicker('liveTimer');
       try {
+        const editedNorm = document.getElementById('editNorm').value.trim();
+        const editedTaluka = document.getElementById('editTaluka').value.trim();
+        const editedLocality = document.getElementById('editLocality').value.trim();
+        const origNorm = currentDraft._orig_norm ?? (currentDraft.normalized_english || '').trim();
+        const origTaluka = currentDraft._orig_taluka ?? (currentDraft.broad_location_taluka || '').trim();
+        const origLocality = currentDraft._orig_locality ?? (currentDraft.broad_location_locality || '').trim();
+        const textChanged = editedNorm !== origNorm;
+        const locChanged = editedTaluka !== origTaluka || editedLocality !== origLocality;
+        const draftEdited = textChanged || locChanged;
+        let aiSummary = currentDraft.ai_summary;
+        if (draftEdited) {
+          const areaBits = [editedLocality, editedTaluka].filter(p => p && !editedNorm.toLowerCase().includes(p.toLowerCase()));
+          aiSummary = areaBits.length ? `${editedNorm} (${areaBits.join(', ')})` : editedNorm;
+        }
         const payload = {
           raw_text: currentDraft.raw_text,
-          normalized_english: document.getElementById('editNorm').value.trim(),
+          normalized_english: editedNorm,
+          original_normalized_english: origNorm,
           language: currentDraft.language,
-          broad_location_taluka: document.getElementById('editTaluka').value.trim(),
-          broad_location_locality: document.getElementById('editLocality').value.trim(),
-          ai_summary: currentDraft.ai_summary,
+          broad_location_taluka: editedTaluka,
+          original_broad_location_taluka: origTaluka,
+          broad_location_locality: editedLocality,
+          original_broad_location_locality: origLocality,
+          draft_edited: draftEdited,
+          ai_summary: aiSummary,
           intake_model: currentDraft.model,
           intake_ms: currentDraft.latency_ms,
         };

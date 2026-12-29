@@ -2861,3 +2861,38 @@ def test_d01_sensitive_signal_holds_unprotected_prediction_without_dispatch(tmp_
     assert any(a["action"] == "ROUTE_PROTECTED_TRIAGE" and routine["category_id"] in a["reasoning"] for a in off["audit_logs"])
     wos = [w for w in client.get("/api/console/work-orders", headers=officer).get_json()["items"] if w["grievance_id"] == gid]
     assert wos == []
+
+
+def test_d08_corrected_draft_drives_classifier_and_preserves_safety(tmp_path: Path) -> None:
+    settings = _test_settings(tmp_path)
+    seed_db = GrievanceDB(settings.db_path)
+    seed_db.seed_from_csvs(settings.csv_dir)
+    routine = _pick_category_row(seed_db.get_categories(), "C009", sensitive=False)
+    seed_db.close()
+    seen: list[str] = []
+
+    class _SpyEngine:
+        MODEL_NAME = "stub-d08"
+
+        def evaluate(self, text: str) -> DecisionResult:
+            seen.append(text)
+            return _decision(category_id=routine["category_id"], confidence=0.92, urgency="LOW", scope="INDIVIDUAL")
+
+    app = create_app(settings=settings, decision_engine_override=_SpyEngine())
+    client = app.test_client()
+    r = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "Streetlight is off in Loha",
+            "normalized_english": "Water pipeline leaking in Loha",
+            "original_normalized_english": "Streetlight is off in Loha",
+            "broad_location_taluka": "Loha",
+            "broad_location_locality": "Market",
+            "draft_edited": True,
+            "ai_summary": "Streetlight is off in Loha",
+        },
+    )
+    assert r.status_code == 201
+    assert "Water pipeline leaking" in seen[0]
+    assert "Streetlight" not in seen[0]
+    assert "Water pipeline leaking" in r.get_json()["ai_summary"]
