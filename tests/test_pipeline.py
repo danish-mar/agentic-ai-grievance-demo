@@ -1832,3 +1832,256 @@ def test_c03_embedding_model_isolation_composite_pk_and_no_jaccard_mixing(tmp_pa
         pg_db.close()
 
 
+def test_c04_bucket_b_excludes_resolved_taluka_isolation_and_high_volume(tmp_path: Path) -> None:
+    """C0.4: Bucket-B excludes Resolved & Closed tickets, re-includes reopened tickets, prevents
+    cross-taluka locality collisions, handles >50 high-volume open tickets without truncation,
+    preserves independent citizen IDs + SUGGESTED group approval, and surfaces skipped missing
+    fallback embeddings honestly across SQLite/PG-style SQL and Qdrant."""
+    from demo_zero.db import is_same_area
+
+    # 1. Geographic area helper prevents same-locality-different-taluka collision
+    assert is_same_area("Bhokar", "Station Road", "Degloor", "Station Road") is False
+    assert is_same_area("Bhokar", "Station Road", "", "Station Road") is False
+    assert is_same_area("Bhokar", "Station Road", "Bhokar", "Station Road") is True
+    assert is_same_area("Bhokar", "Station Road", "Bhokar", "Station Road Market") is True
+    assert is_same_area("", "Hostel A", "", "Hostel A") is True
+    assert is_same_area("Nanded", "", "Nanded", "") is True
+    assert is_same_area("Nanded", "Vazirabad", "Nanded", "") is False
+
+    s = _test_settings(tmp_path)
+    db = GrievanceDB(s.db_path)
+    try:
+        db.seed_from_csvs(s.csv_dir)
+        cat = _pick_category_row(db.get_categories(), "C008", sensitive=False, auto_resolution_allowed=True)
+        dept = db.get_department(cat["responsible_department_id"])
+        assert dept is not None
+        complaint = "Water pipeline burst near Station Road."
+
+        def _insert_ticket(
+            gid: str,
+            text: str,
+            *,
+            status: str = "In Progress",
+            taluka: str = "Bhokar",
+            locality: str = "Station Road",
+            submitted_at: str = "2026-12-26T10:00:00+00:00",
+        ) -> str:
+            saved = db.save_ticket_bundle(
+                grievance_id=gid,
+                raw_text=text,
+                normalized_text=text,
+                masked_text=text,
+                language="en",
+                intake_channel="TEST",
+                category=cat,
+                department=dept,
+                taluka=taluka,
+                locality=locality,
+                decision="HUMAN_REVIEW",
+                priority="HIGH",
+                urgency="HIGH",
+                affected_scope="STREET_OR_BUILDING",
+                sentiment="URGENT",
+                confidence=0.92,
+                ai_summary=text,
+                policy_reasons=["TEST"],
+                precedent_ids=[],
+                duplicate_match=None,
+                sla_risk_tier="LOW",
+                sla_risk_reason="test",
+                sla_alert=False,
+                resolution_text="Temporary clamp applied" if status in {"Resolved", "Closed"} else None,
+                audit_reasoning="test",
+                total_latency_ms=8.0,
+            )
+            db.conn.execute(
+                "UPDATE grievances SET status = ?, submission_date = ?, submitted_at = ? WHERE grievance_id = ?",
+                (status, submitted_at[:10], submitted_at, gid),
+            )
+            db.conn.commit()
+            return saved["access_token"]
+
+        # 2. Resolved & Closed tickets are excluded; reopened ticket re-enters active duplicate search
+        tok_res = _insert_ticket("GRV-RES-1", complaint, status="Resolved")
+        _insert_ticket("GRV-CLS-1", complaint, status="Closed")
+        assert (
+            db.find_duplicate_candidate(
+                complaint,
+                cat["category_id"],
+                "Bhokar",
+                "Station Road",
+                window_days=7,
+                reference_date="2026-12-29T10:00:00+00:00",
+            )
+            is None
+        )
+        reopened = db.dispute_grievance("GRV-RES-1", reason="Leaking again")
+        assert reopened is not None and reopened["status"] == "In Progress"
+        hit_reopened = db.find_duplicate_candidate(
+            complaint,
+            cat["category_id"],
+            "Bhokar",
+            "Station Road",
+            window_days=7,
+            reference_date="2026-12-29T10:00:00+00:00",
+        )
+        assert hit_reopened is not None and hit_reopened["grievance_id"] == "GRV-RES-1"
+        assert hit_reopened["match_scope"] == "SAME_AREA"
+
+        # 3. Same locality name in a DIFFERENT taluka is never tagged SAME_AREA
+        hit_diff_taluka = db.find_duplicate_candidate(
+            complaint,
+            cat["category_id"],
+            "Degloor",
+            "Station Road",
+            window_days=7,
+            reference_date="2026-12-29T10:00:00+00:00",
+        )
+        if hit_diff_taluka is not None:
+            assert hit_diff_taluka["match_scope"] == "CROSS_AREA"
+
+        # 4. High-volume (>50 open tickets newer than the genuine duplicate inside window)
+        #    Insert 60 newer unrelated complaints with distinct vocabulary; GRV-RES-1 is oldest (#61).
+        for i in range(60):
+            _insert_ticket(
+                f"GRV-VOL-{i:03d}",
+                f"Unrelated meter billing query alpha{i} beta{i} gamma{i} delta{i} epsilon{i}",
+                status="In Progress",
+                taluka="Kinwat",
+                locality=f"Zone {i}",
+                submitted_at=f"2026-12-28T{(i % 24):02d}:{(i % 60):02d}:00+00:00",
+            )
+        hit_hv = db.find_duplicate_candidate(
+            complaint,
+            cat["category_id"],
+            "Bhokar",
+            "Station Road",
+            window_days=7,
+            reference_date="2026-12-29T10:00:00+00:00",
+        )
+        assert hit_hv is not None and hit_hv["grievance_id"] == "GRV-RES-1"
+        assert db.last_duplicate_stats["eligible_count"] == 61
+        assert db.last_duplicate_stats["scored_count"] == 61
+
+        # 5. Grouping keeps independent citizen ID, independent access_token, and SUGGESTED status
+        class _StubCat:
+            MODEL_NAME = "stub"
+
+            def evaluate(self, _text: str) -> DecisionResult:
+                return _decision(category_id=cat["category_id"], confidence=0.95)
+
+        out_dup = process_confirmed_grievance(
+            db=db,
+            decision_engine=_StubCat(),
+            settings=replace(s, enable_dup_time_window=False),
+            raw_text=complaint,
+            normalized_english=complaint,
+            language="en",
+            taluka="Bhokar",
+            locality="Station Road",
+            ai_summary="Pipeline burst",
+            intake_model="direct",
+            intake_ms=0.0,
+            intake_channel="TEST",
+        )
+        assert out_dup["duplicate"] is not None
+        assert out_dup["saved"]["grievance_id"] != "GRV-RES-1"
+        assert out_dup["saved"]["access_token"] != tok_res
+        grp = db.conn.execute(
+            "SELECT status FROM incident_groups WHERE group_id = ?",
+            (out_dup["saved"]["group_id"],),
+        ).fetchone()
+        assert grp is not None and grp["status"] == "SUGGESTED"
+
+        # 6. Missing fallback embedding surfaces honestly in last_duplicate_stats & audit_logs
+        db.conn.execute(
+            "DELETE FROM grievance_embeddings WHERE grievance_id = 'GRV-VOL-000' AND model = ?",
+            (db.embedder.model_name,),
+        )
+        db.conn.commit()
+        db.ensure_embeddings = lambda: 0  # type: ignore[method-assign]
+        db.find_duplicate_candidate(
+            complaint,
+            cat["category_id"],
+            "Bhokar",
+            "Station Road",
+            window_days=None,
+            reference_date="2026-12-29T10:00:00+00:00",
+        )
+        assert db.last_duplicate_stats["skipped_missing_embedding"] == 1
+        out_partial = process_confirmed_grievance(
+            db=db,
+            decision_engine=_StubCat(),
+            settings=replace(s, enable_dup_time_window=False),
+            raw_text=complaint,
+            normalized_english=complaint,
+            language="en",
+            taluka="Bhokar",
+            locality="Station Road",
+            ai_summary="Pipeline burst partial",
+            intake_model="direct",
+            intake_ms=0.0,
+            intake_channel="TEST",
+        )
+        audit_row = db.conn.execute(
+            "SELECT reasoning FROM audit_logs WHERE grievance_id = ? ORDER BY log_id DESC LIMIT 1",
+            (out_partial["saved"]["grievance_id"],),
+        ).fetchone()
+        assert audit_row is not None and "DupScanPartial(" in audit_row["reasoning"]
+    finally:
+        db.close()
+
+    # 7. Qdrant high-volume search requests ALL eligible IDs (no LIMIT 50) & falls back cleanly on error
+    seen_qdrant_top_k: list[int] = []
+
+    class _HVQdrant:
+        def upsert_points(self, *, model: str, items):
+            return len(items)
+
+        def search(self, *, query_vec, model: str, top_k: int = 10, category_id=None, grievance_ids=None):
+            seen_qdrant_top_k.append(top_k)
+            assert grievance_ids is not None and len(grievance_ids) == 61
+            return [{"grievance_id": "GRV-Q-OLD", "score": 0.94, "payload": {"model": model}}]
+
+    qdb = GrievanceDB(tmp_path / "qhv.db", vector_store=_HVQdrant())
+    try:
+        qdb.seed_from_csvs(s.csv_dir)
+        qcat = _pick_category_row(qdb.get_categories(), "C008", sensitive=False, auto_resolution_allowed=True)
+        qdept = qdb.get_department(qcat["responsible_department_id"])
+        assert qdept is not None
+        rows_to_add = [
+            (
+                "GRV-Q-OLD" if i == 0 else f"GRV-Q-{i:03d}",
+                f"text {i}", f"text {i}", f"text {i}", "en", "TEST",
+                qcat["category_id"], qdept["department_id"], "Bhokar", "Station Road",
+                "In Progress", "HUMAN_REVIEW", "MEDIUM", 3, 0, 0,
+                "2026-12-26", f"2026-12-26T00:{(i % 60):02d}:00+00:00", "LIVE_DEMO",
+            )
+            for i in range(61)
+        ]
+        qdb.conn.executemany(
+            """
+            INSERT INTO grievances (
+                grievance_id, raw_text, normalized_text, masked_text, language, intake_channel,
+                category_id, department_id, broad_location_taluka, broad_location_locality,
+                status, review_queue, priority, sla_days, sensitive, identity_hiding,
+                submission_date, submitted_at, data_origin
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows_to_add,
+        )
+        qdb.conn.commit()
+        qhit = qdb.find_duplicate_candidate(
+            "text 0",
+            qcat["category_id"],
+            "Bhokar",
+            "Station Road",
+            window_days=7,
+            reference_date="2026-12-29T10:00:00+00:00",
+        )
+        assert qhit is not None and qhit["grievance_id"] == "GRV-Q-OLD"
+        assert seen_qdrant_top_k == [61]
+    finally:
+        qdb.close()
+
+

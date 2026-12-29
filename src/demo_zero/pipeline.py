@@ -131,6 +131,14 @@ def process_confirmed_grievance(
                 parts.append("Please confirm once resolved or dispute to reopen.")
                 resolution_text = " ".join(parts)
 
+        dup_stats = dict(getattr(db, "last_duplicate_stats", {}) or {})
+        dup_warn = ""
+        if dup_stats.get("skipped_missing_embedding", 0) > 0:
+            dup_warn = (
+                f"; DupScanPartial(skipped={dup_stats['skipped_missing_embedding']}"
+                f"/{dup_stats.get('eligible_count', 0)}, model={dup_stats.get('query_model')})"
+            )
+
         total_ai_ms = intake_ms + dec.latency_ms + post_ms
 
         t_db0 = time.perf_counter()
@@ -162,7 +170,7 @@ def process_confirmed_grievance(
             audit_reasoning=(
                 f"Decision={decision_label}; Category={category['category_id']} ({dec.confidence:.2f}); "
                 f"Top2={[f'{c.category_id}:{c.prob:.2f}' for c in dec.top2_candidates]}; "
-                f"Precedents={[p['grievance_id'] for p in precedents]}; Reasons={reasons}"
+                f"Precedents={[p['grievance_id'] for p in precedents]}; Reasons={reasons}{dup_warn}"
             ),
             total_latency_ms=total_ai_ms,
             model_name=dec.model,

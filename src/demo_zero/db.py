@@ -65,6 +65,49 @@ def normalize_utc_iso(value: str | None) -> str | None:
     return dt.isoformat(timespec="seconds") if dt is not None else None
 
 
+_NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9\s]+")
+
+
+def normalize_area(text: str | None) -> str:
+    """Normalize a locality or taluka label for conservative area comparison."""
+    if not text:
+        return ""
+    return " ".join(_NON_ALNUM_SPACE_RE.sub(" ", str(text).lower()).split())
+
+
+def is_same_area(
+    taluka_a: str | None,
+    locality_a: str | None,
+    taluka_b: str | None,
+    locality_b: str | None,
+) -> bool:
+    """Return True only when two grievances refer to the same area without cross-taluka collision."""
+    ta = normalize_area(taluka_a)
+    tb = normalize_area(taluka_b)
+    la = normalize_area(locality_a)
+    lb = normalize_area(locality_b)
+
+    # Explicit taluka mismatch or one-sided missing taluka must never be treated as SAME_AREA.
+    if ta and tb and ta != tb:
+        return False
+    if bool(ta) != bool(tb):
+        return False
+
+    if la and lb:
+        if la == lb:
+            return True
+        toks_a = set(la.split())
+        toks_b = set(lb.split())
+        smaller, larger = (toks_a, toks_b) if len(toks_a) <= len(toks_b) else (toks_b, toks_a)
+        return len(smaller) >= 2 and smaller.issubset(larger)
+
+    if not la and not lb:
+        return bool(ta and tb and ta == tb)
+
+    # One side gives a specific locality and the other only gives a broader taluka.
+    return False
+
+
 @dataclass
 class SLAStats:
     tier: str          # CATEGORY | DEPARTMENT | CATEGORY_SMALL_N | DEFAULT
@@ -196,6 +239,7 @@ class GrievanceDB:
         self.database_url = database_url.strip()
         self.embedder = embedder or EmbeddingProvider(model="local")
         self.vector_store = vector_store
+        self.last_duplicate_stats: dict[str, Any] = {}
         if is_postgres_url(self.database_url):
             self.backend = "postgres"
             self.conn: Any = _PostgresConnAdapter(self.database_url, conn=_pg_conn)
@@ -947,7 +991,12 @@ class GrievanceDB:
         window_days: int | None = 7,
         reference_date: str | None = None,
     ) -> dict[str, Any] | None:
-        """Bucket-B dense vector lookup over live/recent open complaints within an explicit time window."""
+        """Bucket-B dense vector lookup over active open live complaints within an explicit UTC window.
+
+        Applies all eligibility filters (origin, active status excluding Resolved/Closed, category,
+        and rolling UTC window) before scoring all eligible candidates so high-volume queues cannot
+        hide genuine duplicates behind an arbitrary LIMIT.
+        """
         if window_days is not None and window_days < 1:
             raise ValueError(f"window_days must be >= 1 or None, got {window_days!r}")
         if reference_date is not None and reference_date.strip():
@@ -960,51 +1009,49 @@ class GrievanceDB:
         self.ensure_embeddings()
         q_vec, q_model = self.embedder.embed_one_with_model(query_text)
         is_dense_query = q_model != self.embedder.local_model_name
+        ts_expr = "COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date)"
         if window_days is not None:
             rows = self.conn.execute(
-                """
+                f"""
                 SELECT g.grievance_id, g.raw_text, g.normalized_text, g.category_id, g.broad_location_taluka,
                        g.broad_location_locality, g.incident_group_id, g.submission_date, g.submitted_at, e.vector_blob,
-                       (julianday(?) - julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date))) AS age_days
+                       (julianday(?) - julianday({ts_expr})) AS age_days
                 FROM grievances g
                 LEFT JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
                 WHERE g.data_origin = 'LIVE_DEMO'
-                  AND g.status != 'Closed'
+                  AND g.status NOT IN ('Resolved', 'Closed')
                   AND g.category_id = ?
-                  AND COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date) IS NOT NULL
-                  AND TRIM(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date)) != ''
-                  AND julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date)) IS NOT NULL
-                  AND (julianday(?) - julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date))) >= 0
-                  AND (julianday(?) - julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date))) <= ?
-                ORDER BY COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date) DESC
-                LIMIT 50
+                  AND {ts_expr} IS NOT NULL
+                  AND TRIM({ts_expr}) != ''
+                  AND julianday({ts_expr}) IS NOT NULL
+                  AND (julianday(?) - julianday({ts_expr})) >= 0
+                  AND (julianday(?) - julianday({ts_expr})) <= ?
+                ORDER BY {ts_expr} DESC
                 """,
                 (ref_str, q_model, category_id, ref_str, ref_str, float(window_days)),
             ).fetchall()
         else:
             rows = self.conn.execute(
-                """
+                f"""
                 SELECT g.grievance_id, g.raw_text, g.normalized_text, g.category_id, g.broad_location_taluka,
                        g.broad_location_locality, g.incident_group_id, g.submission_date, g.submitted_at, e.vector_blob,
                        CASE
-                         WHEN COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date) IS NOT NULL
-                          AND julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date)) IS NOT NULL
-                         THEN (julianday(?) - julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date)))
+                         WHEN {ts_expr} IS NOT NULL AND julianday({ts_expr}) IS NOT NULL
+                         THEN (julianday(?) - julianday({ts_expr}))
                          ELSE NULL
                        END AS age_days
                 FROM grievances g
                 LEFT JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
                 WHERE g.data_origin = 'LIVE_DEMO'
-                  AND g.status != 'Closed'
+                  AND g.status NOT IN ('Resolved', 'Closed')
                   AND g.category_id = ?
-                ORDER BY COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date) DESC
-                LIMIT 50
+                ORDER BY {ts_expr} DESC
                 """,
                 (ref_str, q_model, category_id),
             ).fetchall()
 
-        area_q = (locality or taluka).strip().lower()
         qdrant_scores: dict[str, float] = {}
+        qdrant_failed = False
         if self.vector_store is not None and rows:
             try:
                 hits = self.vector_store.search(
@@ -1021,15 +1068,20 @@ class GrievanceDB:
                 }
             except Exception:
                 qdrant_scores = {}
+                qdrant_failed = True
 
         best: dict[str, Any] | None = None
         best_sim = -1.0
+        scored_count = 0
+        skipped_missing_embedding = 0
         for row in rows:
             d = dict(row)
             blob = d.pop("vector_blob", None)
-            area_r = (d["broad_location_locality"] or d["broad_location_taluka"] or "").strip().lower()
-            same_area = bool(
-                area_q and area_r and (area_q == area_r or area_q in area_r or area_r in area_q)
+            same_area = is_same_area(
+                taluka,
+                locality,
+                d.get("broad_location_taluka"),
+                d.get("broad_location_locality"),
             )
             gid = str(d["grievance_id"])
             if gid in qdrant_scores:
@@ -1038,7 +1090,9 @@ class GrievanceDB:
                 sim = cosine_similarity(q_vec, unpack_vector(blob))
             else:
                 # Never mix Jaccard token overlap against cosine similarity thresholds.
+                skipped_missing_embedding += 1
                 continue
+            scored_count += 1
             if same_area:
                 effective_cutoff = sim_cutoff if is_dense_query else 0.45
             else:
@@ -1052,6 +1106,15 @@ class GrievanceDB:
                 d["age_days"] = round(max(0.0, float(raw_age)), 3) if raw_age is not None else None
                 best = d
                 best_sim = sim
+
+        self.last_duplicate_stats = {
+            "query_model": q_model,
+            "window_days": window_days,
+            "eligible_count": len(rows),
+            "scored_count": scored_count,
+            "skipped_missing_embedding": skipped_missing_embedding,
+            "qdrant_failed": qdrant_failed,
+        }
         return best
 
     def _snapshot_ref_date(self) -> str:
