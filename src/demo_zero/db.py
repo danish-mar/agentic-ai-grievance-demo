@@ -2609,27 +2609,31 @@ class GrievanceDB:
         linked = self.conn.execute(
             "SELECT grievance_id FROM grievances WHERE incident_group_id = ?", (group_id,)
         ).fetchall()
-        self.conn.execute(
-            "UPDATE incident_groups SET status = ? WHERE group_id = ?",
-            (status, group_id),
-        )
-        if status == "SPLIT":
-            self.conn.execute("UPDATE grievances SET incident_group_id = NULL WHERE incident_group_id = ?", (group_id,))
-        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        if linked:
+        try:
             self.conn.execute(
-                """
-                INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
-                VALUES (?, 'HUMAN_OFFICER', NULL, NULL, ?, 'Duplicate Group Review', ?, ?)
-                """,
-                (
-                    linked[0]["grievance_id"],
-                    f"GROUP_{status}",
-                    f"[officer={officer_id}] Set group {group_id} to {status} ({len(linked)} linked ticket(s)).",
-                    now_iso,
-                ),
+                "UPDATE incident_groups SET status = ? WHERE group_id = ?",
+                (status, group_id),
             )
-        self.conn.commit()
+            if status == "SPLIT":
+                self.conn.execute("UPDATE grievances SET incident_group_id = NULL WHERE incident_group_id = ?", (group_id,))
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            if linked:
+                self.conn.execute(
+                    """
+                    INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
+                    VALUES (?, 'HUMAN_OFFICER', NULL, NULL, ?, 'Duplicate Group Review', ?, ?)
+                    """,
+                    (
+                        linked[0]["grievance_id"],
+                        f"GROUP_{status}",
+                        f"[officer={officer_id}] Set group {group_id} to {status} ({len(linked)} linked ticket(s)).",
+                        now_iso,
+                    ),
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return {"group_id": group_id, "status": status, "officer_id": officer_id}
 
     def get_console_summary(self, *, data_origin: str = "") -> dict[str, Any]:
