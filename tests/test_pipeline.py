@@ -2727,6 +2727,42 @@ def test_d09_assign_button_has_its_own_row() -> None:
     assert "min-w-[200px]" not in actions
 
 
+def test_d06_gemini_calls_have_a_deadline_and_retry_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from demo_zero import intake
+
+    # Gemini answers 400 to deadlines under 10 s, so a shorter value would break every request.
+    assert 10_000 <= intake.TEXT_TIMEOUT_MS <= 15_000
+    assert 10_000 <= intake.VOICE_TIMEOUT_MS <= 60_000
+    client = intake.make_gemini_client("dummy", intake.TEXT_TIMEOUT_MS)
+    assert client._api_client._http_options.timeout == intake.TEXT_TIMEOUT_MS
+
+    monkeypatch.setattr(intake.time, "sleep", lambda _s: None)
+
+    class ApiError(Exception):
+        def __init__(self, code: int) -> None:
+            self.code = code
+
+    def run(*outcomes):
+        calls = list(outcomes)
+
+        def call():
+            item = calls.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        return intake._with_retry(call)
+
+    assert run(httpx.ReadTimeout("slow"), "ok") == "ok"
+    assert run(ApiError(429), "ok") == "ok"
+    with pytest.raises(ApiError):
+        run(ApiError(400), "must not be reached")
+    with pytest.raises(ApiError):
+        run(ApiError(503), ApiError(503), "must not be reached")
+
+
 def test_d03_manual_triage_core_contract(tmp_path: Path) -> None:
     class _OutageEngine:
         MODEL_NAME = "stub-outage"

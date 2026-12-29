@@ -482,10 +482,11 @@
       }
     }
 
-    async function runIntake() {
+    async function runIntake(skipTranslation = false) {
       const text = document.getElementById('complaintInput').value.trim();
       if (!text) return;
-      const useIntake = document.getElementById('useIntake').checked;
+      const useIntake = !skipTranslation && document.getElementById('useIntake').checked;
+      let offerOriginal = false;
       document.getElementById('btnParse').disabled = true;
       const stopTick = startTicker('liveTimer');
       try {
@@ -495,13 +496,17 @@
           body: JSON.stringify({ text, use_intake: useIntake }),
         });
         const data = await res.json();
+        offerOriginal = useIntake && res.status === 502;
         if (!res.ok) throw new Error(data.error || 'Intake failed');
         applyIntakeDraft(data);
       } catch (err) {
-        alert(err.message);
+        if (!offerOriginal) alert(err.message);
       } finally {
         stopTick();
         document.getElementById('btnParse').disabled = false;
+      }
+      if (offerOriginal && confirm('Translation is not available right now. Continue with your original text?')) {
+        await runIntake(true);
       }
     }
 

@@ -101,7 +101,7 @@ class EmbeddingProvider:
             try:
                 from google import genai
 
-                self._client = genai.Client(api_key=self.gemini_api_key)
+                self._client = genai.Client(api_key=self.gemini_api_key, http_options={"timeout": 15_000})
                 self.model_name = f"gemini:{self.requested_model}:{self.dim}"
                 self._backend = "gemini"
             except Exception as exc:
