@@ -150,12 +150,12 @@ class TraceRecorder:
         locality: str,
         decision_model: str,
         decision_ms: float,
-        category_id: str,
-        confidence: float,
+        category_id: str | None,
+        confidence: float | None,
         top2: list[dict[str, Any]],
-        urgency: str,
-        sentiment: str,
-        affected_scope: str,
+        urgency: str | None,
+        sentiment: str | None,
+        affected_scope: str | None,
         precedents: list[dict[str, Any]],
         embedding_backend: str,
         duplicate_match: dict[str, Any] | None,
@@ -163,8 +163,8 @@ class TraceRecorder:
         sla_alert: bool,
         decision_label: str,
         policy_reasons: list[str],
-        work_order_id: str,
-        mock_webhook_id: str,
+        work_order_id: str | None,
+        mock_webhook_id: str | None,
         identity_hiding: bool,
         input_tokens: int = 0,
         output_tokens: int = 0,
@@ -195,7 +195,7 @@ class TraceRecorder:
             {
                 "decision": decision_label,
                 "category_id": category_id,
-                "confidence": round(confidence, 4),
+                "confidence": round(confidence, 4) if confidence is not None else None,
                 "sla_risk_tier": sla_risk_tier,
                 "sla_alert": sla_alert,
                 "work_order_id": work_order_id,
@@ -203,11 +203,12 @@ class TraceRecorder:
             }
         )
         safe_summary = scrub_pii(intake_output_summary) if intake_output_summary else ""
+        cat_tag = category_id or "UNCLASSIFIED"
         tags = [
             f"lang:{language}",
             f"channel:{intake_channel}",
             f"decision:{decision_label}",
-            f"category:{category_id}",
+            f"category:{cat_tag}",
         ]
 
         try:
@@ -292,7 +293,7 @@ class TraceRecorder:
                         input={"text": masked_text, "taluka": taluka, "locality": locality},
                         output={
                             "category_id": category_id,
-                            "confidence": round(confidence, 4),
+                            "confidence": round(confidence, 4) if confidence is not None else None,
                             "top2": top2,
                             "urgency": urgency,
                             "sentiment": sentiment,
@@ -382,7 +383,7 @@ class TraceRecorder:
                         level="WARNING" if decision_label == "HUMAN_REVIEW" else "DEFAULT",
                         input={
                             "category_id": category_id,
-                            "confidence": round(confidence, 4),
+                            "confidence": round(confidence, 4) if confidence is not None else None,
                             "pii_detected": pii_detected,
                             "identity_hiding": identity_hiding,
                             "top2": top2,

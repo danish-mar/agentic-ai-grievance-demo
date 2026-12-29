@@ -2723,3 +2723,61 @@ def test_d09_assign_button_has_its_own_row() -> None:
     assert "min-w-0" in actions, "the department list must be able to shrink"
     assert 'id="drAssignBtn"' in actions and "shrink-0" in actions
     assert "min-w-[200px]" not in actions
+
+
+def test_d03_manual_triage_core_contract(tmp_path: Path) -> None:
+    class _OutageEngine:
+        MODEL_NAME = "stub-outage"
+
+        def evaluate(self, _text: str) -> DecisionResult:
+            raise TimeoutError("simulated timeout")
+
+    settings = _test_settings(tmp_path)
+    app = create_app(settings=settings, decision_engine_override=_OutageEngine())
+    client = app.test_client()
+    officer = {"X-Officer-Token": "test-officer-secret"}
+
+    resp = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "Streetlight out near town square.",
+            "normalized_english": "Streetlight out near town square.",
+            "language": "en",
+            "broad_location_taluka": "TestTaluka",
+            "broad_location_locality": "Town Square",
+            "ai_summary": "Streetlight out.",
+            "intake_model": "stub",
+            "intake_ms": 2.0,
+        },
+    )
+    assert resp.status_code == 201
+    created = resp.get_json()
+    gid = created["grievance_id"]
+    assert created["status"] == "In Progress"
+    assert created["decision"] == "HUMAN_REVIEW"
+    assert created["category"] is None
+    assert created["department"] is None
+    assert created["due_date"] is None
+    assert created["resolution_text"] is None
+
+    wos = [w for w in client.get("/api/console/work-orders", headers=officer).get_json()["items"] if w["grievance_id"] == gid]
+    assert wos == []
+
+    cats = client.get("/api/categories").get_json()["items"]
+    cat = cats[0]
+    assert client.patch(f"/api/grievances/{gid}/assign", headers=officer, json={"department_id": cat["responsible_department_id"]}).status_code == 400
+    done = client.patch(
+        f"/api/grievances/{gid}/assign",
+        headers=officer,
+        json={"category_id": cat["category_id"], "department_id": cat["responsible_department_id"]},
+    )
+    assert done.status_code == 200
+    assert done.get_json()["category_id"] == cat["category_id"]
+    assert done.get_json()["sla_days"] == int(cat["sla_days"])
+    assert client.patch(
+        f"/api/grievances/{gid}/assign",
+        headers=officer,
+        json={"category_id": cat["category_id"], "department_id": cat["responsible_department_id"]},
+    ).status_code == 409
+    wos_after = [w for w in client.get("/api/console/work-orders", headers=officer).get_json()["items"] if w["grievance_id"] == gid]
+    assert len(wos_after) == 1

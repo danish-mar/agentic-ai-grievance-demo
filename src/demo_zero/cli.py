@@ -126,7 +126,7 @@ def render_result(res: dict[str, Any]) -> None:
     t = res["timings"]
 
     color = "green" if res["decision_label"] == "AUTO_RESOLVED" else "red"
-    top2_str = ", ".join(f"{c.category_id} ({c.prob:.2f})" for c in dec.top2_candidates)
+    top2_str = ", ".join(f"{c.category_id} ({c.prob:.2f})" for c in dec.top2_candidates) if dec is not None else "N/A (manual triage)"
     prec_str = ", ".join(
         f"{p['grievance_id']} (sim={p['similarity']:.2f})" for p in res["precedents"]
     )
@@ -140,19 +140,26 @@ def render_result(res: dict[str, Any]) -> None:
     out.add_row("[bold]Ticket ID:[/]", f"{saved['grievance_id']}  |  Status: [bold {color}]{saved['status']} ({res['decision_label']})[/]")
     if saved.get("access_token"):
         out.add_row("[bold]Access Token:[/]", saved["access_token"])
-    out.add_row("[bold]Category -> Dept:[/]", f"{cat['category_id']} ({cat['subcategory']}) -> {dept['department_id']} ({dept['department_name']})")
+    if cat is not None and dept is not None:
+        out.add_row("[bold]Category -> Dept:[/]", f"{cat['category_id']} ({cat['subcategory']}) -> {dept['department_id']} ({dept['department_name']})")
+    else:
+        out.add_row("[bold]Category -> Dept:[/]", "Pending manual officer classification")
     out.add_row("[bold]Top-2 Probs:[/]", top2_str)
-    out.add_row("[bold]Signals:[/]", f"Priority={res['priority']} | Urgency={dec.urgency} | Sentiment={dec.sentiment} | Scope={dec.affected_scope}")
-    out.add_row("[bold]Flags:[/]", f"sensitive={bool(cat['sensitive'])} | identity_hiding={bool(cat['identity_hiding'])} | pii_detected={dec.contains_pii} ({dec.contains_pii_prob:.2f})")
+    if dec is not None:
+        out.add_row("[bold]Signals:[/]", f"Priority={res['priority']} | Urgency={dec.urgency} | Sentiment={dec.sentiment} | Scope={dec.affected_scope}")
+        out.add_row("[bold]Flags:[/]", f"sensitive={bool(cat['sensitive'])} | identity_hiding={bool(cat['identity_hiding'])} | pii_detected={dec.contains_pii} ({dec.contains_pii_prob:.2f})")
+    else:
+        out.add_row("[bold]Signals:[/]", f"Priority={res['priority']} | Manual triage (unclassified)")
     reasons_str = "; ".join(r.rstrip(".") for r in res["reasons"])
     out.add_row("[bold]Policy Gate:[/]", reasons_str)
     out.add_row("[bold]RAG Precedents:[/]", prec_str or "None")
     out.add_row("[bold]Duplicate Match:[/]", dup_str)
     out.add_row("[bold]SLA Risk:[/]", f"{sla.risk_tier} (alert={sla.alert}) — {sla.reason}")
-    out.add_row("[bold]Mock Webhook:[/]", f"{saved['work_order_id']} -> {saved['mock_webhook_id']}")
+    wo_text = f"{saved['work_order_id']} -> {saved['mock_webhook_id']}" if saved.get("work_order_id") else "None (awaiting manual triage)"
+    out.add_row("[bold]Mock Webhook:[/]", wo_text)
     if saved.get("langfuse_trace_url"):
         out.add_row("[bold]Langfuse Trace:[/]", saved["langfuse_trace_url"])
-    if cat["identity_hiding"]:
+    if cat is not None and cat["identity_hiding"]:
         out.add_row("[bold]Masked Text:[/]", res["masked_text"])
     if res["resolution_text"]:
         out.add_row("[bold green]Dispatch Note:[/]", res["resolution_text"])
@@ -164,8 +171,8 @@ def render_result(res: dict[str, Any]) -> None:
     lat.add_column("Model / Engine", style="magenta")
     lat.add_column("Latency (ms)", justify="right", style="bold yellow")
     lat.add_row("1. Complaint Intake", res["intake"].model, f"{t['intake_ms']:.2f}")
-    tok_info = f" ({dec.input_tokens} in tok, 0 out tok)" if dec.input_tokens else " (0 out tok)"
-    lat.add_row("2. System One (Decision 1)", dec.model + tok_info, f"{t['decision1_ms']:.2f}")
+    tok_info = f" ({dec.input_tokens} in tok, 0 out tok)" if (dec is not None and dec.input_tokens) else " (0 out tok)"
+    lat.add_row("2. System One (Decision 1)", (dec.model if dec is not None else t["decision_model"]) + tok_info, f"{t['decision1_ms']:.2f}")
     lat.add_row("3. RAG + Dup + SLA + Policy", "Python + SQLite", f"{t['post_ms']:.2f}")
     lat.add_row("4. Persist + Webhook + Audit", "SQLite", f"{t['db_ms']:.2f}")
     lat.add_row("[bold]Total Pipeline[/]", "End-to-End", f"[bold]{t['total_ms']:.2f}[/]")
