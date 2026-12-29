@@ -2717,3 +2717,9 @@ def test_c07_citizen_officer_serializers_wording_and_trace_privacy(tmp_path: Pat
             assert "GRV-00110" in str(span_map["CaseMemoryRAG"]["output"])
 
 
+def test_d09_assign_button_has_its_own_row() -> None:
+    html = (Path(__file__).parents[1] / "src/demo_zero/templates/console.html").read_text(encoding="utf-8")
+    actions = html.split("document.getElementById('drActions').innerHTML = `", 1)[1].split("`;", 1)[0]
+    assert "min-w-0" in actions, "the department list must be able to shrink"
+    assert 'id="drAssignBtn"' in actions and "shrink-0" in actions
+    assert "min-w-[200px]" not in actions
