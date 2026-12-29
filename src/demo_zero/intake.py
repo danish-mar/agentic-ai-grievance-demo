@@ -4,6 +4,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from openai import OpenAI
 
@@ -11,6 +12,36 @@ from .config import Settings
 from .policy import scrub_pii
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+
+
+# Gemini rejects request deadlines under 10 s, so 10 s is the shortest usable text timeout.
+TEXT_TIMEOUT_MS = 10_000
+VOICE_TIMEOUT_MS = 30_000
+
+
+def make_gemini_client(api_key: str, timeout_ms: int) -> Any:
+    """Create a Gemini client that cannot hang; the SDK default is no timeout at all."""
+    from google import genai
+
+    return genai.Client(api_key=api_key, http_options={"timeout": timeout_ms})
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """True for a timeout, dropped connection, rate limit (429) or server error (5xx)."""
+    import httpx
+
+    code = getattr(exc, "code", None)
+    return isinstance(exc, httpx.TransportError) or code == 429 or (isinstance(code, int) and code >= 500)
+
+
+def _with_retry(call: Any, *, attempts: int = 2, delay_s: float = 1.0) -> Any:
+    for attempt in range(1, attempts + 1):
+        try:
+            return call()
+        except Exception as exc:
+            if attempt == attempts or not _is_retryable(exc):
+                raise
+            time.sleep(delay_s)
 
 
 @dataclass
@@ -43,10 +74,9 @@ def transcribe_audio_bytes(
     """Transcribe multilingual Marathi/Hindi/English voice note audio via Gemini Flash."""
     if not settings.gemini_api_key:
         raise RuntimeError("GEMINI_API_KEY is required for server-side voice note transcription.")
-    from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    client = make_gemini_client(settings.gemini_api_key, VOICE_TIMEOUT_MS)
     candidates = [settings.voice_stt_model, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
     seen: list[str] = []
     prompt = (
@@ -93,9 +123,7 @@ class XKiroIntake:
         self._gemini_client = None
         gemini_key = settings.gemini_api_key or (settings.xkiro_api_key if self._use_native_gemini else "")
         if gemini_key:
-            from google import genai
-
-            self._gemini_client = genai.Client(api_key=gemini_key)
+            self._gemini_client = make_gemini_client(gemini_key, TEXT_TIMEOUT_MS)
 
     def warmup(self) -> None:
         """Pre-warm TLS/HTTP connection pool in background so first intake call avoids cold handshake."""
@@ -129,16 +157,17 @@ class XKiroIntake:
         if use_native:
             from google.genai import types
 
-            resp = self._gemini_client.models.generate_content(
-                model=self.model,
-                contents=[upstream_text],
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    temperature=0.0,
-                    max_output_tokens=96,
-                    response_mime_type="application/json",
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                ),
+            config = types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=0.0,
+                max_output_tokens=96,
+                response_mime_type="application/json",
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
+            )
+            resp = _with_retry(
+                lambda: self._gemini_client.models.generate_content(
+                    model=self.model, contents=[upstream_text], config=config
+                )
             )
             content = (resp.text or "").strip()
         else:
@@ -280,11 +309,10 @@ class XKiroIntake:
                 known_localities=known_localities,
                 sarvam_model=sarvam_stt_model,
             )
-        from google import genai
         from google.genai import types
 
         if self._gemini_client is None:
-            self._gemini_client = genai.Client(api_key=gemini_api_key)
+            self._gemini_client = make_gemini_client(gemini_api_key, TEXT_TIMEOUT_MS)
 
         prompt = (
             f"{SYSTEM_PROMPT} "
@@ -300,6 +328,7 @@ class XKiroIntake:
                 ],
                 config=types.GenerateContentConfig(
                     temperature=0.0,
+                    http_options=types.HttpOptions(timeout=VOICE_TIMEOUT_MS),
                     max_output_tokens=160,
                     response_mime_type="application/json",
                     thinking_config=types.ThinkingConfig(thinking_budget=0),

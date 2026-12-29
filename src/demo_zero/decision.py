@@ -117,7 +117,7 @@ class GeminiDecisionEngine:
     def __init__(self, settings: Settings, categories: list[dict[str, Any]]) -> None:
         self.client = genai.Client(
             api_key=settings.gemini_api_key,
-            http_options={"api_version": "v1beta"},
+            http_options={"api_version": "v1beta", "timeout": 15_000},
         )
         self.categories = categories
         self.cat_map = {c["category_id"]: c for c in categories}
@@ -262,7 +262,7 @@ class LayaDecisionEngine:
             headers=headers,
             method="POST",
         )
-        with self._opener.open(req, timeout=180.0) as resp:
+        with self._opener.open(req, timeout=60.0) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def evaluate(self, complaint_input: str) -> DecisionResult:
