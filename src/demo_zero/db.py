@@ -233,45 +233,122 @@ class _PostgresCursorAdapter:
 
 
 class _PostgresConnAdapter:
-    """Thin psycopg v3 connection adapter presenting sqlite3-compatible execute/executemany/commit."""
+    """Thin psycopg v3 connection adapter with automatic rollback & reconnect recovery (D-05)."""
 
     def __init__(self, database_url: str, conn: Any | None = None) -> None:
         self.database_url = database_url
-        if conn is not None:
-            self._conn = conn
-        else:
-            try:
-                import psycopg
-            except ImportError as exc:
-                raise RuntimeError(
-                    "DATABASE_URL targets PostgreSQL, but 'psycopg' is not installed. "
-                    "Install the optional extra with: uv sync --extra postgres"
-                ) from exc
-            self._conn = psycopg.connect(database_url)
+        self._injected_conn = conn is not None
+        self._conn = conn if conn is not None else self._connect()
+
+    def _connect(self) -> Any:
+        try:
+            import psycopg
+        except ImportError as exc:
+            raise RuntimeError(
+                "DATABASE_URL targets PostgreSQL, but 'psycopg' is not installed. "
+                "Install the optional extra with: uv sync --extra postgres"
+            ) from exc
+        return psycopg.connect(
+            self.database_url,
+            connect_timeout=10,
+            options="-c idle_in_transaction_session_timeout=30000",
+        )
+
+    def _is_connection_error(self, exc: BaseException) -> bool:
+        if getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False):
+            return True
+        name = type(exc).__name__
+        return name in {"OperationalError", "InterfaceError", "AdminShutdown"}
+
+    def _is_in_failed_tx(self) -> bool:
+        info = getattr(self._conn, "info", None)
+        tx_status = getattr(info, "transaction_status", None)
+        # psycopg.pq.TransactionStatus.INERROR == 3
+        return tx_status is not None and int(tx_status) == 3
+
+    def _reconnect(self) -> None:
+        if self._injected_conn:
+            return
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+        self._conn = self._connect()
+
+    def _prepare(self) -> None:
+        if getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False):
+            self._reconnect()
+        elif self._is_in_failed_tx():
+            self.rollback()
+
+    def _handle_error(self, exc: BaseException) -> bool:
+        """Recover connection state after an error. Returns True if caller should retry once."""
+        if self._is_connection_error(exc):
+            if not self._injected_conn:
+                self._reconnect()
+                return True
+            return False
+        self.rollback()
+        return False
 
     def execute(self, sql: str, params: Any = ()) -> _PostgresCursorAdapter:
         translated = _translate_sql_placeholders(sql)
-        cur = self._conn.cursor()
-        cur.execute(translated, tuple(params) if params is not None else ())
-        return _PostgresCursorAdapter(cur)
+        bound = tuple(params) if params is not None else ()
+        self._prepare()
+        for attempt in range(2):
+            try:
+                cur = self._conn.cursor()
+                cur.execute(translated, bound)
+                return _PostgresCursorAdapter(cur)
+            except Exception as exc:
+                should_retry = attempt == 0 and self._handle_error(exc)
+                if not should_retry:
+                    raise
+        raise RuntimeError("Unreachable execute retry state")
 
     def executemany(self, sql: str, seq_of_params: list[tuple[Any, ...]]) -> None:
         translated = _translate_sql_placeholders(sql)
-        cur = self._conn.cursor()
-        cur.executemany(translated, seq_of_params)
+        self._prepare()
+        for attempt in range(2):
+            try:
+                cur = self._conn.cursor()
+                cur.executemany(translated, seq_of_params)
+                return
+            except Exception as exc:
+                should_retry = attempt == 0 and self._handle_error(exc)
+                if not should_retry:
+                    raise
 
     def executescript(self, script: str) -> None:
-        cur = self._conn.cursor()
-        cur.execute(script)
+        self._prepare()
+        for attempt in range(2):
+            try:
+                cur = self._conn.cursor()
+                cur.execute(script)
+                return
+            except Exception as exc:
+                should_retry = attempt == 0 and self._handle_error(exc)
+                if not should_retry:
+                    raise
 
     def commit(self) -> None:
+        if getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False):
+            return
         self._conn.commit()
 
     def rollback(self) -> None:
-        self._conn.rollback()
+        if getattr(self._conn, "closed", False) or getattr(self._conn, "broken", False):
+            return
+        try:
+            self._conn.rollback()
+        except Exception:
+            pass
 
     def close(self) -> None:
-        self._conn.close()
+        try:
+            self._conn.close()
+        except Exception:
+            pass
 
 
 class GrievanceDB:
