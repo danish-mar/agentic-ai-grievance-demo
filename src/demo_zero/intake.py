@@ -11,6 +11,7 @@ from openai import OpenAI
 from .config import Settings
 from .policy import scrub_pii
 
+PLACEHOLDER_TRANSLATIONS = {"english", "mr", "hi", "en", "mixed", "<translated english complaint>"}
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 
 
@@ -42,6 +43,14 @@ def _with_retry(call: Any, *, attempts: int = 2, delay_s: float = 1.0) -> Any:
             if attempt == attempts or not _is_retryable(exc):
                 raise
             time.sleep(delay_s)
+
+
+TEXT_MAX_OUTPUT_TOKENS = 1024
+VOICE_MAX_OUTPUT_TOKENS = 4096  # carries the verbatim transcript as well as the translation
+
+
+class IntakeIncompleteError(RuntimeError):
+    """The model reply was cut off or unreadable, so the complaint's content is not known."""
 
 
 @dataclass
@@ -160,7 +169,7 @@ class XKiroIntake:
             config = types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
                 temperature=0.0,
-                max_output_tokens=96,
+                max_output_tokens=TEXT_MAX_OUTPUT_TOKENS,
                 response_mime_type="application/json",
                 thinking_config=types.ThinkingConfig(thinking_budget=0),
             )
@@ -175,7 +184,7 @@ class XKiroIntake:
                 resp = self.client.chat.completions.create(
                     model=self.model,
                     temperature=0.0,
-                    max_tokens=96,
+                    max_tokens=TEXT_MAX_OUTPUT_TOKENS,
                     response_format={"type": "json_object"},
                     messages=[
                         {"role": "system", "content": SYSTEM_PROMPT},
@@ -189,7 +198,7 @@ class XKiroIntake:
                 resp = self.client.chat.completions.create(
                     model=self.model,
                     temperature=0.0,
-                    max_tokens=96,
+                    max_tokens=TEXT_MAX_OUTPUT_TOKENS,
                     messages=[
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": upstream_text},
@@ -197,9 +206,10 @@ class XKiroIntake:
                 )
             content = (resp.choices[0].message.content or "").strip()
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        parsed = self._extract_json(content, fallback_text=upstream_text)
-        norm = str(parsed.get("n") or parsed.get("normalized_english") or upstream_text).strip()
-        if norm.lower() in {"english", "mr", "hi", "en", "mixed", "<translated english complaint>"}:
+        parsed = self._extract_json(content) or {}
+        norm = str(parsed.get("n") or parsed.get("normalized_english") or "").strip()
+        untranslated = not norm or norm.lower() in PLACEHOLDER_TRANSLATIONS
+        if untranslated:
             norm = upstream_text
         lang = str(parsed.get("l") or parsed.get("language") or "unknown").strip()
         taluka = str(parsed.get("t") or parsed.get("broad_location_taluka") or "").strip()
@@ -211,6 +221,12 @@ class XKiroIntake:
                     locality = area
                     break
         missing_raw = parsed.get("m") if "m" in parsed else parsed.get("missing_details")
+        missing = [str(x) for x in (missing_raw or [])]
+        if untranslated:
+            # Show the citizen their own words and say what is missing instead of hiding the failure.
+            missing.append("translation")
+            if not (taluka or locality) and "location" not in missing:
+                missing.append("location")
 
         return IntakeResult(
             raw_text=raw_text,
@@ -219,7 +235,7 @@ class XKiroIntake:
             broad_location_taluka=taluka,
             broad_location_locality=locality,
             ai_summary=str(parsed.get("summary") or norm).strip(),
-            missing_details=[str(x) for x in (missing_raw or [])],
+            missing_details=missing,
             model=self.model,
             latency_ms=round(latency_ms, 2),
             pii_scrubbed_upstream=pii_scrubbed_upstream,
@@ -329,11 +345,14 @@ class XKiroIntake:
                 config=types.GenerateContentConfig(
                     temperature=0.0,
                     http_options=types.HttpOptions(timeout=VOICE_TIMEOUT_MS),
-                    max_output_tokens=160,
+                    max_output_tokens=VOICE_MAX_OUTPUT_TOKENS,
                     response_mime_type="application/json",
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
                 ),
             )
+            parsed = self._extract_json((resp.text or "").strip())
+            if not parsed or not (parsed.get("x") or parsed.get("transcript") or parsed.get("n") or parsed.get("normalized_english")):
+                raise IntakeIncompleteError("voice reply was cut off or unreadable")
         except Exception:
             if sarvam_api_key:
                 return self._parse_audio_sarvam(
@@ -345,12 +364,10 @@ class XKiroIntake:
                 )
             raise
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        content = (resp.text or "").strip()
-        parsed = self._extract_json(content, fallback_text="(voice note)")
         raw_transcript = str(parsed.get("x") or parsed.get("transcript") or parsed.get("n") or parsed.get("normalized_english") or "").strip()
         safe_transcript = scrub_pii(raw_transcript)
         norm = scrub_pii(str(parsed.get("n") or parsed.get("normalized_english") or safe_transcript).strip())
-        if norm.lower() in {"english", "mr", "hi", "en", "mixed", "<translated english complaint>"}:
+        if norm.lower() in PLACEHOLDER_TRANSLATIONS:
             norm = safe_transcript
         lang = str(parsed.get("l") or parsed.get("language") or "unknown").strip()
         taluka = str(parsed.get("t") or parsed.get("broad_location_taluka") or "").strip()
@@ -377,7 +394,8 @@ class XKiroIntake:
         )
 
     @staticmethod
-    def _extract_json(text: str, fallback_text: str) -> dict:
+    def _extract_json(text: str) -> dict | None:
+        """Parse the model reply; None means it was cut off or is not a JSON object."""
         m = JSON_FENCE_RE.search(text)
         candidate = m.group(1) if m else text
         try:
@@ -386,11 +404,4 @@ class XKiroIntake:
                 return data
         except json.JSONDecodeError:
             pass
-        return {
-            "normalized_english": fallback_text,
-            "language": "unknown",
-            "broad_location_taluka": "",
-            "broad_location_locality": "",
-            "summary": fallback_text,
-            "missing_details": [],
-        }
+        return None

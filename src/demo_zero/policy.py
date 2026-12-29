@@ -39,6 +39,12 @@ SENSITIVE_TERMS_RE = re.compile(
     re.I,
 )
 
+def is_untranslated(text: str) -> bool:
+    """True when most letters are Devanagari, i.e. the English translation step did not happen."""
+    letters = [ch for ch in text if ch.isalpha()]
+    return bool(letters) and sum("\u0900" <= ch <= "\u097f" for ch in letters) * 2 > len(letters)
+
+
 PRIORITY_RANK = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 RANK_TO_PRIORITY = {1: "LOW", 2: "MEDIUM", 3: "HIGH", 4: "CRITICAL"}
 
@@ -126,13 +132,15 @@ def evaluate_policy_gate(
     sensitive_retrieval_status: str = "OK",
     sensitive_retrieval_error: str | None = None,
     has_sensitive_term_hit: bool = False,
+    forced_review_reasons: list[str] | None = None,
     conf_threshold: float = 0.80,
     top2_prob_floor: float = 0.15,
     rag_sim_floor: float = 0.80,
     grounding_floor: float = 0.75,
     pii_prob_floor: float = 0.55,
 ) -> tuple[str, list[str], str]:
-    reasons: list[str] = []
+    # Callers can add reasons to review a case, never remove one.
+    reasons: list[str] = list(forced_review_reasons or [])
     policy_note = category["policy_note"]
 
     if bool(category["sensitive"]):

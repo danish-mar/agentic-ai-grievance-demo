@@ -2861,3 +2861,65 @@ def test_d01_sensitive_signal_holds_unprotected_prediction_without_dispatch(tmp_
     assert any(a["action"] == "ROUTE_PROTECTED_TRIAGE" and routine["category_id"] in a["reasoning"] for a in off["audit_logs"])
     wos = [w for w in client.get("/api/console/work-orders", headers=officer).get_json()["items"] if w["grievance_id"] == gid]
     assert wos == []
+
+
+def test_d07_truncated_model_reply_is_never_silent(tmp_path: Path) -> None:
+    import io
+    from types import SimpleNamespace as NS
+
+    from demo_zero import web
+    from demo_zero.intake import IntakeIncompleteError, XKiroIntake
+
+    s = replace(_test_settings(tmp_path), xkiro_api_key="sk-test", xkiro_model="stub")
+    intake = XKiroIntake(s)
+    sent: dict = {}
+
+    def reply(content: str):
+        def create(**kwargs):
+            sent.update(kwargs)
+            return NS(choices=[NS(message=NS(content=content))])
+
+        intake.client = NS(chat=NS(completions=NS(create=create)))
+
+    original = "भोकर मधील पथदिवा बंद आहे"
+    reply('{"n":"The streetlight near')
+    res = intake.parse(original)
+    assert res.normalized_english == original
+    assert {"translation", "location"} <= set(res.missing_details)
+    assert sent["max_tokens"] >= 1024
+
+    reply('{"n":"Streetlight off","l":"mr","t":"Bhokar","a":"","m":[]}')
+    assert intake.parse(original).missing_details == []
+
+    # Voice: there is no original text to fall back to, so the caller must be told.
+    intake._gemini_client = NS(models=NS(generate_content=lambda **_k: NS(text='{"n":"The water')))
+    with pytest.raises(IntakeIncompleteError):
+        intake.parse_audio(audio_bytes=b"x", mime_type="audio/wav", gemini_api_key="k")
+
+    app = create_app(settings=replace(s, gemini_api_key="k", xkiro_api_key=""), decision_engine_override=NS(MODEL_NAME="stub"))
+    original_init = web.XKiroIntake
+    try:
+        web.XKiroIntake = lambda _s: intake
+        r = app.test_client().post(
+            "/api/intake/draft",
+            data={"audio": (io.BytesIO(b"x"), "v.wav", "audio/wav")},
+            content_type="multipart/form-data",
+        )
+    finally:
+        web.XKiroIntake = original_init
+    assert r.status_code == 422 and "shorter note" in r.get_json()["error"]
+
+
+def test_d07_untranslated_text_always_goes_to_an_officer(tmp_path: Path) -> None:
+    from demo_zero.policy import is_untranslated
+
+    assert is_untranslated("भोकर मधील पथदिवा बंद आहे") is True
+    assert is_untranslated("Streetlight off near भोकर bus stand") is False
+    assert is_untranslated("") is False
+    s = _test_settings(tmp_path)
+    cat = _pick_category_row(_load_pack_categories(s.csv_dir), "C013", sensitive=False, auto_resolution_allowed=True)
+    cat = {**cat, "sensitive": 0, "identity_hiding": 0, "auto_resolution_allowed": 1}
+    args = (cat, _decision(category_id=cat["category_id"]), _grounding(cat["category_id"]))
+    assert evaluate_policy_gate(*args)[0] == "AUTO_RESOLVED"
+    label, reasons, _ = evaluate_policy_gate(*args, forced_review_reasons=["UNTRANSLATED_TEXT: x"])
+    assert label == "HUMAN_REVIEW" and reasons == ["UNTRANSLATED_TEXT: x"]

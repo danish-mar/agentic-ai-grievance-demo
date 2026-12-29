@@ -515,8 +515,10 @@
       document.getElementById('editNorm').value = data.normalized_english;
       document.getElementById('editTaluka').value = data.broad_location_taluka || '';
       document.getElementById('editLocality').value = data.broad_location_locality || '';
+      const missing = data.missing_details || [];
       document.getElementById('metaExtracted').textContent =
-        `${data.language} · missing: ${(data.missing_details || []).join(', ') || 'none'}`;
+        `${data.language} · missing: ${missing.join(', ') || 'none'}`
+        + (missing.includes('translation') ? '. We could not translate this. Please check the text, or file it as written.' : '');
       document.getElementById('intakeSpeedBadge').textContent =
         `${Number(data.latency_ms).toFixed(1)} ms · ${data.model}`;
       const card = document.getElementById('confirmCard');
