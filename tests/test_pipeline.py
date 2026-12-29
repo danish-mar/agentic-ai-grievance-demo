@@ -2958,3 +2958,21 @@ def test_d07_untranslated_text_always_goes_to_an_officer(tmp_path: Path) -> None
     assert evaluate_policy_gate(*args)[0] == "AUTO_RESOLVED"
     label, reasons, _ = evaluate_policy_gate(*args, forced_review_reasons=["UNTRANSLATED_TEXT: x"])
     assert label == "HUMAN_REVIEW" and reasons == ["UNTRANSLATED_TEXT: x"]
+
+
+def test_f04_sensitive_paraphrases_and_negative_controls() -> None:
+    for hit_text in (
+        "a man follows girls outside the hostel every night",
+        "officer demanded money to pass my file",
+        "ragging in hostel",
+        "छेड़छाड़ हो रही है",
+        "रिश्वत मांगी",
+    ):
+        assert screen_sensitive_terms(hit_text), hit_text
+    for safe_text in (
+        "My caste certificate application is delayed by two weeks.",
+        "Please follow up on my pending road repair application.",
+        "Wrong amount on my municipal water bill, please review the fee.",
+        "Streetlight near the girls hostel gate is off.",
+    ):
+        assert screen_sensitive_terms(safe_text) == [], safe_text
