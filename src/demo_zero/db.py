@@ -2363,23 +2363,29 @@ class GrievanceDB:
             raise InvalidStatusTransitionError(
                 f"Concurrent status change on {grievance_id}; dispute rejected."
             )
-        self.conn.execute(
-            "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, 'REOPEN', ?, ?)",
-            (
-                f"WO-REOPEN-{grievance_id}-{int(now.timestamp())}-{secrets.token_hex(2)}",
-                grievance_id,
-                row["department_id"],
-                row["mock_webhook_id"],
-                json.dumps({"grievance_id": grievance_id, "event": "DISPUTE_REOPEN", "reason": reason}),
-                now_iso,
-            ),
+        if row.get("department_id") and row.get("mock_webhook_id"):
+            self.conn.execute(
+                "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, 'REOPEN', ?, ?)",
+                (
+                    f"WO-REOPEN-{grievance_id}-{int(now.timestamp())}-{secrets.token_hex(2)}",
+                    grievance_id,
+                    row["department_id"],
+                    row["mock_webhook_id"],
+                    json.dumps({"grievance_id": grievance_id, "event": "DISPUTE_REOPEN", "reason": reason}),
+                    now_iso,
+                ),
+            )
+        reopen_note = (
+            f"Reopened to HUMAN_REVIEW: {reason}"
+            if row.get("department_id") and row.get("mock_webhook_id")
+            else f"Reopened unclassified ticket to HUMAN_REVIEW (no departmental work order): {reason}"
         )
         self.conn.execute(
             """
             INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
             VALUES (?, 'CITIZEN', NULL, NULL, 'DISPUTE_REOPEN', 'Dispute Loop', ?, ?)
             """,
-            (grievance_id, f"Reopened to HUMAN_REVIEW: {reason}", now_iso),
+            (grievance_id, reopen_note, now_iso),
         )
         self.conn.commit()
         return self.get_grievance(grievance_id)
@@ -2463,6 +2469,11 @@ class GrievanceDB:
             return None
         current_status = str(row["status"])
         validate_status_transition(current_status, status, "HUMAN_OFFICER")
+        is_unclassified = row.get("category_id") is None or row.get("department_id") is None
+        if is_unclassified and status in {"Pending Citizen Confirmation", "Resolved", "Closed"}:
+            raise InvalidStatusTransitionError(
+                f"Cannot move unclassified ticket {grievance_id} to {status!r}; complete manual triage first."
+            )
 
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
