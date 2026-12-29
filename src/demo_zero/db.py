@@ -17,6 +17,7 @@ from .embeddings import EmbeddingProvider, cosine_similarity, pack_vector, unpac
 
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 STOPWORDS = {
     "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "near",
     "for", "to", "of", "and", "or", "has", "have", "not", "been", "with",
@@ -40,6 +41,73 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def parse_utc_timestamp(value: str | None) -> datetime | None:
+    """Parse date-only (YYYY-MM-DD) or ISO-8601 datetime strings into UTC datetime; return None if invalid."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        if _DATE_ONLY_RE.match(raw):
+            return datetime.fromisoformat(f"{raw}T00:00:00+00:00")
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def normalize_utc_iso(value: str | None) -> str | None:
+    """Normalize a date or ISO datetime string to canonical UTC ISO-8601 (+00:00)."""
+    dt = parse_utc_timestamp(value)
+    return dt.isoformat(timespec="seconds") if dt is not None else None
+
+
+_NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9\s]+")
+
+
+def normalize_area(text: str | None) -> str:
+    """Normalize a locality or taluka label for conservative area comparison."""
+    if not text:
+        return ""
+    return " ".join(_NON_ALNUM_SPACE_RE.sub(" ", str(text).lower()).split())
+
+
+def is_same_area(
+    taluka_a: str | None,
+    locality_a: str | None,
+    taluka_b: str | None,
+    locality_b: str | None,
+) -> bool:
+    """Return True only when two grievances refer to the same area without cross-taluka collision."""
+    ta = normalize_area(taluka_a)
+    tb = normalize_area(taluka_b)
+    la = normalize_area(locality_a)
+    lb = normalize_area(locality_b)
+
+    # Explicit taluka mismatch or one-sided missing taluka must never be treated as SAME_AREA.
+    if ta and tb and ta != tb:
+        return False
+    if bool(ta) != bool(tb):
+        return False
+
+    if la and lb:
+        if la == lb:
+            return True
+        toks_a = set(la.split())
+        toks_b = set(lb.split())
+        smaller, larger = (toks_a, toks_b) if len(toks_a) <= len(toks_b) else (toks_b, toks_a)
+        return len(smaller) >= 2 and smaller.issubset(larger)
+
+    if not la and not lb:
+        return bool(ta and tb and ta == tb)
+
+    # One side gives a specific locality and the other only gives a broader taluka.
+    return False
+
+
 @dataclass
 class SLAStats:
     tier: str          # CATEGORY | DEPARTMENT | CATEGORY_SMALL_N | DEFAULT
@@ -48,6 +116,52 @@ class SLAStats:
     p75_days: float
     overdue_open_count: int = 0
     open_load_ratio: float = 0.0
+
+
+class InvalidStatusTransitionError(ValueError):
+    """Raised when a grievance status transition violates lifecycle, actor, or concurrency rules."""
+
+
+VALID_STATUSES = frozenset(
+    {
+        "Submitted",
+        "In Progress",
+        "Pending Citizen Confirmation",
+        "Resolved",
+        "Closed",
+    }
+)
+
+ALLOWED_STATUS_TRANSITIONS: dict[tuple[str, str], frozenset[str]] = {
+    # Citizens may confirm ONLY tickets awaiting sign-off (never Submitted or In Progress human-review).
+    ("Pending Citizen Confirmation", "CITIZEN"): frozenset({"Closed", "In Progress"}),
+    ("Resolved", "CITIZEN"): frozenset({"Closed", "In Progress"}),
+    ("Closed", "CITIZEN"): frozenset({"In Progress"}),
+    # Officers control operational workflow; no self-loop transitions prevent duplicate audit/notify spam.
+    ("Submitted", "HUMAN_OFFICER"): frozenset({"In Progress", "Pending Citizen Confirmation", "Resolved", "Closed"}),
+    ("In Progress", "HUMAN_OFFICER"): frozenset({"Pending Citizen Confirmation", "Resolved", "Closed"}),
+    ("Pending Citizen Confirmation", "HUMAN_OFFICER"): frozenset({"In Progress", "Resolved", "Closed"}),
+    ("Resolved", "HUMAN_OFFICER"): frozenset({"In Progress", "Closed"}),
+    ("Closed", "HUMAN_OFFICER"): frozenset({"In Progress"}),
+    # Reserved for P1.1 Decision Recall.
+    ("Pending Citizen Confirmation", "SYSTEM_RECALL"): frozenset({"In Progress"}),
+}
+
+
+def allowed_transitions_for(current_status: str, actor: str) -> list[str]:
+    """Return sorted target statuses permitted for (current_status, actor)."""
+    return sorted(ALLOWED_STATUS_TRANSITIONS.get((current_status, actor), frozenset()))
+
+
+def validate_status_transition(current_status: str, target_status: str, actor: str) -> None:
+    """Validate that actor may move a grievance from current_status to target_status."""
+    if target_status not in VALID_STATUSES:
+        raise ValueError(f"Invalid status: {target_status!r} (expected one of {sorted(VALID_STATUSES)})")
+    allowed = ALLOWED_STATUS_TRANSITIONS.get((current_status, actor), frozenset())
+    if target_status not in allowed:
+        raise InvalidStatusTransitionError(
+            f"Transition {current_status!r} -> {target_status!r} is not allowed for actor {actor!r}."
+        )
 
 
 def is_postgres_url(url: str | None) -> bool:
@@ -153,6 +267,9 @@ class _PostgresConnAdapter:
     def commit(self) -> None:
         self._conn.commit()
 
+    def rollback(self) -> None:
+        self._conn.rollback()
+
     def close(self) -> None:
         self._conn.close()
 
@@ -171,6 +288,9 @@ class GrievanceDB:
         self.database_url = database_url.strip()
         self.embedder = embedder or EmbeddingProvider(model="local")
         self.vector_store = vector_store
+        self.last_duplicate_stats: dict[str, Any] = {}
+        self.last_grounding_stats: dict[str, Any] = {}
+        self.last_sensitive_stats: dict[str, Any] = {}
         if is_postgres_url(self.database_url):
             self.backend = "postgres"
             self.conn: Any = _PostgresConnAdapter(self.database_url, conn=_pg_conn)
@@ -187,15 +307,22 @@ class GrievanceDB:
     def _init_schema(self) -> None:
         if self.backend == "postgres":
             self.conn.executescript(
-                """
+                r"""
                 CREATE OR REPLACE FUNCTION julianday(val TEXT)
                 RETURNS DOUBLE PRECISION
-                LANGUAGE SQL STABLE AS $$
-                    SELECT CASE
-                        WHEN val IS NULL OR BTRIM(val) = '' THEN NULL
-                        WHEN LOWER(val) = 'now' THEN EXTRACT(EPOCH FROM NOW()) / 86400.0 + 2440587.5
-                        ELSE EXTRACT(EPOCH FROM (val::timestamptz)) / 86400.0 + 2440587.5
-                    END;
+                LANGUAGE plpgsql STABLE AS $$
+                BEGIN
+                    IF val IS NULL OR BTRIM(val) = '' THEN
+                        RETURN NULL;
+                    ELSIF LOWER(BTRIM(val)) = 'now' THEN
+                        RETURN EXTRACT(EPOCH FROM NOW()) / 86400.0 + 2440587.5;
+                    ELSIF BTRIM(val) ~ '^\d{4}-\d{2}-\d{2}$' THEN
+                        RETURN EXTRACT(EPOCH FROM ((BTRIM(val) || 'T00:00:00+00:00')::timestamptz)) / 86400.0 + 2440587.5;
+                    END IF;
+                    RETURN EXTRACT(EPOCH FROM (BTRIM(val)::timestamptz)) / 86400.0 + 2440587.5;
+                EXCEPTION WHEN others THEN
+                    RETURN NULL;
+                END;
                 $$;
 
                 CREATE TABLE IF NOT EXISTS departments (
@@ -270,9 +397,12 @@ class GrievanceDB:
                     ai_auto_closed INTEGER NOT NULL DEFAULT 0,
                     citizen_feedback TEXT,
                     disputed INTEGER NOT NULL DEFAULT 0,
+                    precedent_invalidated INTEGER NOT NULL DEFAULT 0,
                     langfuse_trace_url TEXT,
                     submission_date TEXT NOT NULL,
                     resolution_date TEXT,
+                    submitted_at TEXT,
+                    resolved_at TEXT,
                     data_origin TEXT NOT NULL DEFAULT 'LIVE_DEMO'
                 );
 
@@ -308,17 +438,58 @@ class GrievanceDB:
                 );
 
                 CREATE TABLE IF NOT EXISTS grievance_embeddings (
-                    grievance_id TEXT PRIMARY KEY,
+                    grievance_id TEXT NOT NULL,
                     model TEXT NOT NULL,
                     dim INTEGER,
                     vector_blob BYTEA NOT NULL,
-                    updated_at TEXT
+                    updated_at TEXT,
+                    PRIMARY KEY (grievance_id, model)
                 );
 
                 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS langfuse_trace_url TEXT;
                 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS access_token_hash TEXT;
+                ALTER TABLE grievances ADD COLUMN IF NOT EXISTS submitted_at TEXT;
+                ALTER TABLE grievances ADD COLUMN IF NOT EXISTS resolved_at TEXT;
+                ALTER TABLE grievances ADD COLUMN IF NOT EXISTS precedent_invalidated INTEGER NOT NULL DEFAULT 0;
                 ALTER TABLE grievance_embeddings ADD COLUMN IF NOT EXISTS dim INTEGER;
                 ALTER TABLE grievance_embeddings ADD COLUMN IF NOT EXISTS updated_at TEXT;
+
+                DO $$
+                DECLARE
+                    pk_name TEXT;
+                    pk_cols INTEGER;
+                BEGIN
+                    SELECT c.conname, array_length(c.conkey, 1)
+                      INTO pk_name, pk_cols
+                    FROM pg_constraint c
+                    JOIN pg_class t ON c.conrelid = t.oid
+                    JOIN pg_namespace n ON t.relnamespace = n.oid
+                    WHERE t.relname = 'grievance_embeddings'
+                      AND n.nspname = current_schema()
+                      AND c.contype = 'p';
+                    IF pk_name IS NOT NULL AND COALESCE(pk_cols, 0) < 2 THEN
+                        EXECUTE format('ALTER TABLE grievance_embeddings DROP CONSTRAINT %I', pk_name);
+                        ALTER TABLE grievance_embeddings ADD PRIMARY KEY (grievance_id, model);
+                    END IF;
+                END $$;
+
+                UPDATE grievances
+                SET submitted_at = CASE
+                    WHEN BTRIM(submission_date) ~ '^\d{4}-\d{2}-\d{2}$' THEN BTRIM(submission_date) || 'T00:00:00+00:00'
+                    WHEN julianday(submission_date) IS NOT NULL THEN TO_CHAR((BTRIM(submission_date)::timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"')
+                    ELSE NULL
+                END
+                WHERE (submitted_at IS NULL OR BTRIM(submitted_at) = '')
+                  AND submission_date IS NOT NULL AND BTRIM(submission_date) != '';
+
+                UPDATE grievances
+                SET resolved_at = CASE
+                    WHEN BTRIM(resolution_date) ~ '^\d{4}-\d{2}-\d{2}$' THEN BTRIM(resolution_date) || 'T00:00:00+00:00'
+                    WHEN julianday(resolution_date) IS NOT NULL THEN TO_CHAR((BTRIM(resolution_date)::timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"')
+                    ELSE NULL
+                END
+                WHERE (resolved_at IS NULL OR BTRIM(resolved_at) = '')
+                  AND resolution_date IS NOT NULL AND BTRIM(resolution_date) != '';
                 """
             )
             self.conn.commit()
@@ -399,9 +570,12 @@ class GrievanceDB:
                 ai_auto_closed INTEGER NOT NULL DEFAULT 0,
                 citizen_feedback TEXT,
                 disputed INTEGER NOT NULL DEFAULT 0,
+                precedent_invalidated INTEGER NOT NULL DEFAULT 0,
                 langfuse_trace_url TEXT,
                 submission_date TEXT NOT NULL,
                 resolution_date TEXT,
+                submitted_at TEXT,
+                resolved_at TEXT,
                 data_origin TEXT NOT NULL DEFAULT 'LIVE_DEMO',
                 FOREIGN KEY (category_id) REFERENCES categories(category_id),
                 FOREIGN KEY (department_id) REFERENCES departments(department_id)
@@ -439,11 +613,12 @@ class GrievanceDB:
             );
 
             CREATE TABLE IF NOT EXISTS grievance_embeddings (
-                grievance_id TEXT PRIMARY KEY,
+                grievance_id TEXT NOT NULL,
                 model TEXT NOT NULL,
                 dim INTEGER,
                 vector_blob BLOB NOT NULL,
-                updated_at TEXT
+                updated_at TEXT,
+                PRIMARY KEY (grievance_id, model)
             );
             """
         )
@@ -453,12 +628,83 @@ class GrievanceDB:
             self.conn.execute("ALTER TABLE grievances ADD COLUMN langfuse_trace_url TEXT")
         if "access_token_hash" not in cols:
             self.conn.execute("ALTER TABLE grievances ADD COLUMN access_token_hash TEXT")
+        if "submitted_at" not in cols:
+            self.conn.execute("ALTER TABLE grievances ADD COLUMN submitted_at TEXT")
+        if "resolved_at" not in cols:
+            self.conn.execute("ALTER TABLE grievances ADD COLUMN resolved_at TEXT")
+        if "precedent_invalidated" not in cols:
+            self.conn.execute("ALTER TABLE grievances ADD COLUMN precedent_invalidated INTEGER NOT NULL DEFAULT 0")
         emb_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(grievance_embeddings)").fetchall()}
         if "dim" not in emb_cols:
             self.conn.execute("ALTER TABLE grievance_embeddings ADD COLUMN dim INTEGER")
         if "updated_at" not in emb_cols:
             self.conn.execute("ALTER TABLE grievance_embeddings ADD COLUMN updated_at TEXT")
+        self._migrate_embeddings_pk_sqlite()
+        self._backfill_utc_timestamps_sqlite()
         self.conn.commit()
+
+    def _migrate_embeddings_pk_sqlite(self) -> None:
+        """Upgrade legacy single-column PK(grievance_id) to composite PK(grievance_id, model)."""
+        info = self.conn.execute("PRAGMA table_info(grievance_embeddings)").fetchall()
+        pk_cols = {str(r[1]) for r in info if int(r[5]) > 0}
+        if pk_cols == {"grievance_id", "model"}:
+            return
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS grievance_embeddings_v2 (
+                grievance_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dim INTEGER,
+                vector_blob BLOB NOT NULL,
+                updated_at TEXT,
+                PRIMARY KEY (grievance_id, model)
+            );
+            INSERT OR REPLACE INTO grievance_embeddings_v2 (grievance_id, model, dim, vector_blob, updated_at)
+            SELECT grievance_id, model, dim, vector_blob, updated_at FROM grievance_embeddings;
+            DROP TABLE grievance_embeddings;
+            ALTER TABLE grievance_embeddings_v2 RENAME TO grievance_embeddings;
+            """
+        )
+
+    def _backfill_utc_timestamps_sqlite(self) -> None:
+        """Idempotently populate UTC submitted_at/resolved_at from legacy date columns in SQLite."""
+        sub_rows = self.conn.execute(
+            """
+            SELECT grievance_id, submission_date
+            FROM grievances
+            WHERE (submitted_at IS NULL OR TRIM(submitted_at) = '')
+              AND submission_date IS NOT NULL AND TRIM(submission_date) != ''
+            """
+        ).fetchall()
+        sub_updates = [
+            (iso, r["grievance_id"])
+            for r in sub_rows
+            if (iso := normalize_utc_iso(r["submission_date"])) is not None
+        ]
+        if sub_updates:
+            self.conn.executemany(
+                "UPDATE grievances SET submitted_at = ? WHERE grievance_id = ?",
+                sub_updates,
+            )
+
+        res_rows = self.conn.execute(
+            """
+            SELECT grievance_id, resolution_date
+            FROM grievances
+            WHERE (resolved_at IS NULL OR TRIM(resolved_at) = '')
+              AND resolution_date IS NOT NULL AND TRIM(resolution_date) != ''
+            """
+        ).fetchall()
+        res_updates = [
+            (iso, r["grievance_id"])
+            for r in res_rows
+            if (iso := normalize_utc_iso(r["resolution_date"])) is not None
+        ]
+        if res_updates:
+            self.conn.executemany(
+                "UPDATE grievances SET resolved_at = ? WHERE grievance_id = ?",
+                res_updates,
+            )
 
     def seed_from_csvs(self, csv_dir: Path, force: bool = False) -> dict[str, int]:
         dept_count = self.conn.execute("SELECT COUNT(*) FROM departments").fetchone()[0]
@@ -586,8 +832,9 @@ class GrievanceDB:
                 intake_channel, category_id, department_id, broad_location_taluka,
                 broad_location_locality, status, review_queue, priority, sla_days,
                 sensitive, identity_hiding, resolution_text, resolution_actor,
-                ai_auto_closed, citizen_feedback, submission_date, resolution_date, data_origin
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ai_auto_closed, citizen_feedback, submission_date, resolution_date,
+                submitted_at, resolved_at, data_origin
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (grievance_id) DO UPDATE SET
                 raw_text = EXCLUDED.raw_text,
                 normalized_text = EXCLUDED.normalized_text,
@@ -610,6 +857,8 @@ class GrievanceDB:
                 citizen_feedback = EXCLUDED.citizen_feedback,
                 submission_date = EXCLUDED.submission_date,
                 resolution_date = EXCLUDED.resolution_date,
+                submitted_at = EXCLUDED.submitted_at,
+                resolved_at = EXCLUDED.resolved_at,
                 data_origin = EXCLUDED.data_origin
             """,
             [
@@ -636,13 +885,15 @@ class GrievanceDB:
                     _pick(r, "priority", default="MEDIUM").upper(),
                     max(1, int(_pick(r, "sla_days", "sla", default="3"))),
                     parse_bool(_pick(r, "sensitive", default="False")),
-                    parse_bool(_pick(r, "identity_hiding", default="False")),
+                    parse_bool(_pick(r, "identity_hiding", "hide_identity", default="False")),
                     _pick(r, "resolution_text", "resolution") or None,
                     _pick(r, "resolution_actor", "actor") or None,
                     parse_bool(_pick(r, "ai_auto_closed", default="False")),
                     _pick(r, "citizen_feedback", "feedback") or None,
                     _pick(r, "submission_date", "created_at"),
                     _pick(r, "resolution_date", "closed_at") or None,
+                    normalize_utc_iso(_pick(r, "submitted_at", "submission_date", "created_at")),
+                    normalize_utc_iso(_pick(r, "resolved_at", "resolution_date", "closed_at") or None),
                     _pick(r, "data_origin", default="SYNTHETIC_DEMO"),
                 )
                 for r in hist
@@ -691,7 +942,7 @@ class GrievanceDB:
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.conn.executemany(
             "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT (grievance_id) DO UPDATE SET model = EXCLUDED.model, dim = EXCLUDED.dim, "
+            "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, "
             "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
             [
                 (r["grievance_id"], used_model, len(vec), pack_vector(vec), now_iso)
@@ -721,38 +972,79 @@ class GrievanceDB:
                 pass
         return len(rows)
 
-    def find_precedents(self, query_text: str, category_id: str | None = None, top_k: int = 3) -> list[dict[str, Any]]:
-        """Unfiltered Bucket-A dense cosine similarity lookup across all resolved history rows."""
-        self.ensure_embeddings()
-        q_vec = self.embedder.embed_one(query_text)
+    def _resolve_query_embedding(
+        self,
+        query_text: str,
+        *,
+        query_vec: list[float] | None = None,
+        query_model: str | None = None,
+        ensure_ready: bool = True,
+    ) -> tuple[list[float], str]:
+        if ensure_ready:
+            self.ensure_embeddings()
+        if query_vec is not None and query_model:
+            return query_vec, query_model
+        return self.embedder.embed_one_with_model(query_text)
+
+    def find_grounding_precedents(
+        self,
+        query_text: str,
+        category_id: str | None = None,
+        top_k: int = 3,
+        *,
+        query_vec: list[float] | None = None,
+        query_model: str | None = None,
+        ensure_ready: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Bucket A1: retrieve valid, same-category resolved precedents strictly for routine grounding.
+
+        Excludes disputed, invalidated, sensitive, identity-hiding, and AI-generated dispatch templates.
+        """
+        q_vec, q_model = self._resolve_query_embedding(
+            query_text, query_vec=query_vec, query_model=query_model, ensure_ready=ensure_ready
+        )
+        cat_clause = "AND g.category_id = ?" if category_id else ""
+        params: list[Any] = [q_model]
+        if category_id:
+            params.append(category_id)
         rows = self.conn.execute(
-            """
+            f"""
             SELECT g.grievance_id,
-                   CASE WHEN g.sensitive = 1 OR g.identity_hiding = 1 THEN '[MASKED_SENSITIVE_PRECEDENT]'
-                        ELSE COALESCE(NULLIF(g.masked_text, ''), '[REDACTED]') END AS raw_text,
-                   g.category_id, g.resolution_text, g.sensitive, g.identity_hiding, g.broad_location_taluka, e.vector_blob
+                   COALESCE(NULLIF(g.masked_text, ''), '[REDACTED]') AS raw_text,
+                   g.category_id, g.resolution_text, g.sensitive, g.identity_hiding,
+                   g.broad_location_taluka, e.vector_blob
             FROM grievances g
             JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
-            WHERE g.resolution_text IS NOT NULL AND g.resolution_text != ''
+            WHERE g.resolution_text IS NOT NULL AND TRIM(g.resolution_text) != ''
               AND g.status IN ('Resolved', 'Closed')
               AND (g.data_origin = 'SYNTHETIC_DEMO' OR g.resolution_actor = 'HUMAN_OFFICER')
               AND g.resolution_text NOT LIKE 'Work order WO-%'
+              AND COALESCE(g.disputed, 0) = 0
+              AND COALESCE(g.precedent_invalidated, 0) = 0
+              AND COALESCE(g.sensitive, 0) = 0
+              AND COALESCE(g.identity_hiding, 0) = 0
+              {cat_clause}
             """,
-            (self.embedder.model_name,),
+            tuple(params),
         ).fetchall()
 
-        scored: list[tuple[float, int, dict[str, Any]]] = []
+        scored: list[tuple[float, dict[str, Any]]] = []
         row_map = {str(row["grievance_id"]): row for row in rows}
         used_qdrant = False
+        qdrant_failed = False
         if self.vector_store is not None and row_map:
             try:
                 hits = self.vector_store.search(
                     query_vec=q_vec,
-                    model=self.embedder.model_name,
-                    top_k=max(top_k * 3, top_k),
+                    model=q_model,
+                    top_k=len(row_map),
+                    category_id=category_id,
                     grievance_ids=list(row_map.keys()),
                 )
                 for hit in hits:
+                    payload = hit.get("payload") or {}
+                    if str(payload.get("model") or "") != q_model:
+                        continue
                     row = row_map.get(hit["grievance_id"])
                     if row is None:
                         continue
@@ -760,12 +1052,14 @@ class GrievanceDB:
                     d.pop("vector_blob", None)
                     sim = float(hit["score"])
                     d["similarity"] = round(sim, 3)
-                    cat_tie = 1 if (category_id and d["category_id"] == category_id) else 0
-                    scored.append((sim, cat_tie, d))
+                    d["similarity_raw"] = sim
+                    d["embedding_model"] = q_model
+                    scored.append((sim, d))
                 if scored:
                     used_qdrant = True
             except Exception:
                 scored.clear()
+                qdrant_failed = True
 
         if not used_qdrant:
             for row in rows:
@@ -773,12 +1067,171 @@ class GrievanceDB:
                 blob = d.pop("vector_blob")
                 sim = cosine_similarity(q_vec, unpack_vector(blob))
                 d["similarity"] = round(sim, 3)
-                # Only break exact similarity ties in favor of the predicted category; never inflate similarity.
-                cat_tie = 1 if (category_id and d["category_id"] == category_id) else 0
-                scored.append((sim, cat_tie, d))
+                d["similarity_raw"] = sim
+                d["embedding_model"] = q_model
+                scored.append((sim, d))
 
-        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        return [item[2] for item in scored[:top_k]]
+        scored.sort(key=lambda x: x[0], reverse=True)
+        self.last_grounding_stats = {
+            "query_model": q_model,
+            "category_id": category_id,
+            "eligible_count": len(rows),
+            "scored_count": len(scored),
+            "used_qdrant": used_qdrant,
+            "qdrant_failed": qdrant_failed,
+        }
+        return [item[1] for item in scored[:top_k]]
+
+    def find_sensitive_precedents(
+        self,
+        query_text: str,
+        *,
+        min_similarity: float = 0.80,
+        top_k: int = 5,
+        query_vec: list[float] | None = None,
+        query_model: str | None = None,
+        ensure_ready: bool = True,
+    ) -> dict[str, Any]:
+        """Bucket A2: independent cross-category sensitive safety retrieval.
+
+        Searches ALL sensitive/identity-hiding records regardless of status, disputed, or
+        precedent_invalidated flags so top-k truncation or resolution invalidation can never hide
+        safety hits. Explicitly distinguishes OK (0 matches) from INCOMPLETE and FAILED searches.
+        """
+        try:
+            q_vec, q_model = self._resolve_query_embedding(
+                query_text, query_vec=query_vec, query_model=query_model, ensure_ready=ensure_ready
+            )
+            rows = self.conn.execute(
+                """
+                SELECT g.grievance_id,
+                       '[MASKED_SENSITIVE_PRECEDENT]' AS raw_text,
+                       g.category_id, NULL AS resolution_text, g.sensitive, g.identity_hiding,
+                       g.broad_location_taluka, e.vector_blob
+                FROM grievances g
+                LEFT JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
+                WHERE COALESCE(g.sensitive, 0) = 1 OR COALESCE(g.identity_hiding, 0) = 1
+                """,
+                (q_model,),
+            ).fetchall()
+        except Exception as exc:
+            result = {
+                "status": "FAILED",
+                "matches": [],
+                "query_model": query_model,
+                "eligible_count": 0,
+                "scored_count": 0,
+                "missing_embedding_count": 0,
+                "used_qdrant": False,
+                "qdrant_failed": False,
+                "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+            }
+            self.last_sensitive_stats = dict(result)
+            return result
+
+        embedded_rows = [r for r in rows if r["vector_blob"] is not None]
+        missing_embedding_count = len(rows) - len(embedded_rows)
+        row_map = {str(r["grievance_id"]): r for r in embedded_rows}
+
+        qdrant_scores: dict[str, float] = {}
+        used_qdrant = False
+        qdrant_failed = False
+        if self.vector_store is not None and row_map:
+            try:
+                search_kwargs: dict[str, Any] = {
+                    "query_vec": q_vec,
+                    "model": q_model,
+                    "top_k": len(row_map),
+                    "grievance_ids": list(row_map.keys()),
+                }
+                from .vector_store import QdrantVectorStore
+
+                if isinstance(self.vector_store, QdrantVectorStore):
+                    search_kwargs["sensitive_only"] = True
+                hits = self.vector_store.search(**search_kwargs)
+                qdrant_scores = {
+                    h["grievance_id"]: float(h["score"])
+                    for h in hits
+                    if str((h.get("payload") or {}).get("model") or "") == q_model
+                    and h["grievance_id"] in row_map
+                }
+                used_qdrant = True
+            except Exception:
+                qdrant_scores = {}
+                qdrant_failed = True
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for row in embedded_rows:
+            d = dict(row)
+            blob = d.pop("vector_blob")
+            gid = str(d["grievance_id"])
+            if used_qdrant and gid in qdrant_scores:
+                sim = qdrant_scores[gid]
+            else:
+                # Exact local cosine verification when Qdrant failed or omitted a candidate.
+                sim = cosine_similarity(q_vec, unpack_vector(blob))
+            if sim >= min_similarity:
+                d["similarity"] = round(sim, 3)
+                d["similarity_raw"] = sim
+                d["embedding_model"] = q_model
+                scored.append((sim, d))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        status = "INCOMPLETE" if missing_embedding_count > 0 else "OK"
+        error_msg = (
+            f"{missing_embedding_count}/{len(rows)} sensitive record(s) missing embedding for model {q_model}"
+            if missing_embedding_count > 0
+            else None
+        )
+        result = {
+            "status": status,
+            "matches": [item[1] for item in scored[:top_k]],
+            "query_model": q_model,
+            "eligible_count": len(rows),
+            "scored_count": len(embedded_rows),
+            "missing_embedding_count": missing_embedding_count,
+            "used_qdrant": used_qdrant,
+            "qdrant_failed": qdrant_failed,
+            "error": error_msg,
+        }
+        self.last_sensitive_stats = {k: v for k, v in result.items() if k != "matches"}
+        return result
+
+    def find_precedents(self, query_text: str, category_id: str | None = None, top_k: int = 3) -> list[dict[str, Any]]:
+        """Backward-compatible wrapper combining independent A1 (grounding) and A2 (sensitive) queries."""
+        q_vec, q_model = self._resolve_query_embedding(query_text, ensure_ready=True)
+        grounding = self.find_grounding_precedents(
+            query_text,
+            category_id=category_id,
+            top_k=top_k,
+            query_vec=q_vec,
+            query_model=q_model,
+            ensure_ready=False,
+        )
+        sensitive_res = self.find_sensitive_precedents(
+            query_text,
+            min_similarity=0.0,
+            top_k=max(top_k, 3),
+            query_vec=q_vec,
+            query_model=q_model,
+            ensure_ready=False,
+        )
+        combined: dict[str, dict[str, Any]] = {}
+        for item in (*grounding, *sensitive_res["matches"]):
+            gid = str(item["grievance_id"])
+            if gid not in combined or float(item.get("similarity_raw", item.get("similarity", 0.0))) > float(
+                combined[gid].get("similarity_raw", combined[gid].get("similarity", 0.0))
+            ):
+                combined[gid] = item
+        ranked = sorted(
+            combined.values(),
+            key=lambda d: (
+                float(d.get("similarity_raw", d.get("similarity", 0.0))),
+                1 if (category_id and d.get("category_id") == category_id) else 0,
+            ),
+            reverse=True,
+        )
+        return ranked[:top_k]
 
     def find_duplicate_candidate(
         self,
@@ -788,48 +1241,111 @@ class GrievanceDB:
         locality: str,
         sim_cutoff: float = 0.80,
         cross_area_cutoff: float = 0.90,
+        window_days: int | None = 7,
+        reference_date: str | None = None,
+        *,
+        query_vec: list[float] | None = None,
+        query_model: str | None = None,
+        ensure_ready: bool = True,
     ) -> dict[str, Any] | None:
-        """Bucket-B dense vector lookup over live/recent open complaints without locality-only bypass."""
-        self.ensure_embeddings()
-        q_vec = self.embedder.embed_one(query_text)
-        rows = self.conn.execute(
-            """
-            SELECT g.grievance_id, g.raw_text, g.normalized_text, g.category_id, g.broad_location_taluka,
-                   g.broad_location_locality, g.incident_group_id, g.submission_date, e.vector_blob
-            FROM grievances g
-            LEFT JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
-            WHERE g.data_origin = 'LIVE_DEMO'
-              AND g.status != 'Closed'
-              AND g.category_id = ?
-            ORDER BY g.submission_date DESC
-            LIMIT 50
-            """,
-            (self.embedder.model_name, category_id),
-        ).fetchall()
+        """Bucket-B dense vector lookup over active open live complaints within an explicit UTC window.
 
-        area_q = (locality or taluka).strip().lower()
+        Applies all eligibility filters (origin, active status excluding Resolved/Closed, category,
+        and rolling UTC window) before scoring all eligible candidates so high-volume queues cannot
+        hide genuine duplicates behind an arbitrary LIMIT.
+
+        Cross-area behaviour: identical locality names or complaint text in different talukas are
+        NEVER labelled SAME_AREA (explicit taluka mismatches and one-sided missing talukas resolve
+        to CROSS_AREA). A CROSS_AREA match is only returned when cosine similarity meets the stricter
+        cross_area_cutoff (default 0.90 dense / 0.85 offline), and always remains a SUGGESTED group
+        pending human officer confirmation.
+        """
+        if window_days is not None and window_days < 1:
+            raise ValueError(f"window_days must be >= 1 or None, got {window_days!r}")
+        if reference_date is not None and reference_date.strip():
+            ref_str = reference_date.strip()
+            # Validate ISO date/datetime up front so boundary checks never fail silently.
+            datetime.fromisoformat(ref_str.replace("Z", "+00:00"))
+        else:
+            ref_str = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        q_vec, q_model = self._resolve_query_embedding(
+            query_text, query_vec=query_vec, query_model=query_model, ensure_ready=ensure_ready
+        )
+        is_dense_query = q_model != self.embedder.local_model_name
+        ts_expr = "COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date)"
+        if window_days is not None:
+            rows = self.conn.execute(
+                f"""
+                SELECT g.grievance_id, g.raw_text, g.normalized_text, g.category_id, g.broad_location_taluka,
+                       g.broad_location_locality, g.incident_group_id, g.submission_date, g.submitted_at, e.vector_blob,
+                       (julianday(?) - julianday({ts_expr})) AS age_days
+                FROM grievances g
+                LEFT JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
+                WHERE g.data_origin = 'LIVE_DEMO'
+                  AND g.status NOT IN ('Resolved', 'Closed')
+                  AND g.category_id = ?
+                  AND {ts_expr} IS NOT NULL
+                  AND TRIM({ts_expr}) != ''
+                  AND julianday({ts_expr}) IS NOT NULL
+                  AND (julianday(?) - julianday({ts_expr})) >= 0
+                  AND (julianday(?) - julianday({ts_expr})) <= ?
+                ORDER BY {ts_expr} DESC
+                """,
+                (ref_str, q_model, category_id, ref_str, ref_str, float(window_days)),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                f"""
+                SELECT g.grievance_id, g.raw_text, g.normalized_text, g.category_id, g.broad_location_taluka,
+                       g.broad_location_locality, g.incident_group_id, g.submission_date, g.submitted_at, e.vector_blob,
+                       CASE
+                         WHEN {ts_expr} IS NOT NULL AND julianday({ts_expr}) IS NOT NULL
+                         THEN (julianday(?) - julianday({ts_expr}))
+                         ELSE NULL
+                       END AS age_days
+                FROM grievances g
+                LEFT JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
+                WHERE g.data_origin = 'LIVE_DEMO'
+                  AND g.status NOT IN ('Resolved', 'Closed')
+                  AND g.category_id = ?
+                ORDER BY {ts_expr} DESC
+                """,
+                (ref_str, q_model, category_id),
+            ).fetchall()
+
         qdrant_scores: dict[str, float] = {}
+        qdrant_failed = False
         if self.vector_store is not None and rows:
             try:
                 hits = self.vector_store.search(
                     query_vec=q_vec,
-                    model=self.embedder.model_name,
+                    model=q_model,
                     top_k=len(rows),
                     category_id=category_id,
                     grievance_ids=[str(r["grievance_id"]) for r in rows],
                 )
-                qdrant_scores = {h["grievance_id"]: float(h["score"]) for h in hits}
+                qdrant_scores = {
+                    h["grievance_id"]: float(h["score"])
+                    for h in hits
+                    if str((h.get("payload") or {}).get("model") or "") == q_model
+                }
             except Exception:
                 qdrant_scores = {}
+                qdrant_failed = True
 
         best: dict[str, Any] | None = None
         best_sim = -1.0
+        scored_count = 0
+        skipped_missing_embedding = 0
         for row in rows:
             d = dict(row)
             blob = d.pop("vector_blob", None)
-            area_r = (d["broad_location_locality"] or d["broad_location_taluka"] or "").strip().lower()
-            same_area = bool(
-                area_q and area_r and (area_q == area_r or area_q in area_r or area_r in area_q)
+            same_area = is_same_area(
+                taluka,
+                locality,
+                d.get("broad_location_taluka"),
+                d.get("broad_location_locality"),
             )
             gid = str(d["grievance_id"])
             if gid in qdrant_scores:
@@ -837,18 +1353,32 @@ class GrievanceDB:
             elif blob is not None:
                 sim = cosine_similarity(q_vec, unpack_vector(blob))
             else:
-                q_tokens = tokenize(query_text)
-                r_tokens = tokenize(d["normalized_text"] or d["raw_text"])
-                sim = (len(q_tokens & r_tokens) / len(q_tokens | r_tokens)) if (q_tokens and r_tokens) else 0.0
+                # Never mix Jaccard token overlap against cosine similarity thresholds.
+                skipped_missing_embedding += 1
+                continue
+            scored_count += 1
             if same_area:
-                effective_cutoff = sim_cutoff if self.embedder.is_remote else 0.45
+                effective_cutoff = sim_cutoff if is_dense_query else 0.45
             else:
-                effective_cutoff = cross_area_cutoff if self.embedder.is_remote else 0.85
+                effective_cutoff = cross_area_cutoff if is_dense_query else 0.85
             if sim >= effective_cutoff and sim > best_sim:
                 d["similarity"] = round(sim, 3)
+                d["embedding_model"] = q_model
                 d["match_scope"] = "SAME_AREA" if same_area else "CROSS_AREA"
+                d["window_days"] = window_days
+                raw_age = d.get("age_days")
+                d["age_days"] = round(max(0.0, float(raw_age)), 3) if raw_age is not None else None
                 best = d
                 best_sim = sim
+
+        self.last_duplicate_stats = {
+            "query_model": q_model,
+            "window_days": window_days,
+            "eligible_count": len(rows),
+            "scored_count": scored_count,
+            "skipped_missing_embedding": skipped_missing_embedding,
+            "qdrant_failed": qdrant_failed,
+        }
         return best
 
     def _snapshot_ref_date(self) -> str:
@@ -1049,8 +1579,9 @@ class GrievanceDB:
                 status, review_queue, priority, urgency, affected_scope, sentiment, confidence,
                 ai_summary, policy_rule_applied, retrieved_precedent_ids, incident_group_id,
                 sla_days, due_date, sla_risk_tier, sla_risk_reason, sla_alert, sensitive, identity_hiding,
-                resolution_text, resolution_actor, ai_auto_closed, langfuse_trace_url, submission_date, resolution_date, data_origin
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DEMO')
+                resolution_text, resolution_actor, ai_auto_closed, langfuse_trace_url,
+                submission_date, resolution_date, submitted_at, resolved_at, data_origin
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DEMO')
             """,
             (
                 grievance_id,
@@ -1089,6 +1620,8 @@ class GrievanceDB:
                 langfuse_trace_url,
                 now.date().isoformat(),
                 None,
+                now_iso,
+                None,
             ),
         )
 
@@ -1096,7 +1629,7 @@ class GrievanceDB:
         vec, used_model = self.embedder.embed_one_with_model(masked_text if category["identity_hiding"] else normalized_text)
         self.conn.execute(
             "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT (grievance_id) DO UPDATE SET model = EXCLUDED.model, dim = EXCLUDED.dim, "
+            "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, "
             "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
             (grievance_id, used_model, len(vec), pack_vector(vec), now_iso),
         )
@@ -1379,19 +1912,32 @@ class GrievanceDB:
         return self.get_grievance(grievance_id)
 
     def confirm_grievance(self, grievance_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT status FROM grievances WHERE grievance_id = ?",
+            (grievance_id,),
+        ).fetchone()
+        if not row:
+            return None
+        current_status = str(row["status"])
+        validate_status_transition(current_status, "Closed", "CITIZEN")
+
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
         cur = self.conn.execute(
             """
             UPDATE grievances
             SET status = 'Closed', citizen_feedback = 'Confirmed by citizen',
-                resolution_date = COALESCE(resolution_date, ?)
-            WHERE grievance_id = ?
+                resolution_date = COALESCE(resolution_date, ?),
+                resolved_at = COALESCE(resolved_at, ?)
+            WHERE grievance_id = ? AND status = ?
             """,
-            (now.date().isoformat(), grievance_id),
+            (now.date().isoformat(), now_iso, grievance_id, current_status),
         )
         if cur.rowcount == 0:
-            return None
+            self.conn.rollback()
+            raise InvalidStatusTransitionError(
+                f"Concurrent status change on {grievance_id}; confirmation rejected."
+            )
         self.conn.execute(
             """
             INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
@@ -1406,20 +1952,30 @@ class GrievanceDB:
         row = self.get_grievance(grievance_id)
         if not row:
             return None
-        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        self.conn.execute(
+        current_status = str(row["status"])
+        validate_status_transition(current_status, "In Progress", "CITIZEN")
+
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat(timespec="seconds")
+        cur = self.conn.execute(
             """
             UPDATE grievances
             SET status = 'In Progress', review_queue = 'HUMAN_REVIEW', disputed = 1,
-                ai_auto_closed = 0, citizen_feedback = ?
-            WHERE grievance_id = ?
+                ai_auto_closed = 0, citizen_feedback = ?,
+                resolution_date = NULL, resolved_at = NULL
+            WHERE grievance_id = ? AND status = ?
             """,
-            (f"Disputed: {reason}", grievance_id),
+            (f"Disputed: {reason}", grievance_id, current_status),
         )
+        if cur.rowcount == 0:
+            self.conn.rollback()
+            raise InvalidStatusTransitionError(
+                f"Concurrent status change on {grievance_id}; dispute rejected."
+            )
         self.conn.execute(
             "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, 'REOPEN', ?, ?)",
             (
-                f"WO-REOPEN-{grievance_id}-{int(datetime.now(timezone.utc).timestamp())}",
+                f"WO-REOPEN-{grievance_id}-{int(now.timestamp())}-{secrets.token_hex(2)}",
                 grievance_id,
                 row["department_id"],
                 row["mock_webhook_id"],
@@ -1489,7 +2045,7 @@ class GrievanceDB:
                    g.ai_summary, g.policy_rule_applied, g.sla_alert, g.sla_risk_tier, g.sla_risk_reason,
                    g.incident_group_id, ig.status AS group_status, g.sensitive, g.identity_hiding,
                    g.masked_text, g.disputed, g.langfuse_trace_url, g.broad_location_taluka,
-                   g.broad_location_locality, g.data_origin, g.submission_date, g.due_date, g.sla_days
+                   g.broad_location_locality, g.data_origin, g.submission_date, g.submitted_at, g.resolved_at, g.due_date, g.sla_days
             FROM grievances g
             JOIN categories c ON g.category_id = c.category_id
             JOIN departments d ON g.department_id = d.department_id
@@ -1514,18 +2070,38 @@ class GrievanceDB:
         row = self.get_grievance(grievance_id)
         if not row:
             return None
+        current_status = str(row["status"])
+        validate_status_transition(current_status, status, "HUMAN_OFFICER")
+
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        res_date = now.date().isoformat() if status in {"Resolved", "Closed"} else None
-        self.conn.execute(
-            """
-            UPDATE grievances
-            SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
-                resolution_date = COALESCE(?, resolution_date)
-            WHERE grievance_id = ?
-            """,
-            (status, resolution_text, res_date, grievance_id),
-        )
+        if status in {"Resolved", "Closed"}:
+            cur = self.conn.execute(
+                """
+                UPDATE grievances
+                SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
+                    resolution_date = COALESCE(?, resolution_date),
+                    resolved_at = COALESCE(?, resolved_at)
+                WHERE grievance_id = ? AND status = ?
+                """,
+                (status, resolution_text, now.date().isoformat(), now_iso, grievance_id, current_status),
+            )
+        else:
+            # Reopening clears authoritative resolution timestamps while preserving historical audit_logs.
+            cur = self.conn.execute(
+                """
+                UPDATE grievances
+                SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
+                    resolution_date = NULL, resolved_at = NULL
+                WHERE grievance_id = ? AND status = ?
+                """,
+                (status, resolution_text, grievance_id, current_status),
+            )
+        if cur.rowcount == 0:
+            self.conn.rollback()
+            raise InvalidStatusTransitionError(
+                f"Concurrent status change on {grievance_id}; officer update rejected."
+            )
         self.conn.execute(
             """
             INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
@@ -1545,9 +2121,9 @@ class GrievanceDB:
                 self.conn.execute(
                     "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
                     (
-                        f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}",
+                        f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}-{secrets.token_hex(2)}",
                         gid,
-                        f"[{gid}] Group {row['incident_group_id']} update ({status}): {resolution_text}",
+                        f"[{gid}] Status update ({status}): {resolution_text}",
                         now_iso,
                     ),
                 )

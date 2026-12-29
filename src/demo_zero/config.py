@@ -57,6 +57,28 @@ def parse_officer_tokens(raw_tokens: str, fallback_token: str = "") -> dict[str,
     return out
 
 
+def _parse_bool_env(name: str, default: bool = True) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean for {name}: {raw!r}")
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    val = int(raw.strip())
+    if val < 1:
+        raise ValueError(f"{name} must be >= 1, got {val}")
+    return val
+
+
 @dataclass(frozen=True)
 class Settings:
     xkiro_api_key: str
@@ -93,6 +115,9 @@ class Settings:
     qdrant_collection: str = "axiom_grievances"
     sarvam_api_key: str = ""
     sarvam_stt_model: str = "saaras:v4"
+    enable_dup_time_window: bool = True
+    dup_window_days: int = 7
+    langfuse_public_traces: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -156,6 +181,9 @@ class Settings:
             qdrant_url=os.getenv("QDRANT_URL", "").strip().rstrip("/"),
             qdrant_api_key=os.getenv("QDRANT_API_KEY", "").strip(),
             qdrant_collection=os.getenv("QDRANT_COLLECTION", "axiom_grievances").strip() or "axiom_grievances",
+            enable_dup_time_window=_parse_bool_env("ENABLE_DUP_TIME_WINDOW", True),
+            dup_window_days=_parse_positive_int_env("DUP_WINDOW_DAYS", 7),
+            langfuse_public_traces=_parse_bool_env("LANGFUSE_PUBLIC_TRACES", False),
         )
 
     def missing_keys(self, require_xkiro: bool = True, require_gemini: bool | None = None) -> list[str]:

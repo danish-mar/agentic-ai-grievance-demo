@@ -627,50 +627,58 @@
         ? 'text-[11.5px] font-semibold px-3 py-1 rounded-full bg-[#e6f4ee] text-[#1f6b56] border border-[#1f6b56]/20'
         : 'text-[11.5px] font-semibold px-3 py-1 rounded-full bg-[#fde8e8] text-[#b42318] border border-red-200';
 
-      document.getElementById('resConf').textContent = `Confidence: ${(out.signals.confidence * 100).toFixed(1)}%`;
+      document.getElementById('resConf').textContent = out.signals ? `Confidence: ${(out.signals.confidence * 100).toFixed(1)}%` : 'Submitted';
       document.getElementById('resCatDept').textContent =
         `${out.category.category_id} (${out.category.subcategory}) → ${out.department.department_id} (${out.department.department_name})`;
 
+      const sig = out.signals || {};
       document.getElementById('resSignalPills').innerHTML = `
-        <span class="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#eef3f7] text-[#0f1f30]">Mood: ${esc(out.signals.sentiment)}</span>
-        <span class="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#eef3f7] text-[#33465a]">Priority: ${esc(out.signals.priority)}</span>
-        <span class="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#eef3f7] text-[#33465a]">Urgency: ${esc(out.signals.urgency)}</span>
-        <span class="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#eef3f7] text-[#33465a]">Scope: ${esc(out.signals.affected_scope)}</span>
-        ${out.signals.contains_pii ? '<span class="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#fef3dc] text-[#c26d09]">PII Screened</span>' : ''}
+        <span class="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#eef3f7] text-[#33465a]">Priority: ${esc(out.priority || sig.priority || 'MEDIUM')}</span>
+        ${sig.sentiment ? `<span class="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#eef3f7] text-[#0f1f30]">Mood: ${esc(sig.sentiment)}</span>` : ''}
+        ${sig.urgency ? `<span class="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#eef3f7] text-[#33465a]">Urgency: ${esc(sig.urgency)}</span>` : ''}
+        ${sig.affected_scope ? `<span class="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#eef3f7] text-[#33465a]">Scope: ${esc(sig.affected_scope)}</span>` : ''}
       `;
       document.getElementById('resSummary').textContent = out.ai_summary || '';
       renderAuditTrail(out.audit_logs || []);
 
-      document.getElementById('top2Bars').innerHTML = out.signals.top2.map(c => {
-        const pct = Math.max(2, Math.round(c.prob * 100));
-        const col = c.sensitive ? 'bg-[#b42318]' : 'bg-[#1f6b56]';
-        return `<div class="space-y-1">
-          <div class="flex justify-between text-[12px] font-mono tabular">
-            <span>${esc(c.category_id)} ${c.sensitive ? '(sensitive)' : ''}</span>
-            <span>${(c.prob * 100).toFixed(1)}%</span>
-          </div>
-          <div class="h-1.5 rounded-full bg-slate-200/80 overflow-hidden">
-            <div class="h-full ${col} bar-fill" style="width:${pct}%"></div>
-          </div>
-        </div>`;
-      }).join('');
+      const top2 = sig.top2 || [];
+      document.getElementById('top2Bars').innerHTML = top2.length
+        ? top2.map(c => {
+          const pct = Math.max(2, Math.round(c.prob * 100));
+          const col = c.sensitive ? 'bg-[#b42318]' : 'bg-[#1f6b56]';
+          return `<div class="space-y-1">
+            <div class="flex justify-between text-[12px] font-mono tabular">
+              <span>${esc(c.category_id)} ${c.sensitive ? '(sensitive)' : ''}</span>
+              <span>${(c.prob * 100).toFixed(1)}%</span>
+            </div>
+            <div class="h-1.5 rounded-full bg-slate-200/80 overflow-hidden">
+              <div class="h-full ${col} bar-fill" style="width:${pct}%"></div>
+            </div>
+          </div>`;
+        }).join('')
+        : '<div class="text-[12px] text-[#7a8da1]">Internal classification details are visible in the Operations Console.</div>';
 
-      document.getElementById('resPolicy').textContent = (out.policy_reasons || []).join(' | ');
+      document.getElementById('resPolicy').textContent = (out.policy_reasons || []).join(' | ') || 'Policy gate evaluated (details visible to officers).';
       document.getElementById('resPrec').textContent =
-        (out.precedents || []).map(p => `${p.grievance_id} (${p.similarity})`).join(', ') || 'None';
-      document.getElementById('resDup').textContent = out.duplicate
-        ? `${out.duplicate.matched_id} → Group ${out.duplicate.group_id} (SUGGESTED — pending officer approval)`
-        : 'None';
-      document.getElementById('resSla').textContent = `${out.sla.risk_tier} — ${out.sla.reason}`;
-      document.getElementById('resWebhook').textContent =
-        `${out.work_order.work_order_id} → ${out.work_order.mock_webhook_id}`;
+        typeof out.grounding_count === 'number'
+          ? (out.grounding_count > 0 ? `${out.grounding_count} similar previously resolved complaint(s) reviewed` : 'None')
+          : ((out.precedents || []).map(p => `${p.grievance_id} (${p.similarity})`).join(', ') || 'None');
+      document.getElementById('resDup').textContent = out.duplicate_detected
+        ? 'Possible duplicate detected — queued for officer review'
+        : (out.duplicate ? `${out.duplicate.matched_id} → Group ${out.duplicate.group_id} (SUGGESTED — pending officer approval)` : 'None');
+      document.getElementById('resSla').textContent = out.sla && out.sla.risk_tier
+        ? `${out.sla.risk_tier} — ${out.sla.reason}`
+        : `Target due date: ${out.due_date || (out.sla && out.sla.due_date) || '—'}`;
+      document.getElementById('resWebhook').textContent = out.work_order
+        ? `${out.work_order.work_order_id} → ${out.work_order.mock_webhook_id}`
+        : 'Dispatched to department queue';
       document.getElementById('resToken').textContent = currentTicketToken || '(not returned)';
 
       const traceEl = document.getElementById('resTrace');
       const safeTrace = safeHref(out.langfuse_trace_url);
       traceEl.innerHTML = safeTrace
         ? `<a href="${safeTrace}" target="_blank" rel="noopener noreferrer" class="text-[#1f6b56] underline font-mono break-all">${esc(out.langfuse_trace_url)}</a>`
-        : 'Not configured';
+        : 'Internal trace (visible in Operations Console)';
 
       const replyBox = document.getElementById('resReplyBox');
       if (out.resolution_text) {
@@ -785,19 +793,32 @@
       const traceHtml = safeTrackTrace
         ? `<a href="${safeTrackTrace}" target="_blank" rel="noopener noreferrer" class="text-[#1f6b56] underline font-mono break-all">${esc(data.langfuse_trace_url)}</a>`
         : '—';
+      const queueLabel = data.review_queue ? ` (${esc(data.review_queue)})` : '';
       box.innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="font-mono font-bold text-[#0f1f30]">${esc(data.grievance_id)} · ${esc(data.status)} (${esc(data.review_queue)})</span>
+          <span class="font-mono font-bold text-[#0f1f30]">${esc(data.grievance_id)} · ${esc(data.status)}${queueLabel}</span>
           <span class="text-[#5f7185] font-medium">${esc(data.department_name)}</span>
         </div>
         <p class="text-[#33465a]">${esc(data.masked_text || '')}</p>
         ${data.resolution_text ? `<div class="rounded-lg bg-[#e6f4ee] border border-[#1f6b56]/25 p-3 text-[#0f1f30]">${esc(data.resolution_text)}</div>` : ''}
-        <div class="text-[11px] text-[#5f7185]"><strong>Trace:</strong> ${traceHtml}</div>
+        ${safeTrackTrace ? `<div class="text-[11px] text-[#5f7185]"><strong>Trace:</strong> ${traceHtml}</div>` : ''}
         <div class="text-[11px] text-[#5f7185]"><strong>Updates:</strong><ul class="list-disc pl-4 mt-1 space-y-0.5">${notifs}</ul></div>
-        ${tok ? `<div class="flex gap-2 pt-1">
-          ${data.status !== 'Closed' ? `<button id="trackConfirmBtn" data-id="${esc(data.grievance_id)}" data-tok="${esc(tok)}" class="btn-tap px-3.5 py-1.5 rounded-full bg-[#1f6b56] text-white text-[11.5px] font-semibold">Confirm Fixed</button>` : ''}
-          <button id="trackDisputeBtn" data-id="${esc(data.grievance_id)}" data-tok="${esc(tok)}" class="btn-tap px-3.5 py-1.5 rounded-full bg-white border border-red-200 text-[#b42318] text-[11.5px] font-semibold">Dispute (Reopen)</button>
-        </div>` : ''}
+        ${tok ? (() => {
+          const allowed = Array.isArray(data.allowed_citizen_transitions)
+            ? data.allowed_citizen_transitions
+            : ((data.status === 'Pending Citizen Confirmation' || data.status === 'Resolved')
+                ? ['Closed', 'In Progress']
+                : (data.status === 'Closed' ? ['In Progress'] : []));
+          const canConfirm = allowed.includes('Closed');
+          const canDispute = allowed.includes('In Progress');
+          if (!canConfirm && !canDispute) {
+            return `<div class="text-[11px] text-[#5f7185] pt-1">Under officer review — confirmation and dispute unlock once a resolution is submitted.</div>`;
+          }
+          return `<div class="flex gap-2 pt-1">
+            ${canConfirm ? `<button id="trackConfirmBtn" data-id="${esc(data.grievance_id)}" data-tok="${esc(tok)}" class="btn-tap px-3.5 py-1.5 rounded-full bg-[#1f6b56] text-white text-[11.5px] font-semibold">Confirm Fixed</button>` : ''}
+            ${canDispute ? `<button id="trackDisputeBtn" data-id="${esc(data.grievance_id)}" data-tok="${esc(tok)}" class="btn-tap px-3.5 py-1.5 rounded-full bg-white border border-red-200 text-[#b42318] text-[11.5px] font-semibold">Dispute (Reopen)</button>` : ''}
+          </div>`;
+        })() : ''}
       `;
       const cb = document.getElementById('trackConfirmBtn');
       if (cb) cb.addEventListener('click', () => confirmResolution(cb.dataset.id, cb.dataset.tok));
