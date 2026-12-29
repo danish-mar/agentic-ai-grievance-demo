@@ -18,7 +18,7 @@ from .config import Settings
 from .db import GrievanceDB, InvalidStatusTransitionError, allowed_transitions_for
 from .decision import DecisionEngine, build_decision_engine
 from .embeddings import EmbeddingProvider
-from .intake import XKiroIntake
+from .intake import IntakeIncompleteError, XKiroIntake
 from .observability import TraceRecorder, mask_value, redact_unrelated_ticket_refs
 from .policy import scrub_pii
 from .pipeline import process_confirmed_grievance
@@ -501,6 +501,12 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                     sarvam_api_key=settings.sarvam_api_key,
                     sarvam_stt_model=settings.sarvam_stt_model,
                 )
+                if len(res.raw_text) > MAX_TEXT_CHARS or len(res.normalized_english) > MAX_TEXT_CHARS:
+                    raise IntakeIncompleteError("voice transcript exceeds the complaint length limit")
+            except IntakeIncompleteError:
+                return jsonify(
+                    {"error": "The voice note was too long or unclear. Please record a shorter note or type your complaint."}
+                ), 422
             except Exception as exc:
                 req_id = uuid.uuid4().hex[:8]
                 logger.warning("parse_audio failed req_id=%s err_type=%s", req_id, type(exc).__name__)

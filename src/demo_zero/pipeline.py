@@ -16,6 +16,7 @@ from .policy import (
     assess_sla_risk,
     compute_holistic_priority,
     evaluate_policy_gate,
+    is_untranslated,
     screen_sensitive_terms,
     scrub_pii,
 )
@@ -110,6 +111,10 @@ def process_confirmed_grievance(
     sensitive_term_hits = sorted(
         set(screen_sensitive_terms(raw_text)) | set(screen_sensitive_terms(normalized_english))
     )
+
+    forced_review_reasons: list[str] = []
+    if is_untranslated(normalized_english):
+        forced_review_reasons.append("UNTRANSLATED_TEXT: English translation is missing; an officer must read the original.")
 
     dec: DecisionResult | None = None
     fallback_reason: str | None = None
@@ -392,6 +397,7 @@ def process_confirmed_grievance(
             sensitive_retrieval_status=sensitive_res["status"],
             sensitive_retrieval_error=sensitive_res.get("error"),
             has_sensitive_term_hit=bool(sensitive_term_hits),
+            forced_review_reasons=forced_review_reasons,
             conf_threshold=settings.confidence_threshold,
             top2_prob_floor=settings.top2_sensitive_floor,
             rag_sim_floor=settings.rag_sim_floor,
