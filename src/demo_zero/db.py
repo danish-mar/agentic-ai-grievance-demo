@@ -1563,7 +1563,8 @@ class GrievanceDB:
             """
             UPDATE grievances
             SET status = 'In Progress', review_queue = 'HUMAN_REVIEW', disputed = 1,
-                ai_auto_closed = 0, citizen_feedback = ?
+                ai_auto_closed = 0, citizen_feedback = ?,
+                resolution_date = NULL, resolved_at = NULL
             WHERE grievance_id = ?
             """,
             (f"Disputed: {reason}", grievance_id),
@@ -1668,18 +1669,28 @@ class GrievanceDB:
             return None
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        res_date = now.date().isoformat() if status in {"Resolved", "Closed"} else None
-        res_at = now_iso if status in {"Resolved", "Closed"} else None
-        self.conn.execute(
-            """
-            UPDATE grievances
-            SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
-                resolution_date = COALESCE(?, resolution_date),
-                resolved_at = COALESCE(?, resolved_at)
-            WHERE grievance_id = ?
-            """,
-            (status, resolution_text, res_date, res_at, grievance_id),
-        )
+        if status in {"Resolved", "Closed"}:
+            self.conn.execute(
+                """
+                UPDATE grievances
+                SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
+                    resolution_date = COALESCE(?, resolution_date),
+                    resolved_at = COALESCE(?, resolved_at)
+                WHERE grievance_id = ?
+                """,
+                (status, resolution_text, now.date().isoformat(), now_iso, grievance_id),
+            )
+        else:
+            # Reopening clears authoritative resolution timestamps while preserving historical audit_logs.
+            self.conn.execute(
+                """
+                UPDATE grievances
+                SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
+                    resolution_date = NULL, resolved_at = NULL
+                WHERE grievance_id = ?
+                """,
+                (status, resolution_text, grievance_id),
+            )
         self.conn.execute(
             """
             INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)

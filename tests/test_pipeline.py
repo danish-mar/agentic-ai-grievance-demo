@@ -1565,6 +1565,30 @@ def test_c02_utc_timestamps_migration_and_pg_julianday_hardening(tmp_path: Path)
         assert closed is not None
         assert closed["resolved_at"] is not None and closed["resolved_at"].endswith("+00:00")
         assert closed["resolution_date"] is not None
+
+        # Reopening via dispute clears resolution_date & resolved_at while preserving audit history
+        audit_count_before_dispute = len(closed["audit_logs"])
+        disputed = db.dispute_grievance(saved["grievance_id"], reason="Issue returned")
+        assert disputed is not None
+        assert disputed["status"] == "In Progress"
+        assert disputed["resolution_date"] is None
+        assert disputed["resolved_at"] is None
+        assert len(disputed["audit_logs"]) == audit_count_before_dispute + 1
+        assert any(a["action"] == "CITIZEN_CONFIRM" for a in disputed["audit_logs"])
+        assert any(a["action"] == "DISPUTE_REOPEN" for a in disputed["audit_logs"])
+
+        # Re-resolve then reopen via officer_update_status clears timestamps while preserving audit history
+        resolved_again = db.officer_update_status(saved["grievance_id"], "Resolved", "Fixed again")
+        assert resolved_again is not None
+        assert resolved_again["resolution_date"] is not None
+        assert resolved_again["resolved_at"] is not None
+        audit_count_before_reopen = len(resolved_again["audit_logs"])
+        reopened = db.officer_update_status(saved["grievance_id"], "In Progress", "Reopened for inspection")
+        assert reopened is not None
+        assert reopened["resolution_date"] is None
+        assert reopened["resolved_at"] is None
+        assert len(reopened["audit_logs"]) == audit_count_before_reopen + 1
+        assert any(a["action"] == "OFFICER_UPDATE" and "Resolved" in a["reasoning"] for a in reopened["audit_logs"])
     finally:
         db.close()
 
