@@ -3003,3 +3003,50 @@ def test_f03_unclassified_lifecycle_guard_and_dispute_safety(tmp_path: Path) -> 
     reopened = client.post(f"/api/grievances/{gid}/dispute", headers={"X-Ticket-Token": tok}, json={"reason": "Still broken"})
     assert reopened.status_code == 200
     assert reopened.get_json()["status"] == "In Progress"
+
+
+def test_low_confidence_hold_below_50_percent_preserves_080_threshold(tmp_path: Path) -> None:
+    s = _test_settings(tmp_path)
+    assert s.confidence_threshold == 0.80
+    assert s.protected_triage_conf_floor == 0.50
+    seed_db = GrievanceDB(s.db_path)
+    seed_db.seed_from_csvs(s.csv_dir)
+    routine = _pick_category_row(seed_db.get_categories(), "C008", sensitive=False)
+    seed_db.close()
+
+    class _ConfEngine:
+        MODEL_NAME = "stub-lowconf"
+
+        def __init__(self, conf: float) -> None:
+            self._conf = conf
+
+        def evaluate(self, _text: str) -> DecisionResult:
+            return _decision(category_id=routine["category_id"], confidence=self._conf, urgency="MEDIUM", scope="INDIVIDUAL")
+
+    officer = {"X-Officer-Token": "test-officer-secret"}
+    app_low = create_app(settings=s, decision_engine_override=_ConfEngine(0.49))
+    c_low = app_low.test_client()
+    r_low = c_low.post(
+        "/api/grievances",
+        json={"raw_text": "Pothole near bus depot.", "normalized_english": "Pothole near bus depot.", "broad_location_taluka": "Bhokar", "broad_location_locality": "Depot"},
+    ).get_json()
+    off_low = c_low.get(f"/api/grievances/{r_low['grievance_id']}", headers=officer).get_json()
+    assert off_low["category_id"] is None and off_low["department_id"] is None
+    assert "LOW_CONFIDENCE_PROTECTED_HOLD" in off_low["policy_rule_applied"]
+
+    (tmp_path / "mid").mkdir()
+    s2 = _test_settings(tmp_path / "mid")
+    seed_db2 = GrievanceDB(s2.db_path)
+    seed_db2.seed_from_csvs(s2.csv_dir)
+    routine2 = _pick_category_row(seed_db2.get_categories(), "C008", sensitive=False)
+    seed_db2.close()
+    app_mid = create_app(settings=s2, decision_engine_override=_ConfEngine(0.50))
+    c_mid = app_mid.test_client()
+    r_mid = c_mid.post(
+        "/api/grievances",
+        json={"raw_text": "Pothole near bus depot.", "normalized_english": "Pothole near bus depot.", "broad_location_taluka": "Bhokar", "broad_location_locality": "Depot"},
+    ).get_json()
+    off_mid = c_mid.get(f"/api/grievances/{r_mid['grievance_id']}", headers=officer).get_json()
+    assert off_mid["review_queue"] == "HUMAN_REVIEW"
+    assert off_mid["category_id"] == routine2["category_id"]
+    assert off_mid["department_id"] == routine2["responsible_department_id"]

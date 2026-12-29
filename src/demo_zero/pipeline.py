@@ -406,25 +406,34 @@ def process_confirmed_grievance(
         )
         post_ms = (time.perf_counter() - t_post0) * 1000.0
 
-        # D-01 sensitive protection: if an independent sensitive/unverified-safety signal fires
-        # while the predicted category is NOT already marked sensitive or identity_hiding, hold
-        # the complaint in D-03's protected manual-triage queue with zero departmental dispatch.
+        # D-01 sensitive protection + low-confidence hold: if an independent sensitive/unverified-safety
+        # signal fires OR AI confidence is below the separate protective routing floor (default 0.50,
+        # without changing the 0.80 auto-resolve threshold) while the predicted category is NOT already
+        # marked sensitive or identity_hiding, hold the complaint in D-03's protected manual-triage
+        # queue with zero departmental dispatch.
         cat_is_protected = bool(category["sensitive"]) or bool(category["identity_hiding"])
         has_external_sensitive_signal = any(
             r.startswith(_SENSITIVE_GUARD_PREFIXES) for r in reasons
         )
-        hold_for_protected_triage = has_external_sensitive_signal and not cat_is_protected
+        low_confidence_hold = float(active_dec.confidence) < float(settings.protected_triage_conf_floor)
+        hold_for_protected_triage = (has_external_sensitive_signal or low_confidence_hold) and not cat_is_protected
 
         if hold_for_protected_triage:
             orig_cat_id = category["category_id"]
             orig_dept_id = department["department_id"]
             orig_conf = active_dec.confidence
             orig_top2 = [f"{c.category_id}:{c.prob:.2f}" for c in active_dec.top2_candidates]
-            reasons = [
-                "PROTECTED_TRIAGE_HOLD: Sensitive or unverified-safety signal conflicted with a non-sensitive predicted category; held without departmental dispatch until officer review.",
-                *reasons,
-            ]
-            fallback_code = "PROTECTED_TRIAGE_HOLD"
+            hold_headers: list[str] = []
+            if has_external_sensitive_signal:
+                hold_headers.append(
+                    "PROTECTED_TRIAGE_HOLD: Sensitive or unverified-safety signal conflicted with a non-sensitive predicted category; held without departmental dispatch until officer review."
+                )
+            if low_confidence_hold:
+                hold_headers.append(
+                    f"LOW_CONFIDENCE_PROTECTED_HOLD: AI confidence {orig_conf:.2f} < protective threshold {settings.protected_triage_conf_floor:.2f}; held without departmental dispatch until officer review."
+                )
+            reasons = [*hold_headers, *reasons]
+            fallback_code = "PROTECTED_TRIAGE_HOLD" if has_external_sensitive_signal else "LOW_CONFIDENCE_PROTECTED_HOLD"
             priority = "HIGH" if priority in {"LOW", "MEDIUM"} else priority
             sla_risk = SLAAssessment(
                 risk_tier="UNASSESSED",
