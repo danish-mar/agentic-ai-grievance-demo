@@ -2116,14 +2116,22 @@ class GrievanceDB:
                 "SELECT grievance_id FROM grievances WHERE incident_group_id = ?",
                 (row["incident_group_id"],),
             ).fetchall()
+            from .policy import scrub_pii
+
+            safe_own_note = scrub_pii(resolution_text) if resolution_text else ""
             for idx, lr in enumerate(linked):
                 gid = lr["grievance_id"]
+                if gid == grievance_id:
+                    msg = f"[{gid}] Status update ({status}): {safe_own_note}" if safe_own_note else f"[{gid}] Status update ({status})."
+                else:
+                    # D-02 privacy fix: never leak one ticket's officer note to other citizens in the group.
+                    msg = f"[{gid}] Status update ({status})."
                 self.conn.execute(
                     "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
                     (
                         f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}-{secrets.token_hex(2)}",
                         gid,
-                        f"[{gid}] Status update ({status}): {resolution_text}",
+                        msg,
                         now_iso,
                     ),
                 )

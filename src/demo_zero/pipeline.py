@@ -146,17 +146,12 @@ def process_confirmed_grievance(
                 None,
             )
             if cat_match:
-                base_res = cat_match["resolution_text"].strip().rstrip(".")
-                if base_res.startswith("Work order WO-"):
-                    base_res = ""
                 note = policy_note.strip().rstrip(".")
-                if note and note.lower() in base_res.lower():
-                    note = ""
-                parts = [f"Work order WO-{grievance_id} dispatched;"]
-                if base_res:
-                    parts.append(f"Based on similar previously resolved complaints: {base_res}.")
-                else:
-                    parts.append("Based on similar previously resolved complaints.")
+                # D-02 privacy fix: never copy another ticket's free-text officer note to a new citizen.
+                parts = [
+                    f"Work order WO-{grievance_id} dispatched;",
+                    "Based on similar previously resolved complaints.",
+                ]
                 if note:
                     parts.append(f"({note}.)")
                 parts.append("Please confirm once resolved or dispute to reopen.")
