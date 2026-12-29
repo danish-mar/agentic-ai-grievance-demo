@@ -2341,6 +2341,8 @@ def test_c05_split_bucket_a_safety_fail_closed_and_embedding_reuse(tmp_path: Pat
         assert any(r.startswith("SENSITIVE_RETRIEVAL_FAILED:") for r in reasons_fail)
 
         # 5. Identical complaint text & locality across DIFFERENT talukas resolves to CROSS_AREA
+        # (Seed an explicit open routine ticket; step 3's sensitive-guarded ticket is rightly held unclassified.)
+        _seed("G-OPEN-BHOKAR", "valid routine 0", routine_cat, r_dept, status="In Progress")
         db.embedder = _ControlledEmbedder()
         dup_cross = db.find_duplicate_candidate(
             "valid routine 0",
@@ -2781,3 +2783,45 @@ def test_d03_manual_triage_core_contract(tmp_path: Path) -> None:
     ).status_code == 409
     wos_after = [w for w in client.get("/api/console/work-orders", headers=officer).get_json()["items"] if w["grievance_id"] == gid]
     assert len(wos_after) == 1
+
+
+def test_d01_sensitive_signal_holds_unprotected_prediction_without_dispatch(tmp_path: Path) -> None:
+    settings = _test_settings(tmp_path)
+    seed_db = GrievanceDB(settings.db_path)
+    seed_db.seed_from_csvs(settings.csv_dir)
+    routine = _pick_category_row(seed_db.get_categories(), "C008", sensitive=False)
+    seed_db.close()
+
+    class _WrongRoutineEngine:
+        MODEL_NAME = "stub-d01"
+
+        def evaluate(self, _text: str) -> DecisionResult:
+            return _decision(category_id=routine["category_id"], confidence=0.18, urgency="MEDIUM", scope="INDIVIDUAL")
+
+    app = create_app(settings=settings, decision_engine_override=_WrongRoutineEngine())
+    client = app.test_client()
+    officer = {"X-Officer-Token": "test-officer-secret"}
+    resp = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "Someone is sexually harassing students near the college. My name is Asha Test.",
+            "normalized_english": "Someone is sexually harassing students near the college. My name is Asha Test.",
+            "language": "en",
+            "broad_location_taluka": "TestTaluka",
+            "broad_location_locality": "College",
+            "ai_summary": "Harassment complaint.",
+            "intake_model": "stub",
+            "intake_ms": 2.0,
+        },
+    )
+    assert resp.status_code == 201
+    gid = resp.get_json()["grievance_id"]
+    off = client.get(f"/api/grievances/{gid}", headers=officer).get_json()
+    assert off["sensitive"] == 1
+    assert off["identity_hiding"] == 1
+    assert off["category_id"] is None
+    assert off["department_id"] is None
+    assert "PROTECTED_TRIAGE_HOLD" in off["policy_rule_applied"]
+    assert any(a["action"] == "ROUTE_PROTECTED_TRIAGE" and routine["category_id"] in a["reasoning"] for a in off["audit_logs"])
+    wos = [w for w in client.get("/api/console/work-orders", headers=officer).get_json()["items"] if w["grievance_id"] == gid]
+    assert wos == []

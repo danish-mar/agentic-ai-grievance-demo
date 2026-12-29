@@ -40,6 +40,14 @@ def _provider_exception_types() -> tuple[type[BaseException], ...]:
 
 _PROVIDER_ERRORS = _provider_exception_types()
 _MALFORMED_ERRORS = (KeyError, ValueError, TypeError, AttributeError, json.JSONDecodeError)
+_SENSITIVE_GUARD_PREFIXES = (
+    "MULTILINGUAL_TERM_SCREEN:",
+    "SENSITIVE_NEIGHBOR_GUARD:",
+    "RAG_SENSITIVE_GUARD:",
+    "SENSITIVE_RETRIEVAL_FAILED:",
+    "SENSITIVE_RETRIEVAL_INCOMPLETE:",
+    "SENSITIVE_RETRIEVAL_UNAVAILABLE:",
+)
 
 
 def _validate_decision_result(dec: Any) -> str | None:
@@ -386,6 +394,103 @@ def process_confirmed_grievance(
             pii_prob_floor=settings.pii_prob_floor,
         )
         post_ms = (time.perf_counter() - t_post0) * 1000.0
+
+        # D-01 sensitive protection: if an independent sensitive/unverified-safety signal fires
+        # while the predicted category is NOT already marked sensitive or identity_hiding, hold
+        # the complaint in D-03's protected manual-triage queue with zero departmental dispatch.
+        cat_is_protected = bool(category["sensitive"]) or bool(category["identity_hiding"])
+        has_external_sensitive_signal = any(
+            r.startswith(_SENSITIVE_GUARD_PREFIXES) for r in reasons
+        )
+        hold_for_protected_triage = has_external_sensitive_signal and not cat_is_protected
+
+        if hold_for_protected_triage:
+            orig_cat_id = category["category_id"]
+            orig_dept_id = department["department_id"]
+            orig_conf = active_dec.confidence
+            orig_top2 = [f"{c.category_id}:{c.prob:.2f}" for c in active_dec.top2_candidates]
+            reasons = [
+                "PROTECTED_TRIAGE_HOLD: Sensitive or unverified-safety signal conflicted with a non-sensitive predicted category; held without departmental dispatch until officer review.",
+                *reasons,
+            ]
+            fallback_code = "PROTECTED_TRIAGE_HOLD"
+            priority = "HIGH" if priority in {"LOW", "MEDIUM"} else priority
+            sla_risk = SLAAssessment(
+                risk_tier="UNASSESSED",
+                alert=True,
+                reason="Pending protected manual category classification.",
+            )
+            masked = scrub_pii(normalized_english)
+            grievance_id = db.next_grievance_id()
+            dup_stats = dict(getattr(db, "last_duplicate_stats", {}) or {})
+            dup_warn = ""
+            if dup_stats.get("skipped_missing_embedding", 0) > 0:
+                dup_warn = (
+                    f"; DupScanPartial(skipped={dup_stats['skipped_missing_embedding']}"
+                    f"/{dup_stats.get('eligible_count', 0)}, model={dup_stats.get('query_model')})"
+                )
+            a2_note = (
+                f"; A2Status={sensitive_res['status']}"
+                f"(scored={sensitive_res['scored_count']}/{sensitive_res['eligible_count']}, "
+                f"missing={sensitive_res['missing_embedding_count']}, matches={len(sensitive_precedents)})"
+            )
+            total_ai_ms = intake_ms + active_dec.latency_ms + post_ms
+            t_db0 = time.perf_counter()
+            saved = db.save_ticket_bundle(
+                grievance_id=grievance_id,
+                raw_text=raw_text,
+                normalized_text=normalized_english,
+                masked_text=masked,
+                language=language,
+                intake_channel=intake_channel,
+                category=None,
+                department=None,
+                taluka=taluka,
+                locality=locality,
+                decision="HUMAN_REVIEW",
+                priority=priority,
+                urgency=None,
+                affected_scope=None,
+                sentiment=None,
+                confidence=None,
+                ai_summary=f"[AI-Assisted Estimate] {ai_summary}",
+                policy_reasons=reasons,
+                precedent_ids=[p["grievance_id"] for p in sensitive_precedents],
+                duplicate_match=None,
+                sla_risk_tier=sla_risk.risk_tier,
+                sla_risk_reason=sla_risk.reason,
+                sla_alert=True,
+                resolution_text=None,
+                audit_reasoning=(
+                    f"Decision=HUMAN_REVIEW; HeldForProtectedTriage=True; "
+                    f"PredictedCategory={orig_cat_id} ({orig_conf:.2f}); PredictedDept={orig_dept_id}; "
+                    f"Top2={orig_top2}; Precedents={[p['grievance_id'] for p in sensitive_precedents]}; "
+                    f"Reasons={reasons}{a2_note}{dup_warn}"
+                ),
+                total_latency_ms=total_ai_ms,
+                model_name=active_dec.model,
+                sensitive_override=True,
+                identity_hiding_override=True,
+                audit_action="ROUTE_PROTECTED_TRIAGE",
+            )
+            db_ms = (time.perf_counter() - t_db0) * 1000.0
+            return (
+                None,
+                None,
+                sensitive_precedents,
+                None,
+                sla_risk,
+                priority,
+                "HUMAN_REVIEW",
+                reasons,
+                None,
+                masked,
+                post_ms,
+                db_ms,
+                total_ai_ms,
+                None,
+                True,
+            ), saved
 
         masked = scrub_pii(normalized_english)
         if category["identity_hiding"] or active_dec.contains_pii:
