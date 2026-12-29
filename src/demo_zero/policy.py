@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,16 +29,69 @@ DEVANAGARI_NAME_INTRO_RE = re.compile(
 )
 
 # Independent escalate-only multilingual safety screen (defense-in-depth alongside System 1 + RAG).
+# Text is normalized to canonical NFC (with precomposed Devanagari nukta folded) before matching.
+_NUKTA_FOLD_TABLE = str.maketrans(
+    {
+        "\u0958": "\u0915\u093c",  # क़
+        "\u0959": "\u0916\u093c",  # ख़
+        "\u095a": "\u0917\u093c",  # ग़
+        "\u095b": "\u091c\u093c",  # ज़
+        "\u095c": "\u0921\u093c",  # ड़
+        "\u095d": "\u0922\u093c",  # ढ़
+        "\u095e": "\u092b\u093c",  # फ़
+        "\u095f": "\u092f\u093c",  # य़
+    }
+)
+
 SENSITIVE_TERMS_RE = re.compile(
-    r"\b(?:harass(?:ment|ing|ed)?|molest(?:ed|ation)?|stalk(?:ing|er)?|abuse[sd]?|assault(?:ed)?|"
-    r"rape|sexual|threat(?:en(?:ed|ing)?)?|suicide|self[\s-]?harm|kill\s+me|"
-    r"child\s+(?:safety|abuse|labour|labor|protection)|minor\s+(?:abuse|harass)|"
-    r"bribe|bribery|corrupt(?:ion)?|extort(?:ion)?|"
-    r"live\s+wire|exposed\s+wire|electrocution|electric\s+shock|sparking|gas\s+leak|"
-    r"chedchad|chhedchhad|laach|lach|dhamki|atmahatya|bhrashtachar|shoshan|bal[\s-]?shoshan)\b|"
-    r"(?:छेडछाड|अत्याचार|धमकी|आत्महत्या|लाच|भ्रष्टाचार|शोषण|महिला\s*सुरक्षा|बाल\s*सुरक्षा|विजेची\s*तार|शॉक|गॅस\s*गळती)",
+    r"\b(?:"
+    # Harassment, stalking, ragging, sexual misconduct, abuse, assault
+    r"harass(?:ment|ing|ed)?|molest(?:ed|ation)?|stalk(?:ing|er)?|abuse[sd]?|assault(?:ed)?|"
+    r"ragging|eve[\s-]?teas(?:e|ed|ing)?|grop(?:e|ed|ing)|indecent|lewd|obscene|catcall(?:ing)?|"
+    r"peep(?:ing)?|blackmail(?:ing|ed)?|bully(?:ed|ing)?|rape|sexual|"
+    r"inappropriate\s+(?:touch(?:ing)?|behaviou?r|comments?|messages?|photos?|videos?)|"
+    r"touched\s+(?:me|her|him|inappropriately|badly)|"
+    r"(?:follow(?:s|ed|ing)?|chas(?:e|es|ed|ing))\s+(?:me|her|him|(?:(?:female|young|college|school|minor)\s+)?(?:girls?|women|students?|minor|child|kids?))|"
+    r"unsafe\s+for\s+(?:girls?|women|female|students?|children|kids?)|"
+    # Violence, threats, self-harm, intimidation, discrimination, identity-hiding requests
+    r"threat(?:en(?:ed|ing)?)?|intimidat(?:e|ed|ing|ion)|coerc(?:e|ed|ion)|"
+    r"beat(?:en|ing)?\s+(?:me|him|her|us|up|students?|staff|child|minor|woman|worker)|"
+    r"slap(?:ped)?|punch(?:ed)?|weapon|knife|acid\s+attack|domestic\s+violence|dowry|"
+    r"caste\s+(?:abuse|slur|discriminat\w*|harass\w*|violence|atrocity)|atrocity|"
+    r"suicide|self[\s-]?harm|kill\s+me|fear\s+for\s+(?:my|our)\s+(?:life|safety)|life[\s-]?threatening|"
+    r"retaliat(?:e|ed|ion)|whistle[\s-]?blow(?:er|ing)?|"
+    r"hide\s+my\s+(?:name|identity)|keep\s+(?:my\s+)?(?:name|identity)\s+(?:hidden|secret|confidential|anonymous)|"
+    # Child & women safety
+    r"child\s+(?:safety|abuse|labour|labor|protection|marriage|exploitation)|minor\s+(?:abuse|harass\w*)|"
+    # Bribery, corruption, extortion, illegal cash demands (action-verb scoped to avoid billing false positives)
+    r"bribe(?:ry|d|s)?|corrupt(?:ion)?|extort(?:ion|ed|ing)?|kickback(?:s)?|under\s+the\s+table|"
+    r"embezzl(?:e|ed|ement)|fraud(?:ulent)?|misappropriat(?:e|ed|ion)|"
+    r"(?:demand(?:s|ed|ing)?|ask(?:s|ed|ing)?\s+(?:me\s+|us\s+)?for)\s+(?:(?:extra|illegal|more|some|a)\s+)?(?:money|cash|amount|commission|cut|payment|rupees|paisa|paise)\s+to\s+(?:pass|clear|approve|issue|process|sign|release|file|forward|sanction)|"
+    r"forc(?:e|ed|ing)\s+(?:me|us)\s+to\s+pay\s+(?:extra|cash|commission|cut|under\s+the\s+table)|"
+    # Acute physical/electrical/chemical/fire hazards
+    r"live\s+wire|exposed\s+wire|electrocution|electric\s+shock|sparking|short[\s-]?circuit|"
+    r"hanging\s+(?:electric(?:al)?|power|live)\s+wire|open\s+electric(?:al)?\s+(?:box|panel|junction|wire)|"
+    r"transformer\s+spark\w*|gas\s+leak\w*|chemical\s+leak\w*|fire\s+(?:hazard|risk|broke\s+out)|"
+    # Romanized Hindi / Marathi (Hinglish / Minglish)
+    r"ched\s*chad|chhed\s*chhad|chhedkhani|chedkhani|badtameez|badtamiz|peecha|picha|"
+    r"laach|lach|rishwat|rishvat|ghoos|ghus|hafta|vasooli|vasuli|bhrashtachar|"
+    r"dhamki(?:ya|yan)?|atmahatya|shoshan|bal[\s-]?shoshan|dahej|hunda|maar\s*peet|maa?r\s*haa?n|"
+    r"paise\s+(?:mang|maang|magit|ghet)\w*|rakam\s+(?:mang|maang|magit)\w*"
+    r")\b|"
+    # Devanagari (Hindi / Marathi) — intentionally outside \b because matras break word boundaries.
+    r"(?:छेडछाड|छेड़छाड़|छेडखानी|छेड़खानी|पीछा|रैगिंग|रॅगिंग|बदसलूकी|अश्लील|ब्लैकमेल|"
+    r"अत्याचार|धमकी|आत्महत्या|लाच(?:लुचपत|खोरी)?|रिश्वत|घूस|हफ्ता|वसूली|भ्रष्टाचार|शोषण|"
+    r"यौन\s*(?:उत्पीड़न|शोषण|अत्याचार)|लैंगिक\s*(?:छळ|शोषण|अत्याचार)|महिला\s*(?:सुरक्षा|छळ)|"
+    r"बाल\s*सुरक्षा|जातीवाचक|जातीभेद|हुंडा|घरगुती\s*हिंसा|मारहाण|मारपीट|हल्ला|हमला|"
+    r"जीवे\s*मारण्याची\s*धमकी|जीवाला\s*धोका|पैसे\s*(?:माग|मांग)|कमिशन\s*(?:माग|मांग)|"
+    r"ओळख\s*लपवा|नाव\s*गोपनीय|विजेची\s*तार|शॉक|शॉर्ट\s*सर्किट|गॅस\s*गळती|गैस\s*लीक|आग\s*लागली)",
     re.I,
 )
+
+
+def _normalize_for_safety_screen(text: str) -> str:
+    """Canonicalize Unicode (NFC + Devanagari nukta folding) without altering stored complaint text."""
+    return unicodedata.normalize("NFC", text).translate(_NUKTA_FOLD_TABLE)
 
 def is_untranslated(text: str) -> bool:
     """True when most letters are Devanagari, i.e. the English translation step did not happen."""
@@ -67,7 +121,8 @@ def screen_sensitive_terms(text: str) -> list[str]:
     """Deterministic multilingual sensitive-term screen; can only escalate toward HUMAN_REVIEW."""
     if not text:
         return []
-    hits = sorted({m.group(0).strip().lower() for m in SENSITIVE_TERMS_RE.finditer(text)})
+    canonical = _normalize_for_safety_screen(text)
+    hits = sorted({m.group(0).strip().lower() for m in SENSITIVE_TERMS_RE.finditer(canonical)})
     return hits
 
 
