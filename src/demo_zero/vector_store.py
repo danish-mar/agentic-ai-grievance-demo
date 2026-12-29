@@ -88,13 +88,19 @@ class QdrantVectorStore:
                 }
             },
         )
-        # Payload indexes make model/category filtering fast as collections grow.
-        for field in ("model", "grievance_id", "category_id"):
+        # Payload indexes make model/category/safety filtering fast as collections grow.
+        for field, schema in (
+            ("model", "keyword"),
+            ("grievance_id", "keyword"),
+            ("category_id", "keyword"),
+            ("sensitive", "bool"),
+            ("identity_hiding", "bool"),
+        ):
             try:
                 self._request(
                     "PUT",
                     f"/collections/{name}/index",
-                    {"field_name": field, "field_schema": "keyword"},
+                    {"field_name": field, "field_schema": schema},
                 )
             except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
                 pass
@@ -137,14 +143,24 @@ class QdrantVectorStore:
         top_k: int = 10,
         category_id: str | None = None,
         grievance_ids: list[str] | None = None,
+        sensitive_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """Cosine search strictly filtered by active model (and optional category / ID allowlist)."""
+        """Cosine search strictly filtered by active model (and optional category / safety / ID allowlist)."""
         if not query_vec:
             return []
         name = self.ensure_collection(model, len(query_vec))
         must: list[dict[str, Any]] = [{"key": "model", "match": {"value": str(model)}}]
         if category_id:
             must.append({"key": "category_id", "match": {"value": str(category_id)}})
+        if sensitive_only:
+            must.append(
+                {
+                    "should": [
+                        {"key": "sensitive", "match": {"value": True}},
+                        {"key": "identity_hiding", "match": {"value": True}},
+                    ]
+                }
+            )
         if grievance_ids is not None:
             if not grievance_ids:
                 return []

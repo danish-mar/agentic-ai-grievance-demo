@@ -2085,3 +2085,279 @@ def test_c04_bucket_b_excludes_resolved_taluka_isolation_and_high_volume(tmp_pat
         qdb.close()
 
 
+def test_c05_split_bucket_a_safety_fail_closed_and_embedding_reuse(tmp_path: Path) -> None:
+    """C0.5: A1 grounding excludes disputed/invalidated/sensitive/identity-hiding/WO- templates,
+    A2 sensitive search catches cross-category hits despite top-k flooding and invalidation,
+    distinguishes OK(0 matches) vs INCOMPLETE vs FAILED (fail-closed), reuses one query embedding
+    across A1+A2+Bucket-B, enforces exact cosine fallback when Qdrant fails, and confirms identical
+    complaint text across different talukas resolves to CROSS_AREA."""
+    from demo_zero.embeddings import pack_vector
+    from demo_zero.vector_store import QdrantVectorStore
+
+    s = replace(_test_settings(tmp_path), grounding_floor=0.75, rag_sim_floor=0.80)
+
+    class _ControlledEmbedder:
+        """Deterministic 4-dim vectors keyed by marker words so cosine scores are exact."""
+
+        model_name = "test-dense-4"
+        local_model_name = "local-ngram-256"
+        is_remote = True
+
+        def __init__(self) -> None:
+            self.embed_one_calls: list[str] = []
+
+        def _vec(self, text: str) -> list[float]:
+            low = text.lower()
+            if "exact_800" in low:
+                return [0.8, 0.6, 0.0, 0.0]
+            if "just_below_799" in low:
+                return [0.799, (1.0 - 0.799**2) ** 0.5, 0.0, 0.0]
+            if "flood_sens" in low:
+                return [0.84, (1.0 - 0.84**2) ** 0.5, 0.0, 0.0]
+            if "unrelated" in low:
+                return [0.0, 0.0, 1.0, 0.0]
+            return [1.0, 0.0, 0.0, 0.0]
+
+        def embed_batch_with_model(self, texts: list[str]):
+            return [self._vec(t) for t in texts], self.model_name
+
+        def embed_one_with_model(self, text: str):
+            self.embed_one_calls.append(text)
+            return self._vec(text), self.model_name
+
+    embedder = _ControlledEmbedder()
+    db = GrievanceDB(s.db_path, embedder=embedder)
+    try:
+        db.seed_from_csvs(s.csv_dir)
+        cats = db.get_categories()
+        routine_cat = _pick_category_row(cats, "C013", sensitive=False, auto_resolution_allowed=True)
+        sens_cat = _pick_category_row(cats, "C010", sensitive=True, identity_hiding=True)
+        other_dept = db.get_department(sens_cat["responsible_department_id"])
+        r_dept = db.get_department(routine_cat["responsible_department_id"])
+        assert other_dept is not None and r_dept is not None
+
+        # Wipe seeded history rows so similarity scores are strictly deterministic
+        db.conn.execute("DELETE FROM grievance_embeddings")
+        db.conn.execute("DELETE FROM grievances")
+        db.conn.commit()
+
+        def _seed(
+            gid: str,
+            text: str,
+            cat_row: dict,
+            dept_row: dict,
+            *,
+            status: str = "Resolved",
+            res_text: str | None = "Standard desk verification completed.",
+            disputed: int = 0,
+            invalidated: int = 0,
+            sensitive: int | None = None,
+            identity_hiding: int | None = None,
+            actor: str = "HUMAN_OFFICER",
+            taluka: str = "Bhokar",
+            locality: str = "Station Road",
+        ) -> None:
+            s_flag = int(cat_row["sensitive"]) if sensitive is None else sensitive
+            ih_flag = int(cat_row["identity_hiding"]) if identity_hiding is None else identity_hiding
+            db.conn.execute(
+                """
+                INSERT INTO grievances (
+                    grievance_id, raw_text, normalized_text, masked_text, language, intake_channel,
+                    category_id, department_id, broad_location_taluka, broad_location_locality,
+                    status, review_queue, priority, sla_days, sensitive, identity_hiding,
+                    resolution_text, resolution_actor, disputed, precedent_invalidated,
+                    submission_date, submitted_at, data_origin
+                ) VALUES (?, ?, ?, ?, 'en', 'TEST', ?, ?, ?, ?, ?, 'HUMAN_REVIEW', 'LOW', 3, ?, ?, ?, ?, ?, ?, '2026-12-25', '2026-12-25T00:00:00+00:00', 'LIVE_DEMO')
+                """,
+                (
+                    gid, text, text, text, cat_row["category_id"], dept_row["department_id"],
+                    taluka, locality, status, s_flag, ih_flag, res_text, actor, disputed, invalidated,
+                ),
+            )
+            vec = embedder._vec(text)
+            db.conn.execute(
+                "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, 4, ?, '2026-12-25T00:00:00+00:00')",
+                (gid, embedder.model_name, pack_vector(vec)),
+            )
+            db.conn.commit()
+
+        # 1. A1 exclusions: disputed, invalidated, sensitive, identity_hiding, and WO- dispatch templates
+        for i in range(4):
+            _seed(f"G-OK-{i}", f"valid routine {i}", routine_cat, r_dept)
+        _seed("G-DISP", "valid disputed", routine_cat, r_dept, disputed=1)
+        _seed("G-INV", "valid invalidated", routine_cat, r_dept, invalidated=1)
+        _seed("G-WO", "valid wo template", routine_cat, r_dept, res_text="Work order WO-G-999 dispatched.")
+        _seed("G-FLAG-S", "valid routine flagged sens", routine_cat, r_dept, sensitive=1)
+        _seed("G-FLAG-IH", "valid routine flagged ih", routine_cat, r_dept, identity_hiding=1)
+
+        a1 = db.find_grounding_precedents("routine query", routine_cat["category_id"], top_k=10)
+        assert {p["grievance_id"] for p in a1} == {"G-OK-0", "G-OK-1", "G-OK-2", "G-OK-3"}
+
+        # 2. Top-k flooding + invalidated/disputed/open sensitive evidence still caught by A2!
+        _seed(
+            "G-SENS-FLOOD",
+            "flood_sens secret hazard",
+            sens_cat,
+            other_dept,
+            status="In Progress",
+            res_text=None,
+            disputed=1,
+            invalidated=1,
+        )
+        # Threshold boundary records
+        _seed("G-SENS-800", "exact_800 edge", sens_cat, other_dept, sensitive=0, identity_hiding=1)
+        _seed("G-SENS-799", "just_below_799 edge", sens_cat, other_dept, sensitive=1, identity_hiding=0)
+
+        a2 = db.find_sensitive_precedents("routine query", min_similarity=0.80, top_k=5)
+        assert a2["status"] == "OK"
+        assert a2["missing_embedding_count"] == 0
+        matched_ids = {m["grievance_id"] for m in a2["matches"]}
+        assert "G-SENS-FLOOD" in matched_ids   # sim=0.84, invalidated+disputed+open still caught!
+        assert "G-SENS-800" in matched_ids     # sim=0.80 exact inclusive boundary + identity_hiding!
+        assert "G-SENS-799" not in matched_ids # sim=0.799 excluded!
+        assert all(m["raw_text"] == "[MASKED_SENSITIVE_PRECEDENT]" for m in a2["matches"])
+        assert all(m["resolution_text"] is None for m in a2["matches"])
+
+        # 3. Full pipeline catches flooded sensitive precedent & reuses ONE query embedding (+1 for save)
+        class _StubRoutine:
+            MODEL_NAME = "stub"
+
+            def evaluate(self, _text: str) -> DecisionResult:
+                return _decision(category_id=routine_cat["category_id"], confidence=0.95, urgency="LOW", scope="INDIVIDUAL")
+
+        embedder.embed_one_calls.clear()
+        out = process_confirmed_grievance(
+            db=db,
+            decision_engine=_StubRoutine(),
+            settings=s,
+            raw_text="routine query",
+            normalized_english="routine query",
+            language="en",
+            taluka="Bhokar",
+            locality="Station Road",
+            ai_summary="routine query",
+            intake_model="direct",
+            intake_ms=0.0,
+            intake_channel="TEST",
+        )
+        assert out["decision_label"] == "HUMAN_REVIEW"
+        assert any(r.startswith("RAG_SENSITIVE_GUARD:") and "G-SENS-FLOOD" in r for r in out["reasons"])
+        # 1 call shared across A1 + A2 + Bucket-B, plus 1 call inside save_ticket_bundle()
+        assert len(embedder.embed_one_calls) == 2
+
+        # 4. Distinguish OK (0 matches) vs INCOMPLETE (missing embedding) vs FAILED (exception)
+        a2_zero = db.find_sensitive_precedents("unrelated", min_similarity=0.80, top_k=5)
+        assert a2_zero["status"] == "OK" and a2_zero["matches"] == []
+        lbl_ok, _, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id=routine_cat["category_id"], confidence=0.95, urgency="LOW", scope="INDIVIDUAL"),
+            a1,
+            sensitive_precedents=a2_zero["matches"],
+            sensitive_retrieval_status=a2_zero["status"],
+        )
+        assert lbl_ok == "AUTO_RESOLVED"
+
+        # Incomplete coverage fails closed to HUMAN_REVIEW
+        db.conn.execute(
+            "DELETE FROM grievance_embeddings WHERE grievance_id = 'G-SENS-799' AND model = ?",
+            (embedder.model_name,),
+        )
+        db.conn.commit()
+        a2_inc = db.find_sensitive_precedents("unrelated", min_similarity=0.80, top_k=5, ensure_ready=False)
+        assert a2_inc["status"] == "INCOMPLETE" and a2_inc["missing_embedding_count"] == 1
+        lbl_inc, reasons_inc, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id=routine_cat["category_id"], confidence=0.95, urgency="LOW", scope="INDIVIDUAL"),
+            a1,
+            sensitive_precedents=a2_inc["matches"],
+            sensitive_retrieval_status=a2_inc["status"],
+            sensitive_retrieval_error=a2_inc["error"],
+        )
+        assert lbl_inc == "HUMAN_REVIEW"
+        assert any(r.startswith("SENSITIVE_RETRIEVAL_INCOMPLETE:") for r in reasons_inc)
+
+        # Retrieval failure (exception) fails closed to HUMAN_REVIEW with explicit audit reason
+        def _boom(_text: str):
+            raise RuntimeError("embedding backend down")
+
+        db.embedder.embed_one_with_model = _boom  # type: ignore[method-assign]
+        a2_fail = db.find_sensitive_precedents("unrelated", min_similarity=0.80, top_k=5, ensure_ready=False)
+        assert a2_fail["status"] == "FAILED" and "embedding backend down" in (a2_fail["error"] or "")
+        lbl_fail, reasons_fail, _ = evaluate_policy_gate(
+            routine_cat,
+            _decision(category_id=routine_cat["category_id"], confidence=0.95, urgency="LOW", scope="INDIVIDUAL"),
+            a1,
+            sensitive_precedents=[],
+            sensitive_retrieval_status=a2_fail["status"],
+            sensitive_retrieval_error=a2_fail["error"],
+        )
+        assert lbl_fail == "HUMAN_REVIEW"
+        assert any(r.startswith("SENSITIVE_RETRIEVAL_FAILED:") for r in reasons_fail)
+
+        # 5. Identical complaint text & locality across DIFFERENT talukas resolves to CROSS_AREA
+        db.embedder = _ControlledEmbedder()
+        dup_cross = db.find_duplicate_candidate(
+            "valid routine 0",
+            routine_cat["category_id"],
+            "Degloor",
+            "Station Road",
+            window_days=None,
+            reference_date="2026-12-29T00:00:00+00:00",
+        )
+        assert dup_cross is not None and dup_cross["match_scope"] == "CROSS_AREA"
+    finally:
+        db.close()
+
+    # 6. Qdrant sensitive_only filter builds expected should clause & exact BLOB fallback runs on error
+    q_bodies: list[dict] = []
+    qclient = QdrantVectorStore("http://127.0.0.1:6333", collection_prefix="s")
+    qclient._ensured.add("s_test_dense_4_4")
+
+    def _capture(method, path, body=None):
+        if body is not None:
+            q_bodies.append(body)
+        return {"result": []}
+
+    qclient._request = _capture  # type: ignore[method-assign]
+    qclient.search(query_vec=[1.0, 0.0, 0.0, 0.0], model="test-dense-4", top_k=5, sensitive_only=True)
+    assert any("should" in clause for clause in q_bodies[0]["filter"]["must"])
+
+    emb2 = _ControlledEmbedder()
+    q_broken = QdrantVectorStore("http://127.0.0.1:6333", collection_prefix="s")
+
+    def _raise_q(*_a, **_kw):
+        raise OSError("qdrant unavailable")
+
+    q_broken.search = _raise_q  # type: ignore[method-assign]
+    qdb = GrievanceDB(tmp_path / "c05_qfb.db", embedder=emb2, vector_store=q_broken)
+    try:
+        qdb.seed_from_csvs(s.csv_dir)
+        sc = _pick_category_row(qdb.get_categories(), "C010", sensitive=True)
+        sd = qdb.get_department(sc["responsible_department_id"])
+        assert sd is not None
+        qdb.conn.execute("DELETE FROM grievance_embeddings")
+        qdb.conn.execute("DELETE FROM grievances")
+        qdb.conn.execute(
+            """
+            INSERT INTO grievances (
+                grievance_id, raw_text, normalized_text, masked_text, language, intake_channel,
+                category_id, department_id, status, review_queue, priority, sla_days,
+                sensitive, identity_hiding, submission_date, submitted_at, data_origin
+            ) VALUES ('G-QFB', 'flood_sens', 'flood_sens', 'flood_sens', 'en', 'TEST', ?, ?,
+                      'In Progress', 'HUMAN_REVIEW', 'HIGH', 1, 1, 0, '2026-12-25', '2026-12-25T00:00:00+00:00', 'LIVE_DEMO')
+            """,
+            (sc["category_id"], sd["department_id"]),
+        )
+        qdb.conn.execute(
+            "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES ('G-QFB', ?, 4, ?, '2026-12-25T00:00:00+00:00')",
+            (emb2.model_name, pack_vector(emb2._vec("flood_sens"))),
+        )
+        qdb.conn.commit()
+        res_fb = qdb.find_sensitive_precedents("routine", min_similarity=0.80, top_k=5, ensure_ready=False)
+        assert res_fb["status"] == "OK"
+        assert res_fb["qdrant_failed"] is True
+        assert [m["grievance_id"] for m in res_fb["matches"]] == ["G-QFB"]
+    finally:
+        qdb.close()
+
+

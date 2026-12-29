@@ -122,6 +122,9 @@ def evaluate_policy_gate(
     decision_out: DecisionResult,
     rag_precedents: list[dict[str, Any]],
     *,
+    sensitive_precedents: list[dict[str, Any]] | None = None,
+    sensitive_retrieval_status: str = "OK",
+    sensitive_retrieval_error: str | None = None,
     has_sensitive_term_hit: bool = False,
     conf_threshold: float = 0.80,
     top2_prob_floor: float = 0.15,
@@ -158,16 +161,51 @@ def evaluate_policy_gate(
                 f"SENSITIVE_NEIGHBOR_GUARD: Runner-up {cand.category_id} (prob {cand.prob:.2f}) is sensitive."
             )
 
+    # Fail closed if authoritative sensitive retrieval failed or had incomplete embedding coverage.
+    if sensitive_retrieval_status == "FAILED":
+        reasons.append(
+            f"SENSITIVE_RETRIEVAL_FAILED: Authoritative sensitive search failed ({sensitive_retrieval_error or 'error'})."
+        )
+    elif sensitive_retrieval_status == "INCOMPLETE":
+        reasons.append(
+            f"SENSITIVE_RETRIEVAL_INCOMPLETE: Sensitive embedding coverage incomplete ({sensitive_retrieval_error or 'missing vectors'})."
+        )
+    elif sensitive_retrieval_status != "OK":
+        reasons.append(
+            f"SENSITIVE_RETRIEVAL_UNAVAILABLE: status={sensitive_retrieval_status} ({sensitive_retrieval_error or 'unavailable'})."
+        )
+
+    seen_sensitive_ids: set[str] = set()
+    for prec in sensitive_precedents or ():
+        sim = float(prec.get("similarity_raw", prec.get("similarity", 0.0)))
+        if (bool(prec.get("sensitive")) or bool(prec.get("identity_hiding"))) and sim >= rag_sim_floor:
+            gid = str(prec["grievance_id"])
+            seen_sensitive_ids.add(gid)
+            reasons.append(
+                f"RAG_SENSITIVE_GUARD: Similar precedent {gid} (sim {sim:.2f}) is sensitive."
+            )
+
     has_same_cat_grounding = False
     for prec in rag_precedents:
-        sim = float(prec.get("similarity", 0.0))
-        if bool(prec.get("sensitive")) and sim >= rag_sim_floor:
+        sim = float(prec.get("similarity_raw", prec.get("similarity", 0.0)))
+        gid = str(prec["grievance_id"])
+        if (
+            (bool(prec.get("sensitive")) or bool(prec.get("identity_hiding")))
+            and sim >= rag_sim_floor
+            and gid not in seen_sensitive_ids
+        ):
+            seen_sensitive_ids.add(gid)
             reasons.append(
-                f"RAG_SENSITIVE_GUARD: Similar precedent {prec['grievance_id']} (sim {sim:.2f}) is sensitive."
+                f"RAG_SENSITIVE_GUARD: Similar precedent {gid} (sim {sim:.2f}) is sensitive."
             )
         if (
             prec.get("category_id") == category["category_id"]
             and prec.get("resolution_text")
+            and not bool(prec.get("sensitive"))
+            and not bool(prec.get("identity_hiding"))
+            and not bool(prec.get("disputed"))
+            and not bool(prec.get("precedent_invalidated"))
+            and not str(prec.get("resolution_text")).startswith("Work order WO-")
             and sim >= grounding_floor
         ):
             has_same_cat_grounding = True

@@ -64,7 +64,32 @@ def process_confirmed_grievance(
         if not department:
             raise RuntimeError(f"Unknown department_id: {category['responsible_department_id']}")
 
-        precedents = db.find_precedents(normalized_english, category["category_id"], top_k=3)
+        # Embed once and share across Bucket A1 (grounding), A2 (sensitive), and Bucket B (duplicates).
+        db.ensure_embeddings()
+        q_vec, q_model = db.embedder.embed_one_with_model(normalized_english)
+
+        grounding_precedents = db.find_grounding_precedents(
+            normalized_english,
+            category["category_id"],
+            top_k=3,
+            query_vec=q_vec,
+            query_model=q_model,
+            ensure_ready=False,
+        )
+        sensitive_res = db.find_sensitive_precedents(
+            normalized_english,
+            min_similarity=settings.rag_sim_floor,
+            top_k=5,
+            query_vec=q_vec,
+            query_model=q_model,
+            ensure_ready=False,
+        )
+        sensitive_precedents = sensitive_res["matches"]
+        # Combined list preserves backward compatibility for existing callers and trace metadata.
+        seen_ids = {p["grievance_id"] for p in grounding_precedents}
+        precedents = list(grounding_precedents) + [
+            p for p in sensitive_precedents if p["grievance_id"] not in seen_ids
+        ]
         dup_match = db.find_duplicate_candidate(
             normalized_english,
             category["category_id"],
@@ -73,6 +98,9 @@ def process_confirmed_grievance(
             sim_cutoff=settings.dup_sim_cutoff,
             cross_area_cutoff=settings.dup_cross_area_cutoff,
             window_days=settings.dup_window_days if settings.enable_dup_time_window else None,
+            query_vec=q_vec,
+            query_model=q_model,
+            ensure_ready=False,
         )
         sla_stats = db.compute_sla_stats(
             category["category_id"], department["department_id"], int(category["sla_days"])
@@ -87,7 +115,10 @@ def process_confirmed_grievance(
         decision_label, reasons, policy_note = evaluate_policy_gate(
             category,
             dec,
-            precedents,
+            grounding_precedents,
+            sensitive_precedents=sensitive_precedents,
+            sensitive_retrieval_status=sensitive_res["status"],
+            sensitive_retrieval_error=sensitive_res.get("error"),
             has_sensitive_term_hit=bool(sensitive_term_hits),
             conf_threshold=settings.confidence_threshold,
             top2_prob_floor=settings.top2_sensitive_floor,
@@ -107,10 +138,10 @@ def process_confirmed_grievance(
             cat_match = next(
                 (
                     p
-                    for p in precedents
+                    for p in grounding_precedents
                     if p["category_id"] == category["category_id"]
                     and p.get("resolution_text")
-                    and float(p.get("similarity", 0.0)) >= settings.grounding_floor
+                    and float(p.get("similarity_raw", p.get("similarity", 0.0))) >= settings.grounding_floor
                 ),
                 None,
             )
@@ -138,6 +169,11 @@ def process_confirmed_grievance(
                 f"; DupScanPartial(skipped={dup_stats['skipped_missing_embedding']}"
                 f"/{dup_stats.get('eligible_count', 0)}, model={dup_stats.get('query_model')})"
             )
+        a2_note = (
+            f"; A2Status={sensitive_res['status']}"
+            f"(scored={sensitive_res['scored_count']}/{sensitive_res['eligible_count']}, "
+            f"missing={sensitive_res['missing_embedding_count']}, matches={len(sensitive_precedents)})"
+        )
 
         total_ai_ms = intake_ms + dec.latency_ms + post_ms
 
@@ -170,7 +206,7 @@ def process_confirmed_grievance(
             audit_reasoning=(
                 f"Decision={decision_label}; Category={category['category_id']} ({dec.confidence:.2f}); "
                 f"Top2={[f'{c.category_id}:{c.prob:.2f}' for c in dec.top2_candidates]}; "
-                f"Precedents={[p['grievance_id'] for p in precedents]}; Reasons={reasons}{dup_warn}"
+                f"Precedents={[p['grievance_id'] for p in precedents]}; Reasons={reasons}{a2_note}{dup_warn}"
             ),
             total_latency_ms=total_ai_ms,
             model_name=dec.model,
