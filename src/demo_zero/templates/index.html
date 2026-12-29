@@ -794,10 +794,22 @@
         ${data.resolution_text ? `<div class="rounded-lg bg-[#e6f4ee] border border-[#1f6b56]/25 p-3 text-[#0f1f30]">${esc(data.resolution_text)}</div>` : ''}
         <div class="text-[11px] text-[#5f7185]"><strong>Trace:</strong> ${traceHtml}</div>
         <div class="text-[11px] text-[#5f7185]"><strong>Updates:</strong><ul class="list-disc pl-4 mt-1 space-y-0.5">${notifs}</ul></div>
-        ${tok ? `<div class="flex gap-2 pt-1">
-          ${data.status !== 'Closed' ? `<button id="trackConfirmBtn" data-id="${esc(data.grievance_id)}" data-tok="${esc(tok)}" class="btn-tap px-3.5 py-1.5 rounded-full bg-[#1f6b56] text-white text-[11.5px] font-semibold">Confirm Fixed</button>` : ''}
-          <button id="trackDisputeBtn" data-id="${esc(data.grievance_id)}" data-tok="${esc(tok)}" class="btn-tap px-3.5 py-1.5 rounded-full bg-white border border-red-200 text-[#b42318] text-[11.5px] font-semibold">Dispute (Reopen)</button>
-        </div>` : ''}
+        ${tok ? (() => {
+          const allowed = Array.isArray(data.allowed_citizen_transitions)
+            ? data.allowed_citizen_transitions
+            : ((data.status === 'Pending Citizen Confirmation' || data.status === 'Resolved')
+                ? ['Closed', 'In Progress']
+                : (data.status === 'Closed' ? ['In Progress'] : []));
+          const canConfirm = allowed.includes('Closed');
+          const canDispute = allowed.includes('In Progress');
+          if (!canConfirm && !canDispute) {
+            return `<div class="text-[11px] text-[#5f7185] pt-1">Under officer review — confirmation and dispute unlock once a resolution is submitted.</div>`;
+          }
+          return `<div class="flex gap-2 pt-1">
+            ${canConfirm ? `<button id="trackConfirmBtn" data-id="${esc(data.grievance_id)}" data-tok="${esc(tok)}" class="btn-tap px-3.5 py-1.5 rounded-full bg-[#1f6b56] text-white text-[11.5px] font-semibold">Confirm Fixed</button>` : ''}
+            ${canDispute ? `<button id="trackDisputeBtn" data-id="${esc(data.grievance_id)}" data-tok="${esc(tok)}" class="btn-tap px-3.5 py-1.5 rounded-full bg-white border border-red-200 text-[#b42318] text-[11.5px] font-semibold">Dispute (Reopen)</button>` : ''}
+          </div>`;
+        })() : ''}
       `;
       const cb = document.getElementById('trackConfirmBtn');
       if (cb) cb.addEventListener('click', () => confirmResolution(cb.dataset.id, cb.dataset.tok));

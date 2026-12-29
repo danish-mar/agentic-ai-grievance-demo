@@ -15,7 +15,7 @@ from flask import Flask, jsonify, render_template, request
 
 from .cli import BENCH_CASES, build_direct_intake
 from .config import Settings
-from .db import GrievanceDB
+from .db import GrievanceDB, InvalidStatusTransitionError, allowed_transitions_for
 from .decision import DecisionEngine, build_decision_engine
 from .embeddings import EmbeddingProvider
 from .intake import XKiroIntake
@@ -489,6 +489,8 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             g = db.get_grievance(gid)
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
+        g["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
+        g["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
         return jsonify(g)
 
     @app.post("/api/grievances/<grievance_id>/confirm")
@@ -497,10 +499,15 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         denied = _require_ticket_or_officer(gid, allow_officer=False)
         if denied:
             return denied
-        with lock:
-            g = db.confirm_grievance(gid)
+        try:
+            with lock:
+                g = db.confirm_grievance(gid)
+        except InvalidStatusTransitionError as exc:
+            return jsonify({"error": str(exc)}), 409
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
+        g["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
+        g["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
         tracer.score_trace(
             trace_url_or_id=g.get("langfuse_trace_url"),
             name="citizen_confirmed",
@@ -517,10 +524,15 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             return denied
         body = request.get_json(silent=True) or {}
         reason = str(body.get("reason") or "Issue still unresolved").strip()
-        with lock:
-            g = db.dispute_grievance(gid, reason=reason)
+        try:
+            with lock:
+                g = db.dispute_grievance(gid, reason=reason)
+        except InvalidStatusTransitionError as exc:
+            return jsonify({"error": str(exc)}), 409
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
+        g["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
+        g["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
         tracer.score_trace(
             trace_url_or_id=g.get("langfuse_trace_url"),
             name="citizen_confirmed",
@@ -553,12 +565,19 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         body = request.get_json(silent=True) or {}
         status = str(body.get("status") or "Resolved").strip()
         resolution_text = str(body.get("resolution_text") or "Resolved by duty officer.").strip()
-        with lock:
-            g = db.officer_update_status(
-                grievance_id.strip().upper(), status, resolution_text, officer_id=officer_id
-            )
+        try:
+            with lock:
+                g = db.officer_update_status(
+                    grievance_id.strip().upper(), status, resolution_text, officer_id=officer_id
+                )
+        except InvalidStatusTransitionError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
+        g["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
+        g["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
         return jsonify(g)
 
     @app.patch("/api/groups/<group_id>")

@@ -118,6 +118,52 @@ class SLAStats:
     open_load_ratio: float = 0.0
 
 
+class InvalidStatusTransitionError(ValueError):
+    """Raised when a grievance status transition violates lifecycle, actor, or concurrency rules."""
+
+
+VALID_STATUSES = frozenset(
+    {
+        "Submitted",
+        "In Progress",
+        "Pending Citizen Confirmation",
+        "Resolved",
+        "Closed",
+    }
+)
+
+ALLOWED_STATUS_TRANSITIONS: dict[tuple[str, str], frozenset[str]] = {
+    # Citizens may confirm ONLY tickets awaiting sign-off (never Submitted or In Progress human-review).
+    ("Pending Citizen Confirmation", "CITIZEN"): frozenset({"Closed", "In Progress"}),
+    ("Resolved", "CITIZEN"): frozenset({"Closed", "In Progress"}),
+    ("Closed", "CITIZEN"): frozenset({"In Progress"}),
+    # Officers control operational workflow; no self-loop transitions prevent duplicate audit/notify spam.
+    ("Submitted", "HUMAN_OFFICER"): frozenset({"In Progress", "Pending Citizen Confirmation", "Resolved", "Closed"}),
+    ("In Progress", "HUMAN_OFFICER"): frozenset({"Pending Citizen Confirmation", "Resolved", "Closed"}),
+    ("Pending Citizen Confirmation", "HUMAN_OFFICER"): frozenset({"In Progress", "Resolved", "Closed"}),
+    ("Resolved", "HUMAN_OFFICER"): frozenset({"In Progress", "Closed"}),
+    ("Closed", "HUMAN_OFFICER"): frozenset({"In Progress"}),
+    # Reserved for P1.1 Decision Recall.
+    ("Pending Citizen Confirmation", "SYSTEM_RECALL"): frozenset({"In Progress"}),
+}
+
+
+def allowed_transitions_for(current_status: str, actor: str) -> list[str]:
+    """Return sorted target statuses permitted for (current_status, actor)."""
+    return sorted(ALLOWED_STATUS_TRANSITIONS.get((current_status, actor), frozenset()))
+
+
+def validate_status_transition(current_status: str, target_status: str, actor: str) -> None:
+    """Validate that actor may move a grievance from current_status to target_status."""
+    if target_status not in VALID_STATUSES:
+        raise ValueError(f"Invalid status: {target_status!r} (expected one of {sorted(VALID_STATUSES)})")
+    allowed = ALLOWED_STATUS_TRANSITIONS.get((current_status, actor), frozenset())
+    if target_status not in allowed:
+        raise InvalidStatusTransitionError(
+            f"Transition {current_status!r} -> {target_status!r} is not allowed for actor {actor!r}."
+        )
+
+
 def is_postgres_url(url: str | None) -> bool:
     """Return True when url targets PostgreSQL."""
     if not url:
@@ -220,6 +266,9 @@ class _PostgresConnAdapter:
 
     def commit(self) -> None:
         self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
 
     def close(self) -> None:
         self._conn.close()
@@ -1863,6 +1912,15 @@ class GrievanceDB:
         return self.get_grievance(grievance_id)
 
     def confirm_grievance(self, grievance_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT status FROM grievances WHERE grievance_id = ?",
+            (grievance_id,),
+        ).fetchone()
+        if not row:
+            return None
+        current_status = str(row["status"])
+        validate_status_transition(current_status, "Closed", "CITIZEN")
+
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
         cur = self.conn.execute(
@@ -1871,12 +1929,15 @@ class GrievanceDB:
             SET status = 'Closed', citizen_feedback = 'Confirmed by citizen',
                 resolution_date = COALESCE(resolution_date, ?),
                 resolved_at = COALESCE(resolved_at, ?)
-            WHERE grievance_id = ?
+            WHERE grievance_id = ? AND status = ?
             """,
-            (now.date().isoformat(), now_iso, grievance_id),
+            (now.date().isoformat(), now_iso, grievance_id, current_status),
         )
         if cur.rowcount == 0:
-            return None
+            self.conn.rollback()
+            raise InvalidStatusTransitionError(
+                f"Concurrent status change on {grievance_id}; confirmation rejected."
+            )
         self.conn.execute(
             """
             INSERT INTO audit_logs (grievance_id, actor, model, confidence, action, policy_rule, reasoning, timestamp)
@@ -1891,21 +1952,30 @@ class GrievanceDB:
         row = self.get_grievance(grievance_id)
         if not row:
             return None
-        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        self.conn.execute(
+        current_status = str(row["status"])
+        validate_status_transition(current_status, "In Progress", "CITIZEN")
+
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat(timespec="seconds")
+        cur = self.conn.execute(
             """
             UPDATE grievances
             SET status = 'In Progress', review_queue = 'HUMAN_REVIEW', disputed = 1,
                 ai_auto_closed = 0, citizen_feedback = ?,
                 resolution_date = NULL, resolved_at = NULL
-            WHERE grievance_id = ?
+            WHERE grievance_id = ? AND status = ?
             """,
-            (f"Disputed: {reason}", grievance_id),
+            (f"Disputed: {reason}", grievance_id, current_status),
         )
+        if cur.rowcount == 0:
+            self.conn.rollback()
+            raise InvalidStatusTransitionError(
+                f"Concurrent status change on {grievance_id}; dispute rejected."
+            )
         self.conn.execute(
             "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, 'REOPEN', ?, ?)",
             (
-                f"WO-REOPEN-{grievance_id}-{int(datetime.now(timezone.utc).timestamp())}",
+                f"WO-REOPEN-{grievance_id}-{int(now.timestamp())}-{secrets.token_hex(2)}",
                 grievance_id,
                 row["department_id"],
                 row["mock_webhook_id"],
@@ -2000,29 +2070,37 @@ class GrievanceDB:
         row = self.get_grievance(grievance_id)
         if not row:
             return None
+        current_status = str(row["status"])
+        validate_status_transition(current_status, status, "HUMAN_OFFICER")
+
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
         if status in {"Resolved", "Closed"}:
-            self.conn.execute(
+            cur = self.conn.execute(
                 """
                 UPDATE grievances
                 SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
                     resolution_date = COALESCE(?, resolution_date),
                     resolved_at = COALESCE(?, resolved_at)
-                WHERE grievance_id = ?
+                WHERE grievance_id = ? AND status = ?
                 """,
-                (status, resolution_text, now.date().isoformat(), now_iso, grievance_id),
+                (status, resolution_text, now.date().isoformat(), now_iso, grievance_id, current_status),
             )
         else:
             # Reopening clears authoritative resolution timestamps while preserving historical audit_logs.
-            self.conn.execute(
+            cur = self.conn.execute(
                 """
                 UPDATE grievances
                 SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
                     resolution_date = NULL, resolved_at = NULL
-                WHERE grievance_id = ?
+                WHERE grievance_id = ? AND status = ?
                 """,
-                (status, resolution_text, grievance_id),
+                (status, resolution_text, grievance_id, current_status),
+            )
+        if cur.rowcount == 0:
+            self.conn.rollback()
+            raise InvalidStatusTransitionError(
+                f"Concurrent status change on {grievance_id}; officer update rejected."
             )
         self.conn.execute(
             """
@@ -2043,7 +2121,7 @@ class GrievanceDB:
                 self.conn.execute(
                     "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
                     (
-                        f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}",
+                        f"NTF-GRP-{gid}-{int(now.timestamp())}-{idx}-{secrets.token_hex(2)}",
                         gid,
                         f"[{gid}] Group {row['incident_group_id']} update ({status}): {resolution_text}",
                         now_iso,

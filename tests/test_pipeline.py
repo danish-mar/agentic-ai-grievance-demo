@@ -565,8 +565,30 @@ def test_web_ui_endpoints_and_auth(tmp_path: Path) -> None:
     assert client.get(f"/api/grievances/{gid}", headers={"X-Ticket-Token": tok}).status_code == 200
     assert client.get(f"/api/grievances/{gid}", headers=officer_hdr).status_code == 200
 
-    # Confirm/dispute require citizen token
+    # Confirm/dispute require citizen token AND a valid lifecycle state (cannot dispute/confirm In Progress).
     assert client.post(f"/api/grievances/{gid}/dispute", json={"reason": "Not fixed"}).status_code == 401
+    if c_json["status"] == "In Progress":
+        assert (
+            client.post(
+                f"/api/grievances/{gid}/dispute",
+                headers={"X-Ticket-Token": tok},
+                json={"reason": "Too early"},
+            ).status_code
+            == 409
+        )
+        assert (
+            client.post(
+                f"/api/grievances/{gid}/confirm",
+                headers={"X-Ticket-Token": tok},
+            ).status_code
+            == 409
+        )
+        resolved = client.patch(
+            f"/api/grievances/{gid}/status",
+            headers=officer_hdr,
+            json={"status": "Resolved", "resolution_text": "Desk updated application."},
+        )
+        assert resolved.status_code == 200
     dispute = client.post(
         f"/api/grievances/{gid}/dispute",
         headers={"X-Ticket-Token": tok},
@@ -2359,5 +2381,158 @@ def test_c05_split_bucket_a_safety_fail_closed_and_embedding_reuse(tmp_path: Pat
         assert [m["grievance_id"] for m in res_fb["matches"]] == ["G-QFB"]
     finally:
         qdb.close()
+
+
+def test_c06_status_transitions_actor_permissions_idempotency_and_concurrency(tmp_path: Path) -> None:
+    """C0.6: enforce server-side status transitions, actor permissions, HTTP 409 on invalid/repeated
+    transitions, zero duplicate work orders/notifications/audit events, concurrency-safe atomic UPDATE,
+    and consistent resolution timestamps."""
+    from demo_zero.db import InvalidStatusTransitionError, allowed_transitions_for
+
+    s = _test_settings(tmp_path)
+    cats = _load_pack_categories(s.csv_dir)
+    sens_cat = _pick_category_row(cats, "C010", sensitive=True)
+    sens_id = sens_cat["category_id"]
+    officer_hdr = {"X-Officer-Token": s.officer_api_token}
+
+    class _SensEngine:
+        MODEL_NAME = "stub-system-one"
+
+        def evaluate(self, _text: str) -> DecisionResult:
+            return _decision(category_id=sens_id, confidence=0.95)
+
+    app = create_app(settings=s, decision_engine_override=_SensEngine())
+    client = app.test_client()
+
+    # 1. Ticket under HUMAN_REVIEW starts in 'In Progress'; citizen cannot prematurely confirm or dispute
+    created = client.post(
+        "/api/grievances",
+        json={"raw_text": "Exposed wire sparking near lane.", "language": "en"},
+    )
+    assert created.status_code == 201
+    gid = created.get_json()["grievance_id"]
+    tok = created.get_json()["access_token"]
+    assert created.get_json()["status"] == "In Progress"
+
+    got = client.get(f"/api/grievances/{gid}", headers={"X-Ticket-Token": tok}).get_json()
+    assert got["allowed_citizen_transitions"] == []
+    assert "Resolved" in got["allowed_officer_transitions"]
+
+    assert client.post(f"/api/grievances/{gid}/confirm", headers={"X-Ticket-Token": tok}).status_code == 409
+    assert (
+        client.post(
+            f"/api/grievances/{gid}/dispute",
+            headers={"X-Ticket-Token": tok},
+            json={"reason": "premature"},
+        ).status_code
+        == 409
+    )
+
+    # 2. Invalid status string -> 400; officer self-loop In Progress -> In Progress -> 409
+    assert (
+        client.patch(
+            f"/api/grievances/{gid}/status",
+            headers=officer_hdr,
+            json={"status": "MAGIC", "resolution_text": "nope"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.patch(
+            f"/api/grievances/{gid}/status",
+            headers=officer_hdr,
+            json={"status": "In Progress", "resolution_text": "self-loop"},
+        ).status_code
+        == 409
+    )
+
+    # 3. Officer resolves ticket once -> 200 with UTC resolved_at; repeated resolve -> 409 (no duplicate audit/notif)
+    r_res1 = client.patch(
+        f"/api/grievances/{gid}/status",
+        headers=officer_hdr,
+        json={"status": "Resolved", "resolution_text": "Line isolated and repaired."},
+    )
+    assert r_res1.status_code == 200
+    j_res1 = r_res1.get_json()
+    assert j_res1["resolved_at"] is not None and j_res1["resolved_at"].endswith("+00:00")
+    audits_after_res = len(j_res1["audit_logs"])
+    notifs_after_res = len(j_res1["notifications"])
+
+    r_res2 = client.patch(
+        f"/api/grievances/{gid}/status",
+        headers=officer_hdr,
+        json={"status": "Resolved", "resolution_text": "Duplicate click."},
+    )
+    assert r_res2.status_code == 409
+
+    # 4. Citizen confirms once -> Closed (200); repeated confirm -> 409 (no duplicate audit)
+    r_conf1 = client.post(f"/api/grievances/{gid}/confirm", headers={"X-Ticket-Token": tok})
+    assert r_conf1.status_code == 200
+    j_conf1 = r_conf1.get_json()
+    assert j_conf1["status"] == "Closed"
+    assert j_conf1["resolved_at"] == j_res1["resolved_at"]
+    assert len(j_conf1["audit_logs"]) == audits_after_res + 1
+    assert len(j_conf1["notifications"]) == notifs_after_res
+    assert client.post(f"/api/grievances/{gid}/confirm", headers={"X-Ticket-Token": tok}).status_code == 409
+
+    # 5. Citizen disputes Closed ticket once -> In Progress (200, clears timestamps); repeated dispute -> 409 (1 REOPEN WO)
+    r_disp1 = client.post(
+        f"/api/grievances/{gid}/dispute",
+        headers={"X-Ticket-Token": tok},
+        json={"reason": "Sparking resumed"},
+    )
+    assert r_disp1.status_code == 200
+    j_disp1 = r_disp1.get_json()
+    assert j_disp1["status"] == "In Progress"
+    assert j_disp1["resolution_date"] is None
+    assert j_disp1["resolved_at"] is None
+    assert (
+        client.post(
+            f"/api/grievances/{gid}/dispute",
+            headers={"X-Ticket-Token": tok},
+            json={"reason": "Duplicate dispute"},
+        ).status_code
+        == 409
+    )
+
+    # Check exact audit/work-order counts (no duplicates from rejected retries)
+    audits_final = client.get("/api/audit-logs?limit=50", headers=officer_hdr).get_json()["items"]
+    g_audits = [a for a in audits_final if a["grievance_id"] == gid]
+    assert sum(1 for a in g_audits if a["action"] == "OFFICER_UPDATE") == 1
+    assert sum(1 for a in g_audits if a["action"] == "CITIZEN_CONFIRM") == 1
+    assert sum(1 for a in g_audits if a["action"] == "DISPUTE_REOPEN") == 1
+
+    wos = client.get("/api/console/work-orders?event_type=REOPEN", headers=officer_hdr).get_json()["items"]
+    assert sum(1 for w in wos if w["grievance_id"] == gid) == 1
+
+    # 6. Simulated concurrent transition conflict (atomic WHERE status=? fails with rowcount=0)
+    db = GrievanceDB(s.db_path)
+    try:
+        assert allowed_transitions_for("Submitted", "CITIZEN") == []
+        real_conn = db.conn
+        orig_execute = real_conn.execute
+
+        class _ZeroRowCursor:
+            rowcount = 0
+
+        class _StaleConn:
+            def __getattr__(self, name):
+                return getattr(real_conn, name)
+
+            def execute(self, sql, params=()):
+                if "UPDATE grievances" in sql and "AND status = ?" in sql:
+                    return _ZeroRowCursor()
+                return orig_execute(sql, params)
+
+        db.conn = _StaleConn()  # type: ignore[assignment]
+        with pytest.raises(InvalidStatusTransitionError, match="Concurrent status change"):
+            db.officer_update_status(gid, "Resolved", "Race attempt")
+        # Restore real conn and verify NO extra audit log was inserted
+        db.conn = real_conn
+        after_race = db.get_grievance(gid)
+        assert after_race is not None
+        assert sum(1 for a in after_race["audit_logs"] if a["action"] == "OFFICER_UPDATE") == 1
+    finally:
+        db.close()
 
 

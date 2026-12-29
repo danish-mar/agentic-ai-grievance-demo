@@ -1092,12 +1092,20 @@
       `;
 
       const opts = cachedDepartments.map(d => `<option value="${esc(d.department_id)}" ${d.department_id === t.department_id ? 'selected' : ''}>${esc(d.department_id)} · ${esc(d.department_name)}</option>`).join('');
+      const allowedOff = Array.isArray(t.allowed_officer_transitions)
+        ? t.allowed_officer_transitions
+        : (t.status === 'Closed' ? ['In Progress'] : (t.status === 'Resolved' ? ['In Progress', 'Closed'] : ['In Progress', 'Resolved', 'Closed']));
+      const actionBtns = [
+        allowedOff.includes('In Progress') ? `<button onclick="drawerStatus('${esc(t.grievance_id)}','In Progress','Reopened by duty officer via Operations Console.')" class="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-[12px] font-semibold text-amber-800 hover:bg-amber-100">Reopen</button>` : '',
+        allowedOff.includes('Resolved') ? `<button onclick="drawerResolve('${esc(t.grievance_id)}')" class="px-4 py-1.5 rounded-lg bg-[#1f7a5c] text-white text-[12px] font-semibold hover:opacity-95">Mark Resolved</button>` : '',
+        allowedOff.includes('Closed') ? `<button onclick="drawerStatus('${esc(t.grievance_id)}','Closed','Closed by duty officer via Operations Console.')" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-800 text-white text-[12px] font-semibold hover:opacity-95">Close</button>` : '',
+      ].filter(Boolean).join('');
       document.getElementById('drActions').innerHTML = `
         <div class="flex items-center gap-1.5 flex-1 min-w-[200px]">
           <select id="drDeptSel" class="flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[12px]">${opts}</select>
           <button onclick="drawerAssign('${esc(t.grievance_id)}')" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-[12px] font-semibold text-slate-700 hover:bg-slate-100">Assign</button>
         </div>
-        <button onclick="drawerResolve('${esc(t.grievance_id)}')" class="px-4 py-1.5 rounded-lg bg-[#1f7a5c] text-white text-[12px] font-semibold hover:opacity-95">Mark Resolved</button>
+        <div class="flex items-center gap-1.5">${actionBtns}</div>
       `;
       document.getElementById('ticketDrawer').classList.remove('hidden');
     }
@@ -1116,9 +1124,20 @@
       refreshActiveView();
     }
 
-    async function drawerResolve(id) {
-      await quickResolve(id);
+    async function drawerStatus(id, status, resolution_text) {
+      const res = await fetch(`/api/grievances/${encodeURIComponent(id)}/status`, {
+        method: 'PATCH',
+        headers: officerHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ status, resolution_text }),
+      });
+      if (!res.ok) { const d = await res.json(); alert(d.error || 'Status update failed.'); return; }
+      await loadSummary();
+      refreshActiveView();
       closeDrawer();
+    }
+
+    async function drawerResolve(id) {
+      await drawerStatus(id, 'Resolved', 'Resolved by duty officer via Operations Console.');
     }
 
     async function quickResolve(id) {
