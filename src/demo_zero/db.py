@@ -1558,81 +1558,143 @@ class GrievanceDB:
         access_token_hash = hash_token(access_token)
 
         group_id: str | None = None
-        if duplicate_match:
-            group_id = duplicate_match.get("incident_group_id")
-            if not group_id:
-                group_id = self.next_group_id()
-                self.conn.execute(
-                    "INSERT INTO incident_groups (group_id, category_id, broad_locality, status, created_at) VALUES (?, ?, ?, 'SUGGESTED', ?)",
-                    (group_id, category["category_id"], locality or taluka, now_iso),
-                )
-                self.conn.execute(
-                    "UPDATE grievances SET incident_group_id = ? WHERE grievance_id = ?",
-                    (group_id, duplicate_match["grievance_id"]),
-                )
+        event_type = "AUTO_DISPATCH" if is_auto else ("ESCALATION" if sla_alert else "ROUTING")
+        wo_id = f"WO-{grievance_id}"
+        try:
+            if duplicate_match:
+                group_id = duplicate_match.get("incident_group_id")
+                if not group_id:
+                    group_id = self.next_group_id()
+                    self.conn.execute(
+                        "INSERT INTO incident_groups (group_id, category_id, broad_locality, status, created_at) VALUES (?, ?, ?, 'SUGGESTED', ?)",
+                        (group_id, category["category_id"], locality or taluka, now_iso),
+                    )
+                    self.conn.execute(
+                        "UPDATE grievances SET incident_group_id = ? WHERE grievance_id = ?",
+                        (group_id, duplicate_match["grievance_id"]),
+                    )
 
-        self.conn.execute(
-            """
-            INSERT INTO grievances (
-                grievance_id, access_token_hash, raw_text, normalized_text, masked_text, language, intake_channel,
-                category_id, department_id, assignee, broad_location_taluka, broad_location_locality,
-                status, review_queue, priority, urgency, affected_scope, sentiment, confidence,
-                ai_summary, policy_rule_applied, retrieved_precedent_ids, incident_group_id,
-                sla_days, due_date, sla_risk_tier, sla_risk_reason, sla_alert, sensitive, identity_hiding,
-                resolution_text, resolution_actor, ai_auto_closed, langfuse_trace_url,
-                submission_date, resolution_date, submitted_at, resolved_at, data_origin
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DEMO')
-            """,
-            (
-                grievance_id,
-                access_token_hash,
-                "[IDENTITY_HIDDEN]" if category["identity_hiding"] else raw_text,
-                normalized_text if not category["identity_hiding"] else masked_text,
-                masked_text,
-                language,
-                intake_channel,
-                category["category_id"],
-                department["department_id"],
-                category["default_assignee"],
-                taluka,
-                locality,
-                status,
-                decision,
-                priority,
-                urgency,
-                affected_scope,
-                sentiment,
-                confidence,
-                ai_summary,
-                " | ".join(policy_reasons),
-                json.dumps(precedent_ids),
-                group_id,
-                int(category["sla_days"]),
-                due_iso,
-                sla_risk_tier,
-                sla_risk_reason,
-                1 if sla_alert else 0,
-                int(category["sensitive"]),
-                int(category["identity_hiding"]),
-                resolution_text,
-                "AI_SYSTEM" if is_auto else "NOT_RESOLVED",
-                1 if is_auto else 0,
-                langfuse_trace_url,
-                now.date().isoformat(),
-                None,
-                now_iso,
-                None,
-            ),
-        )
+            self.conn.execute(
+                """
+                INSERT INTO grievances (
+                    grievance_id, access_token_hash, raw_text, normalized_text, masked_text, language, intake_channel,
+                    category_id, department_id, assignee, broad_location_taluka, broad_location_locality,
+                    status, review_queue, priority, urgency, affected_scope, sentiment, confidence,
+                    ai_summary, policy_rule_applied, retrieved_precedent_ids, incident_group_id,
+                    sla_days, due_date, sla_risk_tier, sla_risk_reason, sla_alert, sensitive, identity_hiding,
+                    resolution_text, resolution_actor, ai_auto_closed, langfuse_trace_url,
+                    submission_date, resolution_date, submitted_at, resolved_at, data_origin
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DEMO')
+                """,
+                (
+                    grievance_id,
+                    access_token_hash,
+                    "[IDENTITY_HIDDEN]" if category["identity_hiding"] else raw_text,
+                    normalized_text if not category["identity_hiding"] else masked_text,
+                    masked_text,
+                    language,
+                    intake_channel,
+                    category["category_id"],
+                    department["department_id"],
+                    category["default_assignee"],
+                    taluka,
+                    locality,
+                    status,
+                    decision,
+                    priority,
+                    urgency,
+                    affected_scope,
+                    sentiment,
+                    confidence,
+                    ai_summary,
+                    " | ".join(policy_reasons),
+                    json.dumps(precedent_ids),
+                    group_id,
+                    int(category["sla_days"]),
+                    due_iso,
+                    sla_risk_tier,
+                    sla_risk_reason,
+                    1 if sla_alert else 0,
+                    int(category["sensitive"]),
+                    int(category["identity_hiding"]),
+                    resolution_text,
+                    "AI_SYSTEM" if is_auto else "NOT_RESOLVED",
+                    1 if is_auto else 0,
+                    langfuse_trace_url,
+                    now.date().isoformat(),
+                    None,
+                    now_iso,
+                    None,
+                ),
+            )
 
-        # Cache Bucket-B embedding immediately so subsequent duplicate checks find this ticket.
-        vec, used_model = self.embedder.embed_one_with_model(masked_text if category["identity_hiding"] else normalized_text)
-        self.conn.execute(
-            "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, "
-            "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
-            (grievance_id, used_model, len(vec), pack_vector(vec), now_iso),
-        )
+            # Cache Bucket-B embedding immediately so subsequent duplicate checks find this ticket.
+            vec, used_model = self.embedder.embed_one_with_model(
+                masked_text if category["identity_hiding"] else normalized_text
+            )
+            self.conn.execute(
+                "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, "
+                "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
+                (grievance_id, used_model, len(vec), pack_vector(vec), now_iso),
+            )
+
+            self.conn.execute(
+                "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    wo_id,
+                    grievance_id,
+                    department["department_id"],
+                    department["mock_webhook_id"],
+                    event_type,
+                    json.dumps(
+                        {
+                            "grievance_id": grievance_id,
+                            "category_id": category["category_id"],
+                            "department_id": department["department_id"],
+                            "priority": priority,
+                            "sla_alert": sla_alert,
+                            "summary": masked_text if category["identity_hiding"] else ai_summary,
+                        }
+                    ),
+                    now_iso,
+                ),
+            )
+
+            notif_msg = (
+                f"[{grievance_id}] {resolution_text}"
+                if is_auto
+                else f"[{grievance_id}] Routed to {department['department_name']} for human review."
+            )
+            self.conn.execute(
+                "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
+                (f"NTF-{grievance_id}", grievance_id, notif_msg, now_iso),
+            )
+
+            self.conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    grievance_id, actor, model, confidence, action, policy_rule, reasoning, latency_ms, timestamp
+                ) VALUES (?, 'AI_SYSTEM', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    grievance_id,
+                    model_name,
+                    confidence,
+                    "AUTO_DISPATCH" if is_auto else "ROUTE_HUMAN_REVIEW",
+                    " | ".join(policy_reasons),
+                    audit_reasoning,
+                    round(total_latency_ms, 2),
+                    now_iso,
+                ),
+            )
+            self.conn.commit()
+        except Exception:
+            # D-04 rollback fix: never leave half-written ghost tickets or poisoned PG transactions.
+            self.conn.rollback()
+            raise
+
+        # D-04 fix: mirror vector to Qdrant ONLY after the relational transaction commits.
         if self.vector_store is not None:
             try:
                 self.vector_store.upsert_points(
@@ -1652,59 +1714,6 @@ class GrievanceDB:
                 )
             except Exception:
                 pass
-
-        event_type = "AUTO_DISPATCH" if is_auto else ("ESCALATION" if sla_alert else "ROUTING")
-        wo_id = f"WO-{grievance_id}"
-        self.conn.execute(
-            "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                wo_id,
-                grievance_id,
-                department["department_id"],
-                department["mock_webhook_id"],
-                event_type,
-                json.dumps(
-                    {
-                        "grievance_id": grievance_id,
-                        "category_id": category["category_id"],
-                        "department_id": department["department_id"],
-                        "priority": priority,
-                        "sla_alert": sla_alert,
-                        "summary": masked_text if category["identity_hiding"] else ai_summary,
-                    }
-                ),
-                now_iso,
-            ),
-        )
-
-        notif_msg = (
-            f"[{grievance_id}] {resolution_text}"
-            if is_auto
-            else f"[{grievance_id}] Routed to {department['department_name']} for human review."
-        )
-        self.conn.execute(
-            "INSERT INTO notifications (notification_id, grievance_id, channel, message, created_at) VALUES (?, ?, 'WHATSAPP_SIM', ?, ?)",
-            (f"NTF-{grievance_id}", grievance_id, notif_msg, now_iso),
-        )
-
-        self.conn.execute(
-            """
-            INSERT INTO audit_logs (
-                grievance_id, actor, model, confidence, action, policy_rule, reasoning, latency_ms, timestamp
-            ) VALUES (?, 'AI_SYSTEM', ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                grievance_id,
-                model_name,
-                confidence,
-                "AUTO_DISPATCH" if is_auto else "ROUTE_HUMAN_REVIEW",
-                " | ".join(policy_reasons),
-                audit_reasoning,
-                round(total_latency_ms, 2),
-                now_iso,
-            ),
-        )
-        self.conn.commit()
 
         return {
             "grievance_id": grievance_id,
