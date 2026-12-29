@@ -2,8 +2,6 @@
 
 # Fixed by the remaining blueprints
 D-07 | test_INT_01c_truncated_llm_json_is_flagged
-D-03 | test_INT_02b_invalid_category_keeps_complaint
-D-03 | test_INT_11a_classifier_down_complaint_not_lost
 D-03 | test_INT_06c_reassign_dispatches_and_notifies
 D-03 | test_INT_06d_reassign_updates_assignee
 D-05 | test_INT_07b_pg_recovers_after_failed_statement
