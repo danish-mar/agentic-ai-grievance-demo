@@ -152,9 +152,13 @@ def serialize_officer_ticket(g: dict[str, Any]) -> dict[str, Any]:
     """Officer-facing schema (X-Officer-Token only) retaining operational & audit fields."""
     out = dict(g)
     out.pop("access_token_hash", None)
+    is_unclassified = bool(g.get("category_id") is None or g.get("department_id") is None)
+    off_transitions = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
+    if is_unclassified:
+        off_transitions = [t for t in off_transitions if t == "In Progress"]
     out["allowed_citizen_transitions"] = allowed_transitions_for(str(g["status"]), "CITIZEN")
-    out["allowed_officer_transitions"] = allowed_transitions_for(str(g["status"]), "HUMAN_OFFICER")
-    out["unclassified"] = bool(g.get("category_id") is None or g.get("department_id") is None)
+    out["allowed_officer_transitions"] = off_transitions
+    out["unclassified"] = is_unclassified
     return out
 
 

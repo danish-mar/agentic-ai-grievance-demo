@@ -2958,3 +2958,30 @@ def test_d07_untranslated_text_always_goes_to_an_officer(tmp_path: Path) -> None
     assert evaluate_policy_gate(*args)[0] == "AUTO_RESOLVED"
     label, reasons, _ = evaluate_policy_gate(*args, forced_review_reasons=["UNTRANSLATED_TEXT: x"])
     assert label == "HUMAN_REVIEW" and reasons == ["UNTRANSLATED_TEXT: x"]
+
+
+def test_f03_unclassified_lifecycle_guard_and_dispute_safety(tmp_path: Path) -> None:
+    class _Outage:
+        MODEL_NAME = "stub-outage"
+
+        def evaluate(self, _text: str) -> DecisionResult:
+            raise TimeoutError("down")
+
+    s = _test_settings(tmp_path)
+    app = create_app(settings=s, decision_engine_override=_Outage())
+    client = app.test_client()
+    officer = {"X-Officer-Token": "test-officer-secret"}
+    created = client.post(
+        "/api/grievances",
+        json={"raw_text": "Lamp out.", "normalized_english": "Lamp out.", "broad_location_taluka": "Bhokar", "broad_location_locality": "Chowk"},
+    ).get_json()
+    gid, tok = created["grievance_id"], created["access_token"]
+    assert client.patch(f"/api/grievances/{gid}/status", headers=officer, json={"status": "Resolved"}).status_code == 409
+
+    db = GrievanceDB(s.db_path)
+    db.conn.execute("UPDATE grievances SET status = 'Resolved' WHERE grievance_id = ?", (gid,))
+    db.conn.commit()
+    db.close()
+    reopened = client.post(f"/api/grievances/{gid}/dispute", headers={"X-Ticket-Token": tok}, json={"reason": "Still broken"})
+    assert reopened.status_code == 200
+    assert reopened.get_json()["status"] == "In Progress"

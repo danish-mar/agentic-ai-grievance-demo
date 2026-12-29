@@ -822,7 +822,7 @@
               </td>
               <td class="py-3 px-4 text-right whitespace-nowrap space-x-1">
                 <button onclick="openTicketDrawer('${esc(r.grievance_id)}')" class="px-2.5 py-1 rounded border border-slate-200 text-[11px] font-medium text-slate-700 hover:bg-slate-100">Inspect</button>
-                ${r.status !== 'Resolved' && r.status !== 'Closed' ? `<button onclick="quickResolve('${esc(r.grievance_id)}')" class="px-2.5 py-1 rounded bg-[#1f7a5c] text-white text-[11px] font-semibold hover:opacity-95">Resolve</button>` : ''}
+                ${r.category_id && r.department_id && r.status !== 'Resolved' && r.status !== 'Closed' ? `<button onclick="quickResolve('${esc(r.grievance_id)}')" class="px-2.5 py-1 rounded bg-[#1f7a5c] text-white text-[11px] font-semibold hover:opacity-95">Resolve</button>` : ''}
               </td>
             </tr>`).join('')}
         </tbody></table>`;
