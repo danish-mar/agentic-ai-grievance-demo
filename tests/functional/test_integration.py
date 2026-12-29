@@ -24,7 +24,7 @@ def test_INT_01c_truncated_llm_json_is_flagged():
 # INT-02
 def test_INT_02_routing_every_category(app):
     for c in app.db.get_categories():
-        o = J(app.post(f"route {c['category_id']}", cat=c["category_id"])); g = app.db.get_grievance(o["grievance_id"])
+        o = J(app.post(f"Q route {c['category_id']}", cat=c["category_id"])); g = app.db.get_grievance(o["grievance_id"])
         assert (g["department_id"], g["assignee"], g["sla_days"]) == (c["responsible_department_id"], c["default_assignee"], c["sla_days"])
 def test_INT_02b_invalid_category_keeps_complaint(app):
     r = app.post(cat="C999"); assert r.status_code == 201, f"HTTP {r.status_code}: complaint not saved for manual triage"
@@ -176,5 +176,5 @@ def test_INT_14_college_pack(tmp_path, monkeypatch):
     import demo_zero, pathlib
     p = pathlib.Path(demo_zero.__file__).parents[2] / "tests/data/unseen_college_csvs"; a = App(tmp_path, monkeypatch, csv_dir=p)
     for c in a.db.get_categories():
-        o = J(a.post(f"t {c['category_id']}", cat=c["category_id"])); assert o["department"]["department_id"] == c["responsible_department_id"]
+        o = J(a.post(f"Q t {c['category_id']}", cat=c["category_id"])); assert o["department"]["department_id"] == c["responsible_department_id"]
         if c["sensitive"]: assert o["decision"] == "HUMAN_REVIEW"
