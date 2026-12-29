@@ -342,11 +342,12 @@ class GrievanceDB:
                 );
 
                 CREATE TABLE IF NOT EXISTS grievance_embeddings (
-                    grievance_id TEXT PRIMARY KEY,
+                    grievance_id TEXT NOT NULL,
                     model TEXT NOT NULL,
                     dim INTEGER,
                     vector_blob BYTEA NOT NULL,
-                    updated_at TEXT
+                    updated_at TEXT,
+                    PRIMARY KEY (grievance_id, model)
                 );
 
                 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS langfuse_trace_url TEXT;
@@ -355,6 +356,25 @@ class GrievanceDB:
                 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS resolved_at TEXT;
                 ALTER TABLE grievance_embeddings ADD COLUMN IF NOT EXISTS dim INTEGER;
                 ALTER TABLE grievance_embeddings ADD COLUMN IF NOT EXISTS updated_at TEXT;
+
+                DO $$
+                DECLARE
+                    pk_name TEXT;
+                    pk_cols INTEGER;
+                BEGIN
+                    SELECT c.conname, array_length(c.conkey, 1)
+                      INTO pk_name, pk_cols
+                    FROM pg_constraint c
+                    JOIN pg_class t ON c.conrelid = t.oid
+                    JOIN pg_namespace n ON t.relnamespace = n.oid
+                    WHERE t.relname = 'grievance_embeddings'
+                      AND n.nspname = current_schema()
+                      AND c.contype = 'p';
+                    IF pk_name IS NOT NULL AND COALESCE(pk_cols, 0) < 2 THEN
+                        EXECUTE format('ALTER TABLE grievance_embeddings DROP CONSTRAINT %I', pk_name);
+                        ALTER TABLE grievance_embeddings ADD PRIMARY KEY (grievance_id, model);
+                    END IF;
+                END $$;
 
                 UPDATE grievances
                 SET submitted_at = CASE
@@ -495,11 +515,12 @@ class GrievanceDB:
             );
 
             CREATE TABLE IF NOT EXISTS grievance_embeddings (
-                grievance_id TEXT PRIMARY KEY,
+                grievance_id TEXT NOT NULL,
                 model TEXT NOT NULL,
                 dim INTEGER,
                 vector_blob BLOB NOT NULL,
-                updated_at TEXT
+                updated_at TEXT,
+                PRIMARY KEY (grievance_id, model)
             );
             """
         )
@@ -518,8 +539,32 @@ class GrievanceDB:
             self.conn.execute("ALTER TABLE grievance_embeddings ADD COLUMN dim INTEGER")
         if "updated_at" not in emb_cols:
             self.conn.execute("ALTER TABLE grievance_embeddings ADD COLUMN updated_at TEXT")
+        self._migrate_embeddings_pk_sqlite()
         self._backfill_utc_timestamps_sqlite()
         self.conn.commit()
+
+    def _migrate_embeddings_pk_sqlite(self) -> None:
+        """Upgrade legacy single-column PK(grievance_id) to composite PK(grievance_id, model)."""
+        info = self.conn.execute("PRAGMA table_info(grievance_embeddings)").fetchall()
+        pk_cols = {str(r[1]) for r in info if int(r[5]) > 0}
+        if pk_cols == {"grievance_id", "model"}:
+            return
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS grievance_embeddings_v2 (
+                grievance_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dim INTEGER,
+                vector_blob BLOB NOT NULL,
+                updated_at TEXT,
+                PRIMARY KEY (grievance_id, model)
+            );
+            INSERT OR REPLACE INTO grievance_embeddings_v2 (grievance_id, model, dim, vector_blob, updated_at)
+            SELECT grievance_id, model, dim, vector_blob, updated_at FROM grievance_embeddings;
+            DROP TABLE grievance_embeddings;
+            ALTER TABLE grievance_embeddings_v2 RENAME TO grievance_embeddings;
+            """
+        )
 
     def _backfill_utc_timestamps_sqlite(self) -> None:
         """Idempotently populate UTC submitted_at/resolved_at from legacy date columns in SQLite."""
@@ -797,7 +842,7 @@ class GrievanceDB:
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.conn.executemany(
             "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT (grievance_id) DO UPDATE SET model = EXCLUDED.model, dim = EXCLUDED.dim, "
+            "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, "
             "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
             [
                 (r["grievance_id"], used_model, len(vec), pack_vector(vec), now_iso)
@@ -828,9 +873,9 @@ class GrievanceDB:
         return len(rows)
 
     def find_precedents(self, query_text: str, category_id: str | None = None, top_k: int = 3) -> list[dict[str, Any]]:
-        """Unfiltered Bucket-A dense cosine similarity lookup across all resolved history rows."""
+        """Unfiltered Bucket-A dense cosine similarity lookup strictly scoped to the query embedding model."""
         self.ensure_embeddings()
-        q_vec = self.embedder.embed_one(query_text)
+        q_vec, q_model = self.embedder.embed_one_with_model(query_text)
         rows = self.conn.execute(
             """
             SELECT g.grievance_id,
@@ -844,7 +889,7 @@ class GrievanceDB:
               AND (g.data_origin = 'SYNTHETIC_DEMO' OR g.resolution_actor = 'HUMAN_OFFICER')
               AND g.resolution_text NOT LIKE 'Work order WO-%'
             """,
-            (self.embedder.model_name,),
+            (q_model,),
         ).fetchall()
 
         scored: list[tuple[float, int, dict[str, Any]]] = []
@@ -854,11 +899,14 @@ class GrievanceDB:
             try:
                 hits = self.vector_store.search(
                     query_vec=q_vec,
-                    model=self.embedder.model_name,
+                    model=q_model,
                     top_k=max(top_k * 3, top_k),
                     grievance_ids=list(row_map.keys()),
                 )
                 for hit in hits:
+                    payload = hit.get("payload") or {}
+                    if str(payload.get("model") or "") != q_model:
+                        continue
                     row = row_map.get(hit["grievance_id"])
                     if row is None:
                         continue
@@ -866,6 +914,7 @@ class GrievanceDB:
                     d.pop("vector_blob", None)
                     sim = float(hit["score"])
                     d["similarity"] = round(sim, 3)
+                    d["embedding_model"] = q_model
                     cat_tie = 1 if (category_id and d["category_id"] == category_id) else 0
                     scored.append((sim, cat_tie, d))
                 if scored:
@@ -879,6 +928,7 @@ class GrievanceDB:
                 blob = d.pop("vector_blob")
                 sim = cosine_similarity(q_vec, unpack_vector(blob))
                 d["similarity"] = round(sim, 3)
+                d["embedding_model"] = q_model
                 # Only break exact similarity ties in favor of the predicted category; never inflate similarity.
                 cat_tie = 1 if (category_id and d["category_id"] == category_id) else 0
                 scored.append((sim, cat_tie, d))
@@ -908,7 +958,8 @@ class GrievanceDB:
             ref_str = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
         self.ensure_embeddings()
-        q_vec = self.embedder.embed_one(query_text)
+        q_vec, q_model = self.embedder.embed_one_with_model(query_text)
+        is_dense_query = q_model != self.embedder.local_model_name
         if window_days is not None:
             rows = self.conn.execute(
                 """
@@ -928,7 +979,7 @@ class GrievanceDB:
                 ORDER BY COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date) DESC
                 LIMIT 50
                 """,
-                (ref_str, self.embedder.model_name, category_id, ref_str, ref_str, float(window_days)),
+                (ref_str, q_model, category_id, ref_str, ref_str, float(window_days)),
             ).fetchall()
         else:
             rows = self.conn.execute(
@@ -949,7 +1000,7 @@ class GrievanceDB:
                 ORDER BY COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date) DESC
                 LIMIT 50
                 """,
-                (ref_str, self.embedder.model_name, category_id),
+                (ref_str, q_model, category_id),
             ).fetchall()
 
         area_q = (locality or taluka).strip().lower()
@@ -958,12 +1009,16 @@ class GrievanceDB:
             try:
                 hits = self.vector_store.search(
                     query_vec=q_vec,
-                    model=self.embedder.model_name,
+                    model=q_model,
                     top_k=len(rows),
                     category_id=category_id,
                     grievance_ids=[str(r["grievance_id"]) for r in rows],
                 )
-                qdrant_scores = {h["grievance_id"]: float(h["score"]) for h in hits}
+                qdrant_scores = {
+                    h["grievance_id"]: float(h["score"])
+                    for h in hits
+                    if str((h.get("payload") or {}).get("model") or "") == q_model
+                }
             except Exception:
                 qdrant_scores = {}
 
@@ -982,15 +1037,15 @@ class GrievanceDB:
             elif blob is not None:
                 sim = cosine_similarity(q_vec, unpack_vector(blob))
             else:
-                q_tokens = tokenize(query_text)
-                r_tokens = tokenize(d["normalized_text"] or d["raw_text"])
-                sim = (len(q_tokens & r_tokens) / len(q_tokens | r_tokens)) if (q_tokens and r_tokens) else 0.0
+                # Never mix Jaccard token overlap against cosine similarity thresholds.
+                continue
             if same_area:
-                effective_cutoff = sim_cutoff if self.embedder.is_remote else 0.45
+                effective_cutoff = sim_cutoff if is_dense_query else 0.45
             else:
-                effective_cutoff = cross_area_cutoff if self.embedder.is_remote else 0.85
+                effective_cutoff = cross_area_cutoff if is_dense_query else 0.85
             if sim >= effective_cutoff and sim > best_sim:
                 d["similarity"] = round(sim, 3)
+                d["embedding_model"] = q_model
                 d["match_scope"] = "SAME_AREA" if same_area else "CROSS_AREA"
                 d["window_days"] = window_days
                 raw_age = d.get("age_days")
@@ -1247,7 +1302,7 @@ class GrievanceDB:
         vec, used_model = self.embedder.embed_one_with_model(masked_text if category["identity_hiding"] else normalized_text)
         self.conn.execute(
             "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT (grievance_id) DO UPDATE SET model = EXCLUDED.model, dim = EXCLUDED.dim, "
+            "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, "
             "vector_blob = EXCLUDED.vector_blob, updated_at = EXCLUDED.updated_at",
             (grievance_id, used_model, len(vec), pack_vector(vec), now_iso),
         )

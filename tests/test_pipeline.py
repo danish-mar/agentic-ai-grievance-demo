@@ -1636,3 +1636,199 @@ def test_c02_utc_timestamps_migration_and_pg_julianday_hardening(tmp_path: Path)
         pg_db.close()
 
 
+def test_c03_embedding_model_isolation_composite_pk_and_no_jaccard_mixing(tmp_path: Path) -> None:
+    """C0.3: composite PK(grievance_id, model) migrates legacy SQLite DBs without overwriting
+    primary vectors, transient fallback queries strictly filter SQL/Qdrant by returned q_model,
+    mismatched Qdrant payload models are rejected, and missing vectors never fall back to Jaccard."""
+    import json as _json
+    import sqlite3
+    from types import SimpleNamespace
+
+    from demo_zero.embeddings import LOCAL_DIM, pack_vector
+    from demo_zero.vector_store import QdrantVectorStore
+
+    # 1. Legacy single-column PK migration on SQLite preserves rows & supports multiple models per ticket
+    legacy_path = tmp_path / "legacy_emb_pk.db"
+    raw = sqlite3.connect(str(legacy_path))
+    raw.executescript(
+        """
+        CREATE TABLE grievance_embeddings (
+            grievance_id TEXT PRIMARY KEY,
+            model TEXT NOT NULL,
+            dim INTEGER,
+            vector_blob BLOB NOT NULL,
+            updated_at TEXT
+        );
+        """
+    )
+    vec_primary = pack_vector([1.0, 0.0, 0.0, 0.0])
+    vec_fallback = pack_vector([0.0] * LOCAL_DIM)
+    raw.execute(
+        "INSERT INTO grievance_embeddings VALUES ('GRV-1', 'bge:BAAI/bge-small-en-v1.5:384', 4, ?, '2026-12-01T00:00:00+00:00')",
+        (vec_primary,),
+    )
+    raw.commit()
+    raw.close()
+
+    mig = GrievanceDB(legacy_path)
+    try:
+        info = mig.conn.execute("PRAGMA table_info(grievance_embeddings)").fetchall()
+        pk_cols = {str(r[1]) for r in info if int(r[5]) > 0}
+        assert pk_cols == {"grievance_id", "model"}
+        # Insert fallback row for the SAME grievance_id -> primary vector must remain intact!
+        mig.conn.execute(
+            "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) "
+            "VALUES ('GRV-1', 'local-ngram-256', ?, ?, '2026-12-02T00:00:00+00:00') "
+            "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, vector_blob = EXCLUDED.vector_blob",
+            (LOCAL_DIM, vec_fallback),
+        )
+        mig.conn.commit()
+        models = {
+            r[0]
+            for r in mig.conn.execute(
+                "SELECT model FROM grievance_embeddings WHERE grievance_id = 'GRV-1'"
+            ).fetchall()
+        }
+        assert models == {"bge:BAAI/bge-small-en-v1.5:384", "local-ngram-256"}
+        # Re-init is idempotent
+        mig._init_schema()
+        assert mig.conn.execute("SELECT COUNT(*) FROM grievance_embeddings").fetchone()[0] == 2
+    finally:
+        mig.close()
+
+    # 2. Transient fallback: embedder advertises dense remote model, returns local-ngram-256
+    class _TransientFallbackEmbedder:
+        model_name = "gemini:gemini-embedding-001:768"
+        local_model_name = "local-ngram-256"
+        is_remote = True
+
+        def embed_batch_with_model(self, texts: list[str]):
+            return [[0.0] * LOCAL_DIM for _ in texts], "local-ngram-256"
+
+        def embed_one_with_model(self, text: str):
+            return [1.0] + [0.0] * (LOCAL_DIM - 1), "local-ngram-256"
+
+    seen_models: list[str] = []
+
+    class _ModelCheckingStore:
+        def upsert_points(self, *, model: str, items):
+            return len(items)
+
+        def search(self, *, query_vec, model: str, top_k: int = 10, category_id=None, grievance_ids=None):
+            seen_models.append(model)
+            if not grievance_ids:
+                return []
+            # Return one valid-model hit and one poisoned wrong-model hit
+            hits = [{"grievance_id": grievance_ids[0], "score": 0.99, "payload": {"model": "gemini:gemini-embedding-001:768"}}]
+            if len(grievance_ids) > 1:
+                hits.append({"grievance_id": grievance_ids[1], "score": 0.90, "payload": {"model": model}})
+            return hits
+
+    s = _test_settings(tmp_path)
+    db = GrievanceDB(s.db_path, embedder=_TransientFallbackEmbedder(), vector_store=_ModelCheckingStore())
+    try:
+        db.seed_from_csvs(s.csv_dir)
+        cat = _pick_category_row(db.get_categories(), "C008", sensitive=False, auto_resolution_allowed=True)
+        dept = db.get_department(cat["responsible_department_id"])
+        assert dept is not None
+
+        # Pre-populate ONLY a primary-model row for one candidate (no local-ngram-256 vector!)
+        db.conn.execute(
+            """
+            INSERT INTO grievances (
+                grievance_id, raw_text, normalized_text, masked_text, language, intake_channel,
+                category_id, department_id, broad_location_taluka, broad_location_locality,
+                status, review_queue, priority, sla_days, sensitive, identity_hiding,
+                submission_date, submitted_at, data_origin
+            ) VALUES ('GRV-NOVEC', 'Drain blocked near Old Bridge', 'Drain blocked near Old Bridge',
+                      'Drain blocked near Old Bridge', 'en', 'TEST', ?, ?, 'Nanded', 'Old Bridge',
+                      'In Progress', 'HUMAN_REVIEW', 'MEDIUM', 3, 0, 0, '2026-12-28',
+                      '2026-12-28T00:00:00+00:00', 'LIVE_DEMO')
+            """,
+            (cat["category_id"], dept["department_id"]),
+        )
+        db.conn.execute(
+            "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) "
+            "VALUES ('GRV-NOVEC', 'gemini:gemini-embedding-001:768', 4, ?, '2026-12-28T00:00:00+00:00')",
+            (vec_primary,),
+        )
+        db.conn.commit()
+
+        # Bucket-B must query strictly with returned q_model ('local-ngram-256') and skip GRV-NOVEC
+        # (never comparing Jaccard token overlap against cosine cutoffs!)
+        db_no_backfill = GrievanceDB(s.db_path, embedder=_TransientFallbackEmbedder(), vector_store=_ModelCheckingStore())
+        try:
+            # Override ensure_embeddings to simulate a candidate missing the fallback-model vector
+            db_no_backfill.ensure_embeddings = lambda: 0  # type: ignore[method-assign]
+            dup = db_no_backfill.find_duplicate_candidate(
+                "Drain blocked near Old Bridge",
+                cat["category_id"],
+                "Nanded",
+                "Old Bridge",
+                reference_date="2026-12-29T00:00:00+00:00",
+            )
+            assert dup is None
+            assert all(m == "local-ngram-256" for m in seen_models)
+        finally:
+            db_no_backfill.close()
+
+        # Bucket-A uses returned q_model ('local-ngram-256') and rejects poisoned wrong-model hit
+        seen_models.clear()
+        precs = db.find_precedents("water issue", top_k=3)
+        assert seen_models and all(m == "local-ngram-256" for m in seen_models)
+        assert precs and all(p["embedding_model"] == "local-ngram-256" for p in precs)
+        assert all(p["similarity"] != 0.99 for p in precs)
+    finally:
+        db.close()
+
+    # 3. QdrantVectorStore.search() defensively filters out hits with mismatched payload model
+    qclient = QdrantVectorStore("http://127.0.0.1:6333", collection_prefix="iso")
+    qclient._ensured.add("iso_model_a_3")
+    qclient._request = lambda method, path, body=None: {  # type: ignore[method-assign]
+        "result": [
+            {"score": 0.95, "payload": {"grievance_id": "BAD", "model": "model-b"}},
+            {"score": 0.88, "payload": {"grievance_id": "OK", "model": "model-a"}},
+        ]
+    }
+    hits = qclient.search(query_vec=[1.0, 0.0, 0.0], model="model-a", top_k=5)
+    assert [h["grievance_id"] for h in hits] == ["OK"]
+
+    # 4. PostgreSQL DDL includes composite PK migration for grievance_embeddings
+    recorded: list[str] = []
+
+    class _FakeCursor:
+        rowcount = 1
+        description = [SimpleNamespace(name="department_id")]
+
+        def execute(self, q: str, params=()) -> None:
+            recorded.append(q)
+
+        def fetchone(self):
+            return ("D01",)
+
+        def fetchall(self):
+            return [("D01",)]
+
+    class _FakePgConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        def commit(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    pg_db = GrievanceDB(
+        tmp_path / "unused_c03.db",
+        database_url="postgresql://demo:demo@127.0.0.1:5432/axiom_zero",
+        _pg_conn=_FakePgConn(),
+    )
+    try:
+        ddl = recorded[0]
+        assert "PRIMARY KEY (grievance_id, model)" in ddl
+        assert "DROP CONSTRAINT %I" in ddl
+    finally:
+        pg_db.close()
+
+

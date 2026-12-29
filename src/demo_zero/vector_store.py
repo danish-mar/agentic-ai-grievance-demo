@@ -165,6 +165,9 @@ class QdrantVectorStore:
             gid = payload.get("grievance_id")
             if not gid:
                 continue
+            # Defensive isolation: never accept a hit tagged with a different embedding model.
+            if str(payload.get("model") or "") != str(model):
+                continue
             score = max(0.0, min(0.999, float(hit.get("score", 0.0))))
             out.append({"grievance_id": str(gid), "score": score, "payload": payload})
         return out
