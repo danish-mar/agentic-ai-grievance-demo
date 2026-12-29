@@ -802,7 +802,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                     {
                         "label": label,
                         "grievance_id": out["grievance_id"],
-                        "category_id": out["category"]["category_id"],
+                        "category_id": out["category"]["category_id"] if out["category"] is not None else None,
                         "confidence": out["signals"]["confidence"],
                         "decision": out["decision"],
                         "timings": out["timings"],
