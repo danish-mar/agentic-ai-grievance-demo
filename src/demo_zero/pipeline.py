@@ -72,6 +72,7 @@ def process_confirmed_grievance(
             locality,
             sim_cutoff=settings.dup_sim_cutoff,
             cross_area_cutoff=settings.dup_cross_area_cutoff,
+            window_days=settings.dup_window_days if settings.enable_dup_time_window else None,
         )
         sla_stats = db.compute_sla_stats(
             category["category_id"], department["department_id"], int(category["sla_days"])

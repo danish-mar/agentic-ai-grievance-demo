@@ -788,24 +788,62 @@ class GrievanceDB:
         locality: str,
         sim_cutoff: float = 0.80,
         cross_area_cutoff: float = 0.90,
+        window_days: int | None = 7,
+        reference_date: str | None = None,
     ) -> dict[str, Any] | None:
-        """Bucket-B dense vector lookup over live/recent open complaints without locality-only bypass."""
+        """Bucket-B dense vector lookup over live/recent open complaints within an explicit time window."""
+        if window_days is not None and window_days < 1:
+            raise ValueError(f"window_days must be >= 1 or None, got {window_days!r}")
+        if reference_date is not None and reference_date.strip():
+            ref_str = reference_date.strip()
+            # Validate ISO date/datetime up front so boundary checks never fail silently.
+            datetime.fromisoformat(ref_str.replace("Z", "+00:00"))
+        else:
+            ref_str = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
         self.ensure_embeddings()
         q_vec = self.embedder.embed_one(query_text)
-        rows = self.conn.execute(
-            """
-            SELECT g.grievance_id, g.raw_text, g.normalized_text, g.category_id, g.broad_location_taluka,
-                   g.broad_location_locality, g.incident_group_id, g.submission_date, e.vector_blob
-            FROM grievances g
-            LEFT JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
-            WHERE g.data_origin = 'LIVE_DEMO'
-              AND g.status != 'Closed'
-              AND g.category_id = ?
-            ORDER BY g.submission_date DESC
-            LIMIT 50
-            """,
-            (self.embedder.model_name, category_id),
-        ).fetchall()
+        if window_days is not None:
+            rows = self.conn.execute(
+                """
+                SELECT g.grievance_id, g.raw_text, g.normalized_text, g.category_id, g.broad_location_taluka,
+                       g.broad_location_locality, g.incident_group_id, g.submission_date, e.vector_blob,
+                       (julianday(?) - julianday(g.submission_date)) AS age_days
+                FROM grievances g
+                LEFT JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
+                WHERE g.data_origin = 'LIVE_DEMO'
+                  AND g.status != 'Closed'
+                  AND g.category_id = ?
+                  AND g.submission_date IS NOT NULL
+                  AND TRIM(g.submission_date) != ''
+                  AND julianday(g.submission_date) IS NOT NULL
+                  AND (julianday(?) - julianday(g.submission_date)) >= 0
+                  AND (julianday(?) - julianday(g.submission_date)) <= ?
+                ORDER BY g.submission_date DESC
+                LIMIT 50
+                """,
+                (ref_str, self.embedder.model_name, category_id, ref_str, ref_str, float(window_days)),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT g.grievance_id, g.raw_text, g.normalized_text, g.category_id, g.broad_location_taluka,
+                       g.broad_location_locality, g.incident_group_id, g.submission_date, e.vector_blob,
+                       CASE
+                         WHEN g.submission_date IS NOT NULL AND julianday(g.submission_date) IS NOT NULL
+                         THEN (julianday(?) - julianday(g.submission_date))
+                         ELSE NULL
+                       END AS age_days
+                FROM grievances g
+                LEFT JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
+                WHERE g.data_origin = 'LIVE_DEMO'
+                  AND g.status != 'Closed'
+                  AND g.category_id = ?
+                ORDER BY g.submission_date DESC
+                LIMIT 50
+                """,
+                (ref_str, self.embedder.model_name, category_id),
+            ).fetchall()
 
         area_q = (locality or taluka).strip().lower()
         qdrant_scores: dict[str, float] = {}
@@ -847,6 +885,9 @@ class GrievanceDB:
             if sim >= effective_cutoff and sim > best_sim:
                 d["similarity"] = round(sim, 3)
                 d["match_scope"] = "SAME_AREA" if same_area else "CROSS_AREA"
+                d["window_days"] = window_days
+                raw_age = d.get("age_days")
+                d["age_days"] = round(max(0.0, float(raw_age)), 3) if raw_age is not None else None
                 best = d
                 best_sim = sim
         return best

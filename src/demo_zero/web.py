@@ -136,7 +136,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         with lock:
             ok = db.verify_ticket_token(grievance_id, tok)
         if not ok:
-            return jsonify({"error": "Valid X-Ticket-Token (or ?token=) required for this ticket."}), 401
+            return jsonify({"error": "Valid X-Ticket-Token header required for this ticket."}), 401
         return None
 
     intake_client: XKiroIntake | None = XKiroIntake(settings) if settings.xkiro_api_key else None

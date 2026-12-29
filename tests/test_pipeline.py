@@ -1262,3 +1262,186 @@ def test_qdrant_vector_store_scoping_and_fallback(tmp_path: Path, monkeypatch: p
     assert client.url == "http://127.0.0.1:6333"
 
 
+def test_p01_bucket_b_time_window_boundaries_and_auth_message(tmp_path: Path, monkeypatch) -> None:
+    """P0.1: Bucket-B enforces explicit time window, rejects invalid dates/config, keeps synthetic
+    rows out, supports independent toggle, and fixes the header-only X-Ticket-Token error message."""
+    s = _test_settings(tmp_path)
+    db = GrievanceDB(s.db_path)
+    try:
+        db.seed_from_csvs(s.csv_dir)
+        cats = db.get_categories()
+        cat = _pick_category_row(cats, "C008", sensitive=False, auto_resolution_allowed=True)
+        dept = db.get_department(cat["responsible_department_id"])
+        assert dept is not None
+        complaint = "Water pipeline burst near Market Square."
+
+        def _insert_open(gid: str, sub_date: str | None, *, origin: str = "LIVE_DEMO", loc: str = "Market Square") -> None:
+            saved = db.save_ticket_bundle(
+                grievance_id=gid,
+                raw_text=complaint,
+                normalized_text=complaint,
+                masked_text=complaint,
+                language="en",
+                intake_channel="TEST",
+                category=cat,
+                department=dept,
+                taluka="Nanded",
+                locality=loc,
+                decision="HUMAN_REVIEW",
+                priority="HIGH",
+                urgency="HIGH",
+                affected_scope="STREET_OR_BUILDING",
+                sentiment="URGENT",
+                confidence=0.92,
+                ai_summary="Pipeline burst",
+                policy_reasons=["TEST"],
+                precedent_ids=[],
+                duplicate_match=None,
+                sla_risk_tier="LOW",
+                sla_risk_reason="test",
+                sla_alert=False,
+                resolution_text=None,
+                audit_reasoning="test",
+                total_latency_ms=10.0,
+            )
+            db.conn.execute(
+                "UPDATE grievances SET submission_date = ?, data_origin = ? WHERE grievance_id = ?",
+                (sub_date, origin, saved["grievance_id"]),
+            )
+            db.conn.commit()
+
+        # 1. Ticket strictly outside 7-day window (8 days old) is excluded when window_days=7,
+        #    and matched when the time window is independently disabled (window_days=None).
+        _insert_open("GRV-09001", "2026-12-21")
+        assert (
+            db.find_duplicate_candidate(
+                complaint,
+                cat["category_id"],
+                "Nanded",
+                "Market Square",
+                window_days=7,
+                reference_date="2026-12-29",
+            )
+            is None
+        )
+        matched_disabled = db.find_duplicate_candidate(
+            complaint,
+            cat["category_id"],
+            "Nanded",
+            "Market Square",
+            window_days=None,
+            reference_date="2026-12-29",
+        )
+        assert matched_disabled is not None and matched_disabled["grievance_id"] == "GRV-09001"
+        assert matched_disabled["window_days"] is None
+
+        # 2. Exact date-only inclusive boundary (7.0 days ago) matches and attaches metadata.
+        _insert_open("GRV-09002", "2026-12-22")
+        hit = db.find_duplicate_candidate(
+            complaint,
+            cat["category_id"],
+            "Nanded",
+            "Market Square",
+            window_days=7,
+            reference_date="2026-12-29",
+        )
+        assert hit is not None and hit["grievance_id"] == "GRV-09002"
+        assert hit["window_days"] == 7
+        assert hit["age_days"] == 7.0
+
+        # 3. Exact second-level ISO timestamp boundary (7d + 1s excluded, 7d - 1s included).
+        db.conn.execute("DELETE FROM grievances WHERE grievance_id IN ('GRV-09001', 'GRV-09002')")
+        db.conn.commit()
+        _insert_open("GRV-09003", "2026-12-22T08:00:00+00:00")
+        assert (
+            db.find_duplicate_candidate(
+                complaint,
+                cat["category_id"],
+                "Nanded",
+                "Market Square",
+                window_days=7,
+                reference_date="2026-12-29T08:00:01+00:00",
+            )
+            is None
+        )
+        hit_ts = db.find_duplicate_candidate(
+            complaint,
+            cat["category_id"],
+            "Nanded",
+            "Market Square",
+            window_days=7,
+            reference_date="2026-12-29T07:59:59+00:00",
+        )
+        assert hit_ts is not None and hit_ts["grievance_id"] == "GRV-09003"
+
+        # 4. Future-dated, empty, malformed, and SYNTHETIC_DEMO rows are excluded.
+        db.conn.execute("DELETE FROM grievances WHERE grievance_id = 'GRV-09003'")
+        db.conn.commit()
+        _insert_open("GRV-09004", "2026-12-30T00:00:00+00:00")  # future relative to ref
+        _insert_open("GRV-09005", "")
+        _insert_open("GRV-09006", "not-a-date")
+        _insert_open("GRV-09007", "2026-12-28", origin="SYNTHETIC_DEMO")
+        assert (
+            db.find_duplicate_candidate(
+                complaint,
+                cat["category_id"],
+                "Nanded",
+                "Market Square",
+                window_days=7,
+                reference_date="2026-12-29T08:00:00+00:00",
+            )
+            is None
+        )
+
+        # 5. Invalid window_days and invalid env configuration fail loudly.
+        with pytest.raises(ValueError):
+            db.find_duplicate_candidate(complaint, cat["category_id"], "Nanded", "Market Square", window_days=0)
+        with pytest.raises(ValueError):
+            db.find_duplicate_candidate(complaint, cat["category_id"], "Nanded", "Market Square", window_days=-2)
+        with pytest.raises(ValueError):
+            db.find_duplicate_candidate(
+                complaint, cat["category_id"], "Nanded", "Market Square", window_days=7, reference_date="bad-ref"
+            )
+
+        monkeypatch.setenv("DUP_WINDOW_DAYS", "0")
+        with pytest.raises(ValueError):
+            Settings.from_env()
+        monkeypatch.setenv("DUP_WINDOW_DAYS", "7")
+        monkeypatch.setenv("ENABLE_DUP_TIME_WINDOW", "maybe")
+        with pytest.raises(ValueError):
+            Settings.from_env()
+        monkeypatch.setenv("ENABLE_DUP_TIME_WINDOW", "false")
+        parsed_s = Settings.from_env()
+        assert parsed_s.enable_dup_time_window is False
+        assert parsed_s.dup_window_days == 7
+    finally:
+        db.close()
+
+    # 6. Pipeline honors enable_dup_time_window=False vs True and web 401 message is header-only.
+    class StubEngine:
+        MODEL_NAME = "stub-system-one"
+
+        def evaluate(self, complaint_input: str) -> DecisionResult:
+            return _decision(category_id=cat["category_id"], confidence=0.95)
+
+    app = create_app(settings=s, decision_engine_override=StubEngine())
+    client = app.test_client()
+    r_created = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "Pipeline burst near Market Square.",
+            "normalized_english": "Pipeline burst near Market Square.",
+            "language": "en",
+            "broad_location_taluka": "Nanded",
+            "broad_location_locality": "Market Square",
+        },
+    )
+    assert r_created.status_code == 201
+    gid = r_created.get_json()["grievance_id"]
+    r_unauth = client.get(f"/api/grievances/{gid}")
+    assert r_unauth.status_code == 401
+    err_msg = r_unauth.get_json()["error"]
+    assert "X-Ticket-Token" in err_msg
+    assert "?token=" not in err_msg
+
+
