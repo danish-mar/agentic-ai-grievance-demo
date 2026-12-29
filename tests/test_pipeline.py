@@ -1305,8 +1305,8 @@ def test_p01_bucket_b_time_window_boundaries_and_auth_message(tmp_path: Path, mo
                 total_latency_ms=10.0,
             )
             db.conn.execute(
-                "UPDATE grievances SET submission_date = ?, data_origin = ? WHERE grievance_id = ?",
-                (sub_date, origin, saved["grievance_id"]),
+                "UPDATE grievances SET submission_date = ?, submitted_at = ?, data_origin = ? WHERE grievance_id = ?",
+                (sub_date, sub_date, origin, saved["grievance_id"]),
             )
             db.conn.commit()
 
@@ -1443,5 +1443,172 @@ def test_p01_bucket_b_time_window_boundaries_and_auth_message(tmp_path: Path, mo
     err_msg = r_unauth.get_json()["error"]
     assert "X-Ticket-Token" in err_msg
     assert "?token=" not in err_msg
+
+
+def test_c02_utc_timestamps_migration_and_pg_julianday_hardening(tmp_path: Path) -> None:
+    """C0.2: UTC submitted_at/resolved_at columns backfill safely from legacy SQLite DBs,
+    live/seed writes populate both legacy dates and UTC timestamps, and PG DDL hardens julianday()."""
+    import sqlite3
+    from types import SimpleNamespace
+
+    from demo_zero.db import normalize_utc_iso, parse_utc_timestamp
+
+    # 1. Timestamp normalization helper tests
+    assert normalize_utc_iso("2026-12-22") == "2026-12-22T00:00:00+00:00"
+    assert normalize_utc_iso("2026-12-22T08:30:00Z") == "2026-12-22T08:30:00+00:00"
+    assert normalize_utc_iso("2026-12-22T14:00:00+05:30") == "2026-12-22T08:30:00+00:00"
+    assert normalize_utc_iso("2026-12-22T08:30:00") == "2026-12-22T08:30:00+00:00"
+    assert normalize_utc_iso("") is None
+    assert normalize_utc_iso("not-a-date") is None
+    assert parse_utc_timestamp(None) is None
+
+    # 2. Legacy SQLite DB migration without submitted_at / resolved_at
+    legacy_db_path = tmp_path / "legacy_no_utc.db"
+    raw_conn = sqlite3.connect(str(legacy_db_path))
+    raw_conn.executescript(
+        """
+        CREATE TABLE departments (
+            department_id TEXT PRIMARY KEY, department_name TEXT NOT NULL, service_scope TEXT NOT NULL,
+            jurisdiction_type TEXT NOT NULL, jurisdiction_mapping TEXT NOT NULL, contact_email_demo TEXT NOT NULL,
+            contact_channel TEXT NOT NULL, mock_webhook_id TEXT NOT NULL, is_real_contact INTEGER NOT NULL DEFAULT 0, notes TEXT
+        );
+        CREATE TABLE categories (
+            category_id TEXT PRIMARY KEY, category TEXT NOT NULL, subcategory TEXT NOT NULL,
+            responsible_department_id TEXT NOT NULL, responsible_department TEXT NOT NULL, default_assignee TEXT NOT NULL,
+            sla_days INTEGER NOT NULL, sensitive INTEGER NOT NULL, identity_hiding INTEGER NOT NULL,
+            default_priority TEXT NOT NULL, auto_resolution_allowed INTEGER NOT NULL, policy_note TEXT NOT NULL
+        );
+        CREATE TABLE grievances (
+            grievance_id TEXT PRIMARY KEY, raw_text TEXT NOT NULL, category_id TEXT NOT NULL,
+            department_id TEXT NOT NULL, status TEXT NOT NULL, review_queue TEXT NOT NULL,
+            priority TEXT NOT NULL, sla_days INTEGER NOT NULL, submission_date TEXT NOT NULL,
+            resolution_date TEXT, data_origin TEXT NOT NULL DEFAULT 'SYNTHETIC_DEMO'
+        );
+        INSERT INTO departments VALUES ('D1','Dept','Scope','District','Map','d@x.invalid','Mock','WH-1',0,'');
+        INSERT INTO categories VALUES ('C1','Cat','Sub','D1','Dept','Officer',3,0,0,'MEDIUM',1,'Note');
+        INSERT INTO grievances VALUES ('G-DATE','t1','C1','D1','Resolved','HUMAN_REVIEW','LOW',3,'2026-10-01','2026-10-03','SYNTHETIC_DEMO');
+        INSERT INTO grievances VALUES ('G-TZ','t2','C1','D1','Open','HUMAN_REVIEW','LOW',3,'2026-10-02T14:30:00+05:30',NULL,'LIVE_DEMO');
+        INSERT INTO grievances VALUES ('G-BAD','t3','C1','D1','Open','HUMAN_REVIEW','LOW',3,'malformed-date',NULL,'LIVE_DEMO');
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    migrated_db = GrievanceDB(legacy_db_path)
+    try:
+        rows = {
+            r["grievance_id"]: r
+            for r in migrated_db.conn.execute(
+                "SELECT grievance_id, submitted_at, resolved_at FROM grievances"
+            ).fetchall()
+        }
+        assert rows["G-DATE"]["submitted_at"] == "2026-10-01T00:00:00+00:00"
+        assert rows["G-DATE"]["resolved_at"] == "2026-10-03T00:00:00+00:00"
+        assert rows["G-TZ"]["submitted_at"] == "2026-10-02T09:00:00+00:00"
+        assert rows["G-TZ"]["resolved_at"] is None
+        assert rows["G-BAD"]["submitted_at"] is None
+        # Re-init is idempotent
+        migrated_db._init_schema()
+        again = migrated_db.conn.execute(
+            "SELECT submitted_at FROM grievances WHERE grievance_id = 'G-TZ'"
+        ).fetchone()
+        assert again["submitted_at"] == "2026-10-02T09:00:00+00:00"
+    finally:
+        migrated_db.close()
+
+    # 3. Seeded CSV rows and live save/resolve/confirm populate both legacy and UTC timestamps
+    s = _test_settings(tmp_path)
+    db = GrievanceDB(s.db_path)
+    try:
+        db.seed_from_csvs(s.csv_dir)
+        seeded_row = db.conn.execute(
+            "SELECT submission_date, submitted_at FROM grievances WHERE data_origin = 'SYNTHETIC_DEMO' LIMIT 1"
+        ).fetchone()
+        assert seeded_row["submitted_at"] == normalize_utc_iso(seeded_row["submission_date"])
+
+        cat = _pick_category_row(db.get_categories(), "C013", sensitive=False, auto_resolution_allowed=True)
+        dept = db.get_department(cat["responsible_department_id"])
+        assert dept is not None
+        saved = db.save_ticket_bundle(
+            grievance_id="GRV-C0201",
+            raw_text="UTC test complaint",
+            normalized_text="UTC test complaint",
+            masked_text="UTC test complaint",
+            language="en",
+            intake_channel="TEST",
+            category=cat,
+            department=dept,
+            taluka="",
+            locality="",
+            decision="AUTO_RESOLVED",
+            priority="LOW",
+            urgency="LOW",
+            affected_scope="INDIVIDUAL",
+            sentiment="CALM",
+            confidence=0.95,
+            ai_summary="UTC test",
+            policy_reasons=["ROUTINE_PASS"],
+            precedent_ids=[],
+            duplicate_match=None,
+            sla_risk_tier="LOW",
+            sla_risk_reason="test",
+            sla_alert=False,
+            resolution_text="Pending confirmation",
+            audit_reasoning="test",
+            total_latency_ms=5.0,
+        )
+        live = db.get_grievance(saved["grievance_id"])
+        assert live is not None
+        assert live["submitted_at"] is not None and live["submitted_at"].endswith("+00:00")
+        assert live["resolved_at"] is None
+        closed = db.confirm_grievance(saved["grievance_id"])
+        assert closed is not None
+        assert closed["resolved_at"] is not None and closed["resolved_at"].endswith("+00:00")
+        assert closed["resolution_date"] is not None
+    finally:
+        db.close()
+
+    # 4. PostgreSQL DDL hardens julianday() and includes UTC column migrations + backfill
+    recorded: list[str] = []
+
+    class _FakeCursor:
+        rowcount = 1
+        description = [SimpleNamespace(name="department_id")]
+
+        def execute(self, q: str, params=()) -> None:
+            recorded.append(q)
+
+        def fetchone(self):
+            return ("D01",)
+
+        def fetchall(self):
+            return [("D01",)]
+
+    class _FakePgConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        def commit(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    pg_db = GrievanceDB(
+        tmp_path / "unused_c02.db",
+        database_url="postgresql://demo:demo@127.0.0.1:5432/axiom_zero",
+        _pg_conn=_FakePgConn(),
+    )
+    try:
+        ddl = recorded[0]
+        assert "LANGUAGE plpgsql STABLE" in ddl
+        assert "EXCEPTION WHEN others THEN" in ddl
+        assert "T00:00:00+00:00" in ddl
+        assert "ADD COLUMN IF NOT EXISTS submitted_at TEXT" in ddl
+        assert "ADD COLUMN IF NOT EXISTS resolved_at TEXT" in ddl
+        assert "SET submitted_at = CASE" in ddl
+        assert "SET resolved_at = CASE" in ddl
+    finally:
+        pg_db.close()
 
 

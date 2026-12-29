@@ -17,6 +17,7 @@ from .embeddings import EmbeddingProvider, cosine_similarity, pack_vector, unpac
 
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 STOPWORDS = {
     "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "near",
     "for", "to", "of", "and", "or", "has", "have", "not", "been", "with",
@@ -38,6 +39,30 @@ def parse_bool(val: str | bool | int) -> int:
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def parse_utc_timestamp(value: str | None) -> datetime | None:
+    """Parse date-only (YYYY-MM-DD) or ISO-8601 datetime strings into UTC datetime; return None if invalid."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        if _DATE_ONLY_RE.match(raw):
+            return datetime.fromisoformat(f"{raw}T00:00:00+00:00")
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def normalize_utc_iso(value: str | None) -> str | None:
+    """Normalize a date or ISO datetime string to canonical UTC ISO-8601 (+00:00)."""
+    dt = parse_utc_timestamp(value)
+    return dt.isoformat(timespec="seconds") if dt is not None else None
 
 
 @dataclass
@@ -187,15 +212,22 @@ class GrievanceDB:
     def _init_schema(self) -> None:
         if self.backend == "postgres":
             self.conn.executescript(
-                """
+                r"""
                 CREATE OR REPLACE FUNCTION julianday(val TEXT)
                 RETURNS DOUBLE PRECISION
-                LANGUAGE SQL STABLE AS $$
-                    SELECT CASE
-                        WHEN val IS NULL OR BTRIM(val) = '' THEN NULL
-                        WHEN LOWER(val) = 'now' THEN EXTRACT(EPOCH FROM NOW()) / 86400.0 + 2440587.5
-                        ELSE EXTRACT(EPOCH FROM (val::timestamptz)) / 86400.0 + 2440587.5
-                    END;
+                LANGUAGE plpgsql STABLE AS $$
+                BEGIN
+                    IF val IS NULL OR BTRIM(val) = '' THEN
+                        RETURN NULL;
+                    ELSIF LOWER(BTRIM(val)) = 'now' THEN
+                        RETURN EXTRACT(EPOCH FROM NOW()) / 86400.0 + 2440587.5;
+                    ELSIF BTRIM(val) ~ '^\d{4}-\d{2}-\d{2}$' THEN
+                        RETURN EXTRACT(EPOCH FROM ((BTRIM(val) || 'T00:00:00+00:00')::timestamptz)) / 86400.0 + 2440587.5;
+                    END IF;
+                    RETURN EXTRACT(EPOCH FROM (BTRIM(val)::timestamptz)) / 86400.0 + 2440587.5;
+                EXCEPTION WHEN others THEN
+                    RETURN NULL;
+                END;
                 $$;
 
                 CREATE TABLE IF NOT EXISTS departments (
@@ -273,6 +305,8 @@ class GrievanceDB:
                     langfuse_trace_url TEXT,
                     submission_date TEXT NOT NULL,
                     resolution_date TEXT,
+                    submitted_at TEXT,
+                    resolved_at TEXT,
                     data_origin TEXT NOT NULL DEFAULT 'LIVE_DEMO'
                 );
 
@@ -317,8 +351,28 @@ class GrievanceDB:
 
                 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS langfuse_trace_url TEXT;
                 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS access_token_hash TEXT;
+                ALTER TABLE grievances ADD COLUMN IF NOT EXISTS submitted_at TEXT;
+                ALTER TABLE grievances ADD COLUMN IF NOT EXISTS resolved_at TEXT;
                 ALTER TABLE grievance_embeddings ADD COLUMN IF NOT EXISTS dim INTEGER;
                 ALTER TABLE grievance_embeddings ADD COLUMN IF NOT EXISTS updated_at TEXT;
+
+                UPDATE grievances
+                SET submitted_at = CASE
+                    WHEN BTRIM(submission_date) ~ '^\d{4}-\d{2}-\d{2}$' THEN BTRIM(submission_date) || 'T00:00:00+00:00'
+                    WHEN julianday(submission_date) IS NOT NULL THEN TO_CHAR((BTRIM(submission_date)::timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"')
+                    ELSE NULL
+                END
+                WHERE (submitted_at IS NULL OR BTRIM(submitted_at) = '')
+                  AND submission_date IS NOT NULL AND BTRIM(submission_date) != '';
+
+                UPDATE grievances
+                SET resolved_at = CASE
+                    WHEN BTRIM(resolution_date) ~ '^\d{4}-\d{2}-\d{2}$' THEN BTRIM(resolution_date) || 'T00:00:00+00:00'
+                    WHEN julianday(resolution_date) IS NOT NULL THEN TO_CHAR((BTRIM(resolution_date)::timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"')
+                    ELSE NULL
+                END
+                WHERE (resolved_at IS NULL OR BTRIM(resolved_at) = '')
+                  AND resolution_date IS NOT NULL AND BTRIM(resolution_date) != '';
                 """
             )
             self.conn.commit()
@@ -402,6 +456,8 @@ class GrievanceDB:
                 langfuse_trace_url TEXT,
                 submission_date TEXT NOT NULL,
                 resolution_date TEXT,
+                submitted_at TEXT,
+                resolved_at TEXT,
                 data_origin TEXT NOT NULL DEFAULT 'LIVE_DEMO',
                 FOREIGN KEY (category_id) REFERENCES categories(category_id),
                 FOREIGN KEY (department_id) REFERENCES departments(department_id)
@@ -453,12 +509,57 @@ class GrievanceDB:
             self.conn.execute("ALTER TABLE grievances ADD COLUMN langfuse_trace_url TEXT")
         if "access_token_hash" not in cols:
             self.conn.execute("ALTER TABLE grievances ADD COLUMN access_token_hash TEXT")
+        if "submitted_at" not in cols:
+            self.conn.execute("ALTER TABLE grievances ADD COLUMN submitted_at TEXT")
+        if "resolved_at" not in cols:
+            self.conn.execute("ALTER TABLE grievances ADD COLUMN resolved_at TEXT")
         emb_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(grievance_embeddings)").fetchall()}
         if "dim" not in emb_cols:
             self.conn.execute("ALTER TABLE grievance_embeddings ADD COLUMN dim INTEGER")
         if "updated_at" not in emb_cols:
             self.conn.execute("ALTER TABLE grievance_embeddings ADD COLUMN updated_at TEXT")
+        self._backfill_utc_timestamps_sqlite()
         self.conn.commit()
+
+    def _backfill_utc_timestamps_sqlite(self) -> None:
+        """Idempotently populate UTC submitted_at/resolved_at from legacy date columns in SQLite."""
+        sub_rows = self.conn.execute(
+            """
+            SELECT grievance_id, submission_date
+            FROM grievances
+            WHERE (submitted_at IS NULL OR TRIM(submitted_at) = '')
+              AND submission_date IS NOT NULL AND TRIM(submission_date) != ''
+            """
+        ).fetchall()
+        sub_updates = [
+            (iso, r["grievance_id"])
+            for r in sub_rows
+            if (iso := normalize_utc_iso(r["submission_date"])) is not None
+        ]
+        if sub_updates:
+            self.conn.executemany(
+                "UPDATE grievances SET submitted_at = ? WHERE grievance_id = ?",
+                sub_updates,
+            )
+
+        res_rows = self.conn.execute(
+            """
+            SELECT grievance_id, resolution_date
+            FROM grievances
+            WHERE (resolved_at IS NULL OR TRIM(resolved_at) = '')
+              AND resolution_date IS NOT NULL AND TRIM(resolution_date) != ''
+            """
+        ).fetchall()
+        res_updates = [
+            (iso, r["grievance_id"])
+            for r in res_rows
+            if (iso := normalize_utc_iso(r["resolution_date"])) is not None
+        ]
+        if res_updates:
+            self.conn.executemany(
+                "UPDATE grievances SET resolved_at = ? WHERE grievance_id = ?",
+                res_updates,
+            )
 
     def seed_from_csvs(self, csv_dir: Path, force: bool = False) -> dict[str, int]:
         dept_count = self.conn.execute("SELECT COUNT(*) FROM departments").fetchone()[0]
@@ -586,8 +687,9 @@ class GrievanceDB:
                 intake_channel, category_id, department_id, broad_location_taluka,
                 broad_location_locality, status, review_queue, priority, sla_days,
                 sensitive, identity_hiding, resolution_text, resolution_actor,
-                ai_auto_closed, citizen_feedback, submission_date, resolution_date, data_origin
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ai_auto_closed, citizen_feedback, submission_date, resolution_date,
+                submitted_at, resolved_at, data_origin
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (grievance_id) DO UPDATE SET
                 raw_text = EXCLUDED.raw_text,
                 normalized_text = EXCLUDED.normalized_text,
@@ -610,6 +712,8 @@ class GrievanceDB:
                 citizen_feedback = EXCLUDED.citizen_feedback,
                 submission_date = EXCLUDED.submission_date,
                 resolution_date = EXCLUDED.resolution_date,
+                submitted_at = EXCLUDED.submitted_at,
+                resolved_at = EXCLUDED.resolved_at,
                 data_origin = EXCLUDED.data_origin
             """,
             [
@@ -636,13 +740,15 @@ class GrievanceDB:
                     _pick(r, "priority", default="MEDIUM").upper(),
                     max(1, int(_pick(r, "sla_days", "sla", default="3"))),
                     parse_bool(_pick(r, "sensitive", default="False")),
-                    parse_bool(_pick(r, "identity_hiding", default="False")),
+                    parse_bool(_pick(r, "identity_hiding", "hide_identity", default="False")),
                     _pick(r, "resolution_text", "resolution") or None,
                     _pick(r, "resolution_actor", "actor") or None,
                     parse_bool(_pick(r, "ai_auto_closed", default="False")),
                     _pick(r, "citizen_feedback", "feedback") or None,
                     _pick(r, "submission_date", "created_at"),
                     _pick(r, "resolution_date", "closed_at") or None,
+                    normalize_utc_iso(_pick(r, "submitted_at", "submission_date", "created_at")),
+                    normalize_utc_iso(_pick(r, "resolved_at", "resolution_date", "closed_at") or None),
                     _pick(r, "data_origin", default="SYNTHETIC_DEMO"),
                 )
                 for r in hist
@@ -807,19 +913,19 @@ class GrievanceDB:
             rows = self.conn.execute(
                 """
                 SELECT g.grievance_id, g.raw_text, g.normalized_text, g.category_id, g.broad_location_taluka,
-                       g.broad_location_locality, g.incident_group_id, g.submission_date, e.vector_blob,
-                       (julianday(?) - julianday(g.submission_date)) AS age_days
+                       g.broad_location_locality, g.incident_group_id, g.submission_date, g.submitted_at, e.vector_blob,
+                       (julianday(?) - julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date))) AS age_days
                 FROM grievances g
                 LEFT JOIN grievance_embeddings e ON g.grievance_id = e.grievance_id AND e.model = ?
                 WHERE g.data_origin = 'LIVE_DEMO'
                   AND g.status != 'Closed'
                   AND g.category_id = ?
-                  AND g.submission_date IS NOT NULL
-                  AND TRIM(g.submission_date) != ''
-                  AND julianday(g.submission_date) IS NOT NULL
-                  AND (julianday(?) - julianday(g.submission_date)) >= 0
-                  AND (julianday(?) - julianday(g.submission_date)) <= ?
-                ORDER BY g.submission_date DESC
+                  AND COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date) IS NOT NULL
+                  AND TRIM(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date)) != ''
+                  AND julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date)) IS NOT NULL
+                  AND (julianday(?) - julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date))) >= 0
+                  AND (julianday(?) - julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date))) <= ?
+                ORDER BY COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date) DESC
                 LIMIT 50
                 """,
                 (ref_str, self.embedder.model_name, category_id, ref_str, ref_str, float(window_days)),
@@ -828,10 +934,11 @@ class GrievanceDB:
             rows = self.conn.execute(
                 """
                 SELECT g.grievance_id, g.raw_text, g.normalized_text, g.category_id, g.broad_location_taluka,
-                       g.broad_location_locality, g.incident_group_id, g.submission_date, e.vector_blob,
+                       g.broad_location_locality, g.incident_group_id, g.submission_date, g.submitted_at, e.vector_blob,
                        CASE
-                         WHEN g.submission_date IS NOT NULL AND julianday(g.submission_date) IS NOT NULL
-                         THEN (julianday(?) - julianday(g.submission_date))
+                         WHEN COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date) IS NOT NULL
+                          AND julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date)) IS NOT NULL
+                         THEN (julianday(?) - julianday(COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date)))
                          ELSE NULL
                        END AS age_days
                 FROM grievances g
@@ -839,7 +946,7 @@ class GrievanceDB:
                 WHERE g.data_origin = 'LIVE_DEMO'
                   AND g.status != 'Closed'
                   AND g.category_id = ?
-                ORDER BY g.submission_date DESC
+                ORDER BY COALESCE(NULLIF(TRIM(g.submitted_at), ''), g.submission_date) DESC
                 LIMIT 50
                 """,
                 (ref_str, self.embedder.model_name, category_id),
@@ -1090,8 +1197,9 @@ class GrievanceDB:
                 status, review_queue, priority, urgency, affected_scope, sentiment, confidence,
                 ai_summary, policy_rule_applied, retrieved_precedent_ids, incident_group_id,
                 sla_days, due_date, sla_risk_tier, sla_risk_reason, sla_alert, sensitive, identity_hiding,
-                resolution_text, resolution_actor, ai_auto_closed, langfuse_trace_url, submission_date, resolution_date, data_origin
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DEMO')
+                resolution_text, resolution_actor, ai_auto_closed, langfuse_trace_url,
+                submission_date, resolution_date, submitted_at, resolved_at, data_origin
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DEMO')
             """,
             (
                 grievance_id,
@@ -1129,6 +1237,8 @@ class GrievanceDB:
                 1 if is_auto else 0,
                 langfuse_trace_url,
                 now.date().isoformat(),
+                None,
+                now_iso,
                 None,
             ),
         )
@@ -1426,10 +1536,11 @@ class GrievanceDB:
             """
             UPDATE grievances
             SET status = 'Closed', citizen_feedback = 'Confirmed by citizen',
-                resolution_date = COALESCE(resolution_date, ?)
+                resolution_date = COALESCE(resolution_date, ?),
+                resolved_at = COALESCE(resolved_at, ?)
             WHERE grievance_id = ?
             """,
-            (now.date().isoformat(), grievance_id),
+            (now.date().isoformat(), now_iso, grievance_id),
         )
         if cur.rowcount == 0:
             return None
@@ -1530,7 +1641,7 @@ class GrievanceDB:
                    g.ai_summary, g.policy_rule_applied, g.sla_alert, g.sla_risk_tier, g.sla_risk_reason,
                    g.incident_group_id, ig.status AS group_status, g.sensitive, g.identity_hiding,
                    g.masked_text, g.disputed, g.langfuse_trace_url, g.broad_location_taluka,
-                   g.broad_location_locality, g.data_origin, g.submission_date, g.due_date, g.sla_days
+                   g.broad_location_locality, g.data_origin, g.submission_date, g.submitted_at, g.resolved_at, g.due_date, g.sla_days
             FROM grievances g
             JOIN categories c ON g.category_id = c.category_id
             JOIN departments d ON g.department_id = d.department_id
@@ -1558,14 +1669,16 @@ class GrievanceDB:
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
         res_date = now.date().isoformat() if status in {"Resolved", "Closed"} else None
+        res_at = now_iso if status in {"Resolved", "Closed"} else None
         self.conn.execute(
             """
             UPDATE grievances
             SET status = ?, resolution_text = ?, resolution_actor = 'HUMAN_OFFICER',
-                resolution_date = COALESCE(?, resolution_date)
+                resolution_date = COALESCE(?, resolution_date),
+                resolved_at = COALESCE(?, resolved_at)
             WHERE grievance_id = ?
             """,
-            (status, resolution_text, res_date, grievance_id),
+            (status, resolution_text, res_date, res_at, grievance_id),
         )
         self.conn.execute(
             """
