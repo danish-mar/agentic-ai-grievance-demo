@@ -74,13 +74,13 @@ SENSITIVE_TERMS_RE = re.compile(
     r"transformer\s+spark\w*|gas\s+leak\w*|chemical\s+leak\w*|fire\s+(?:hazard|risk|broke\s+out)|"
     # Romanized Hindi / Marathi (Hinglish / Minglish)
     r"ched\s*chad|chhed\s*chhad|chhedkhani|chedkhani|badtameez|badtamiz|peecha|picha|"
-    r"laach|lach|rishwat|rishvat|ghoos|ghus|hafta|vasooli|vasuli|bhrashtachar|"
+    r"laach|lach|rishwat|rishvat|ghoos|ghus|hafta\s+(?:mang|maang|vasool|vasul|de(?:na|ni|ne)|magit|ghet)\w*|vasooli|vasuli|bhrashtachar|"
     r"dhamki(?:ya|yan)?|atmahatya|shoshan|bal[\s-]?shoshan|dahej|hunda|maar\s*peet|maa?r\s*haa?n|"
     r"paise\s+(?:mang|maang|magit|ghet)\w*|rakam\s+(?:mang|maang|magit)\w*"
     r")\b|"
     # Devanagari (Hindi / Marathi) — intentionally outside \b because matras break word boundaries.
     r"(?:छेडछाड|छेड़छाड़|छेडखानी|छेड़खानी|पीछा|रैगिंग|रॅगिंग|बदसलूकी|अश्लील|ब्लैकमेल|"
-    r"अत्याचार|धमकी|आत्महत्या|लाच(?:लुचपत|खोरी)?|रिश्वत|घूस|हफ्ता|वसूली|भ्रष्टाचार|शोषण|"
+    r"अत्याचार|धमकी|आत्महत्या|लाच(?:लुचपत|खोरी)?|रिश्वत|घूस|हफ्ता\s*(?:माग|मांग|वसूल|वसूली|दे(?:णा|नी|ने)|घेत)|वसूली|भ्रष्टाचार|शोषण|"
     r"यौन\s*(?:उत्पीड़न|शोषण|अत्याचार)|लैंगिक\s*(?:छळ|शोषण|अत्याचार)|महिला\s*(?:सुरक्षा|छळ)|"
     r"बाल\s*सुरक्षा|जातीवाचक|जातीभेद|हुंडा|घरगुती\s*हिंसा|मारहाण|मारपीट|हल्ला|हमला|"
     r"जीवे\s*मारण्याची\s*धमकी|जीवाला\s*धोका|पैसे\s*(?:माग|मांग)|कमिशन\s*(?:माग|मांग)|"
