@@ -666,6 +666,8 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 g = db.confirm_grievance(gid)
         except InvalidStatusTransitionError as exc:
             return jsonify({"error": str(exc)}), 409
+        except ValueError:
+            return jsonify({"error": "An officer still needs to finish work on this ticket."}), 409
         if not g:
             return jsonify({"error": f"Ticket {grievance_id} not found."}), 404
         tracer.score_trace(
