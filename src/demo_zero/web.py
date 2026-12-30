@@ -985,6 +985,9 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             authenticated_officer=_authenticated_officer,
         )
     )
+    from .exports import create_export_blueprint
+
+    app.register_blueprint(create_export_blueprint(db=db, lock=lock, require_officer=_require_officer))
     register_extension_blueprints(app, ext_ctx)
 
     from .video_uploads import register_video_blueprint
