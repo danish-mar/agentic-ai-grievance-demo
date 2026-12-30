@@ -19,12 +19,12 @@ from ..migrations import ExtensionMigration, register_migration
 E07_MIGRATION_ID = "intelligence_002_escalation_events"
 
 LEVEL_ROLES: dict[int, str] = {
-    1: "duty officer",
-    2: "supervisor",
-    3: "senior officer",
-    4: "human intervention needed",
+    0: "duty officer",
+    1: "supervisor",
+    2: "senior officer",
+    3: "human intervention needed",
 }
-MAX_ESCALATION_LEVEL = 4
+MAX_ESCALATION_LEVEL = 3
 DEFAULT_ESCALATION_HOURS: tuple[int, int] = (24, 12)
 
 
@@ -63,7 +63,7 @@ def _hours_for_level(level: int, escalation_hours: tuple[int, int]) -> int | Non
     h1, h2 = _normalize_hours(escalation_hours)
     if level == 1:
         return h1
-    if level in (2, 3):
+    if level == 2:
         return h2
     return None
 
@@ -165,10 +165,11 @@ def _insert_escalation_event(
     if getattr(cur, "rowcount", 0) == 0:
         return None
 
-    # Update ONLY extension escalation fields; NEVER reset submitted_at or erase due_date.
+    # Update ONLY extension escalation fields monotonically; NEVER reset submitted_at or erase due_date.
     conn.execute(
-        "UPDATE grievances SET escalation_level = ?, level_due_at = ? WHERE grievance_id = ?",
-        (int(level), level_due_at, grievance_id),
+        "UPDATE grievances SET escalation_level = ?, level_due_at = ? "
+        "WHERE grievance_id = ? AND COALESCE(escalation_level, 0) < ?",
+        (int(level), level_due_at, grievance_id, int(level)),
     )
     return {
         "event_id": event_id,
@@ -199,16 +200,26 @@ def start_dispute_escalation(
     clock: Clock | None = None,
     resolve_policy: ResolvePolicyHook | None = None,
 ) -> dict[str, Any] | None:
-    """Start a new escalation cycle at Level 1 (duty officer) when a ticket is disputed.
+    """Start or advance escalation monotonically when a ticket is disputed.
 
-    Never commits, rolls back, or overwrites submitted_at / due_date.
+    Level 0 (duty officer) -> 1 (supervisor) -> 2 (senior officer) -> 3 (human intervention needed).
+    Never lowers escalation_level, skips Resolved/Closed tickets, moves at most +1 level,
+    and never commits, rolls back, or overwrites submitted_at / due_date.
     """
     row = conn.execute(
-        "SELECT category_id, broad_location_taluka FROM grievances WHERE grievance_id = ?",
+        "SELECT category_id, broad_location_taluka, status, escalation_level "
+        "FROM grievances WHERE grievance_id = ?",
         (grievance_id,),
     ).fetchone()
     if not row:
         return None
+    status = str(row[2] or "")
+    if status in ("Resolved", "Closed"):
+        return None
+    current_level = max(0, int(row[3] or 0))
+    if current_level >= MAX_ESCALATION_LEVEL:
+        return None
+    next_level = current_level + 1
     cat_id = str(row[0]) if row[0] is not None else ""
     taluka = str(row[1] or "")
     policy = (resolve_policy or noop_resolve_policy)(cat_id, taluka)
@@ -217,7 +228,7 @@ def start_dispute_escalation(
         conn,
         grievance_id=grievance_id,
         escalation_cycle=cycle,
-        level=1,
+        level=next_level,
         trigger_reason="DISPUTE",
         policy=policy,
         now=_utc_now(clock),

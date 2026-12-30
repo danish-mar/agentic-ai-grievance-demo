@@ -124,12 +124,12 @@ def test_e07_dispute_ladder_uses_v4_hours_preserves_age_and_is_idempotent(tmp_pa
         orig_submitted_at = before["submitted_at"]
         orig_due_date = before["due_date"]
 
-        # 1. Citizen disputes -> Cycle 1, Level 1 (duty officer), 12h timer (V4)
+        # 1. Citizen disputes -> Cycle 1, Level 1 (supervisor), 12h timer (V4)
         db.dispute_grievance("GRV-E07-1", reason="Still broken")
         tl1 = get_escalation_timeline(db.conn, "GRV-E07-1")
         assert len(tl1) == 1
         assert tl1[0]["level"] == 1
-        assert tl1[0]["role_label"] == "duty officer"
+        assert tl1[0]["role_label"] == "supervisor"
         assert tl1[0]["policy_version"] == "V4"
         assert tl1[0]["trigger_reason"] == "DISPUTE"
         assert "[SIMULATED]" in tl1[0]["message"]
@@ -137,25 +137,21 @@ def test_e07_dispute_ladder_uses_v4_hours_preserves_age_and_is_idempotent(tmp_pa
         # Repeat check before timeout adds NOTHING.
         assert run_escalation_check(db.conn, clock=clock, resolve_policy=v4_policy) == []
 
-        # 2. Advance 12h -> Level 2 (supervisor), 6h timer
+        # 2. Advance 12h -> Level 2 (senior officer), 6h timer
         clock.advance(hours=12)
         added2 = run_escalation_check(db.conn, clock=clock, resolve_policy=v4_policy)
-        assert len(added2) == 1 and added2[0]["level"] == 2 and added2[0]["role_label"] == "supervisor"
+        assert len(added2) == 1 and added2[0]["level"] == 2 and added2[0]["role_label"] == "senior officer"
         # Repeat check at same time adds NOTHING.
         assert run_escalation_check(db.conn, clock=clock, resolve_policy=v4_policy) == []
 
-        # 3. Advance 6h -> Level 3 (senior officer), 6h timer
+        # 3. Advance 6h -> Level 3 (human intervention needed), terminal
         clock.advance(hours=6)
         added3 = run_escalation_check(db.conn, clock=clock, resolve_policy=v4_policy)
-        assert len(added3) == 1 and added3[0]["level"] == 3 and added3[0]["role_label"] == "senior officer"
+        assert len(added3) == 1 and added3[0]["level"] == 3
+        assert added3[0]["role_label"] == "human intervention needed"
+        assert added3[0]["level_due_at"] is None
 
-        # 4. Advance 6h -> Level 4 (human intervention needed), terminal
-        clock.advance(hours=6)
-        added4 = run_escalation_check(db.conn, clock=clock, resolve_policy=v4_policy)
-        assert len(added4) == 1 and added4[0]["level"] == 4
-        assert added4[0]["role_label"] == "human intervention needed"
-
-        # Further advances do NOT exceed Level 4.
+        # Further advances do NOT exceed Level 3.
         clock.advance(hours=48)
         assert run_escalation_check(db.conn, clock=clock, resolve_policy=v4_policy) == []
 
@@ -163,15 +159,15 @@ def test_e07_dispute_ladder_uses_v4_hours_preserves_age_and_is_idempotent(tmp_pa
         after = db.get_grievance("GRV-E07-1")
         assert after["submitted_at"] == orig_submitted_at
         assert after["due_date"] == orig_due_date
-        assert after["escalation_level"] == 4
+        assert after["escalation_level"] == 3
 
-        # Second dispute starts Cycle 2 without deleting Cycle 1 history.
+        # Second dispute while at top Level 3 NEVER lowers level or deletes history.
         db.officer_update_status("GRV-E07-1", "Pending Citizen Confirmation", "Retried.", officer_id="lead")
         db.dispute_grievance("GRV-E07-1", reason="Broke again")
         tl_all = get_escalation_timeline(db.conn, "GRV-E07-1")
-        assert len(tl_all) == 5
-        assert tl_all[-1]["escalation_cycle"] == 2
-        assert tl_all[-1]["level"] == 1
+        assert len(tl_all) == 3
+        assert tl_all[-1]["level"] == 3
+        assert db.get_grievance("GRV-E07-1")["escalation_level"] == 3
         assert db.get_grievance("GRV-E07-1")["submitted_at"] == orig_submitted_at
         assert db.get_grievance("GRV-E07-1")["due_date"] == orig_due_date
     finally:
@@ -198,6 +194,9 @@ def test_e07_missed_deadline_escalates_classified_and_skips_held_tickets(tmp_pat
         added = run_escalation_check(db.conn, clock=clock)
         ids = [e["grievance_id"] for e in added]
         assert "GRV-OVERDUE" in ids
+        overdue_ev = [e for e in added if e["grievance_id"] == "GRV-OVERDUE"][0]
+        assert overdue_ev["level"] == 1
+        assert overdue_ev["role_label"] == "supervisor"
         # N-6: held / unclassified tickets must NEVER be treated as overdue.
         assert "GRV-HELD" not in ids
         assert get_escalation_timeline(db.conn, "GRV-HELD") == []

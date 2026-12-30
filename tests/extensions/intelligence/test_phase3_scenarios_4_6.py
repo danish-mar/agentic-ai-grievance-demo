@@ -269,7 +269,7 @@ def test_scenario_5_activate_v4_dispute_and_advance_clock_uses_v4_hours_once(tmp
         db.dispute_grievance("GRV-P3-S5", reason="Still broken")
         tl1 = get_escalation_timeline(db.conn, "GRV-P3-S5")
         assert len(tl1) == 1
-        assert tl1[0]["level"] == 1 and tl1[0]["role_label"] == "duty officer"
+        assert tl1[0]["level"] == 1 and tl1[0]["role_label"] == "supervisor"
         assert tl1[0]["policy_version"] == "V4"
 
         # Before 12h: no escalation step for GRV-P3-S5.
@@ -280,28 +280,29 @@ def test_scenario_5_activate_v4_dispute_and_advance_clock_uses_v4_hours_once(tmp
             if e["grievance_id"] == "GRV-P3-S5"
         ] == []
 
-        # At 12h (V4 h1): Level 2 supervisor; repeat check adds 0.
+        # At 12h (V4 h1): Level 2 senior officer; repeat check adds 0.
         db.clock.advance(hours=1)
         step2 = [
             e
             for e in run_escalation_check(db.conn, clock=db.clock, resolve_policy=svc.resolve_policy)
             if e["grievance_id"] == "GRV-P3-S5"
         ]
-        assert len(step2) == 1 and step2[0]["level"] == 2 and step2[0]["role_label"] == "supervisor"
+        assert len(step2) == 1 and step2[0]["level"] == 2 and step2[0]["role_label"] == "senior officer"
         assert [
             e
             for e in run_escalation_check(db.conn, clock=db.clock, resolve_policy=svc.resolve_policy)
             if e["grievance_id"] == "GRV-P3-S5"
         ] == []
 
-        # At +6h (V4 h2): Level 3 senior officer; repeat check adds 0.
+        # At +6h (V4 h2): Level 3 human intervention needed (terminal); repeat check adds 0.
         db.clock.advance(hours=6)
         step3 = [
             e
             for e in run_escalation_check(db.conn, clock=db.clock, resolve_policy=svc.resolve_policy)
             if e["grievance_id"] == "GRV-P3-S5"
         ]
-        assert len(step3) == 1 and step3[0]["level"] == 3 and step3[0]["role_label"] == "senior officer"
+        assert len(step3) == 1 and step3[0]["level"] == 3 and step3[0]["role_label"] == "human intervention needed"
+        assert step3[0]["level_due_at"] is None
         assert [
             e
             for e in run_escalation_check(db.conn, clock=db.clock, resolve_policy=svc.resolve_policy)
