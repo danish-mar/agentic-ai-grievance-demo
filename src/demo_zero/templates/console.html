@@ -127,6 +127,21 @@
         <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 20h16M7 16v-6m5 6V6m5 10v-4"/></svg>
         <span>Benchmarks</span>
       </button>
+      <div class="pt-3 mt-2 border-t border-white/10">
+        <div class="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">Extensions</div>
+        <button class="nav-btn" data-view="intelligence" onclick="switchView('intelligence')">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3l1.9 4.6L19 9.5l-4 3.4 1.2 5.1L12 15.3 7.8 18 9 12.9l-4-3.4 5.1-1.9L12 3z"/></svg>
+          <span>Intelligence</span>
+        </button>
+        <button class="nav-btn" data-view="governance" onclick="switchView('governance')">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 4.4-3 8.1-7 9-4-.9-7-4.6-7-9V7l7-4z"/></svg>
+          <span>Governance</span>
+        </button>
+        <button class="nav-btn" data-view="operations" onclick="switchView('operations')">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h10"/></svg>
+          <span>Operations</span>
+        </button>
+      </div>
     </nav>
 
     <!-- Separate Officer Access & Citizen Link -->
@@ -482,6 +497,31 @@
         </div>
       </section>
 
+      <!-- EXTENSION MODULE VIEWS (Empty Slots — loaded from /api/<module>/panel) -->
+      <section id="view-intelligence" class="hidden space-y-4">
+        <div>
+          <h1 class="text-[22px] font-semibold tracking-[-0.02em] text-slate-900">Intelligence</h1>
+          <p class="text-[13px] text-slate-500">Extension slot for prompt-injection checks (E02) and recurring hotspots (E06).</p>
+        </div>
+        <div id="ext-slot-intelligence" data-ext-slot="module-intelligence" class="ops-card p-5 text-[13px] text-slate-500">No intelligence extensions enabled.</div>
+      </section>
+
+      <section id="view-governance" class="hidden space-y-4">
+        <div>
+          <h1 class="text-[22px] font-semibold tracking-[-0.02em] text-slate-900">Governance</h1>
+          <p class="text-[13px] text-slate-500">Extension slot for live policy updates (E01) and SLA escalations (E07).</p>
+        </div>
+        <div id="ext-slot-governance" data-ext-slot="module-governance" class="ops-card p-5 text-[13px] text-slate-500">No governance extensions enabled.</div>
+      </section>
+
+      <section id="view-operations" class="hidden space-y-4">
+        <div>
+          <h1 class="text-[22px] font-semibold tracking-[-0.02em] text-slate-900">Operations</h1>
+          <p class="text-[13px] text-slate-500">Extension slot for department tasks (E03), evidence (E04), and offline drafts (E05).</p>
+        </div>
+        <div id="ext-slot-operations" data-ext-slot="module-operations" class="ops-card p-5 text-[13px] text-slate-500">No operations extensions enabled.</div>
+      </section>
+
     </main>
 
     <!-- Persistent Footer System Health Bar -->
@@ -533,6 +573,7 @@
         <button onclick="closeDrawer()" class="text-slate-400 hover:text-slate-700 text-xl leading-none px-1">×</button>
       </div>
       <div id="drBody" class="flex-1 overflow-y-auto p-5 space-y-4 text-[13px]"></div>
+      <div id="ext-officer-ticket-slot" data-ext-slot="officer-ticket" class="hidden border-t border-slate-200 px-5 py-3 space-y-3 bg-white"></div>
       <div id="drActions" class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2"></div>
     </div>
   </div>
@@ -553,6 +594,9 @@
       departments: 'Departments',
       audit: 'Audit Trail',
       benchmarks: 'Benchmarks',
+      intelligence: 'Intelligence',
+      governance: 'Governance',
+      operations: 'Operations',
     };
 
     function esc(v) {
@@ -1200,6 +1244,34 @@
       else if (activeView === 'workorders') loadWorkOrdersView();
       else if (activeView === 'departments') renderDepartmentsTable();
       else if (activeView === 'audit') loadAuditView();
+      else if (['intelligence', 'governance', 'operations'].includes(activeView)) loadExtensionPanel(activeView);
+    }
+
+    async function loadExtensionPanel(mod) {
+      const slot = document.getElementById(`ext-slot-${mod}`);
+      if (!slot) return;
+      if (!getOfficerToken()) {
+        slot.textContent = 'Unlock with officer token to inspect extension status.';
+        return;
+      }
+      try {
+        const res = await fetch(`/api/${mod}/panel`, { headers: officerHeaders() });
+        if (!res.ok) { slot.textContent = `Unable to load ${mod} panel (HTTP ${res.status}).`; return; }
+        const data = await res.json();
+        if (data.active && data.html) {
+          slot.innerHTML = data.html;
+          if (data.script_url && !document.querySelector(`script[src="${data.script_url}"]`)) {
+            const s = document.createElement('script');
+            s.src = data.script_url;
+            document.body.appendChild(s);
+          }
+        } else {
+          const flags = Object.entries(data.flags || {}).map(([k, v]) => `${k}:${v ? 'ON' : 'OFF'}`).join(' · ');
+          slot.textContent = `No ${mod} extensions enabled (${flags || 'none'}).`;
+        }
+      } catch (_err) {
+        slot.textContent = `Failed to reach /api/${mod}/panel.`;
+      }
     }
 
     setGreeting();
