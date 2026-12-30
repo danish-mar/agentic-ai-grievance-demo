@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -90,17 +91,31 @@ def run_reminder_check(
 
     rows = conn.execute(
         """
-        SELECT grievance_id, priority, sensitive, identity_hiding,
-               resolved_at, submitted_at, submission_date
+        SELECT grievance_id, status, priority, sensitive, identity_hiding,
+               resolved_at, submitted_at, submission_date, missing_fields_json
         FROM grievances
-        WHERE status = 'Pending Citizen Confirmation'
+        WHERE status NOT IN ('Resolved', 'Closed')
         """
     ).fetchall()
 
     for r in rows:
         gid = str(r[0])
-        priority = str(r[1] or "MEDIUM").upper()
-        is_sensitive = bool(r[2]) or bool(r[3])
+        status = str(r[1] or "")
+        raw_missing = r[8]
+        missing_fields: list[Any] = []
+        if raw_missing:
+            try:
+                parsed = json.loads(str(raw_missing))
+                if isinstance(parsed, list):
+                    missing_fields = parsed
+            except (ValueError, TypeError):
+                missing_fields = []
+        needs_info = bool(missing_fields)
+        if not needs_info and status != "Pending Citizen Confirmation":
+            continue
+
+        priority = str(r[2] or "MEDIUM").upper()
+        is_sensitive = bool(r[3]) or bool(r[4])
         needs_human = 1 if (is_sensitive or priority in {"HIGH", "CRITICAL"}) else 0
 
         last_row = conn.execute(
@@ -117,14 +132,21 @@ def run_reminder_check(
         ref_dt = (
             _parse_utc(last_row[1])
             if (last_row and last_row[1])
-            else (_parse_utc(r[4]) or _parse_utc(r[5]) or _parse_utc(r[6]))
+            else (_parse_utc(r[5]) or _parse_utc(r[6]) or _parse_utc(r[7]))
         )
         if ref_dt is None or (now - ref_dt) < wait_delta:
             continue
 
         next_num = count + 1
         reminder_id = f"REM-{uuid.uuid4().hex[:12].upper()}"
-        if needs_human:
+        if needs_info:
+            # Never include complaint text, phone numbers, or other PII.
+            msg = (
+                f"[SIMULATED] Reminder #{next_num} for ticket {gid}: missing information "
+                "is required to process your complaint. Please provide the requested details. "
+                "Your ticket remains open."
+            )
+        elif needs_human:
             msg = (
                 f"[SIMULATED] Reminder #{next_num} for ticket {gid}: awaiting your reply. "
                 "Your ticket remains open and has been flagged for human follow-up."

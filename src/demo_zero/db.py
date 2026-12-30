@@ -2974,32 +2974,68 @@ class GrievanceDB:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def list_overdue_tickets(self, *, limit: int = 60) -> list[dict[str, Any]]:
+    def list_overdue_tickets(self, *, limit: int = 60, triage_limit_hours: int = 24) -> list[dict[str, Any]]:
         ref_date = self._snapshot_ref_date()
+        ref_dt = datetime.fromisoformat(f"{ref_date}T23:59:59+00:00")
+        now_dt = self.clock.now() if getattr(self, "clock", None) is not None else datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_dt.astimezone(timezone.utc)
+        limit_hours = max(1, int(triage_limit_hours))
+
         rows = self.conn.execute(
             """
             SELECT g.grievance_id, g.category_id, c.subcategory, g.department_id, d.department_name,
-                   g.priority, g.status, g.review_queue, g.sla_days, g.sla_risk_tier, g.submission_date,
-                   g.broad_location_locality, g.broad_location_taluka, g.masked_text, g.identity_hiding, g.data_origin,
-                   ((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) AS age_days
+                   g.priority, g.status, g.review_queue, g.sla_days, g.sla_risk_tier,
+                   g.submission_date, g.submitted_at,
+                   g.broad_location_locality, g.broad_location_taluka, g.masked_text,
+                   g.identity_hiding, g.data_origin
             FROM grievances g
-            JOIN categories c ON g.category_id = c.category_id
-            JOIN departments d ON g.department_id = d.department_id
+            LEFT JOIN categories c ON g.category_id = c.category_id
+            LEFT JOIN departments d ON g.department_id = d.department_id
             WHERE g.status NOT IN ('Resolved', 'Closed')
-              AND g.sla_days IS NOT NULL
-              AND g.submission_date IS NOT NULL
-              AND ((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) > g.sla_days
-            ORDER BY (((CASE WHEN g.data_origin = 'SYNTHETIC_DEMO' THEN julianday(?) ELSE julianday('now') END) - julianday(g.submission_date)) - g.sla_days) DESC,
-                     CASE g.priority WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END
-            LIMIT ?
-            """,
-            (ref_date, ref_date, ref_date, max(1, min(limit, 200))),
+            """
         ).fetchall()
-        out = []
+
+        prio_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2}
+        out: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)
-            age_days = round(float(d["age_days"]), 1)
-            d["age_days"] = age_days
-            d["days_overdue"] = round(max(0.0, age_days - float(d["sla_days"])), 1)
+            is_held = d["category_id"] is None or d["department_id"] is None or d["sla_days"] is None
+            sub_raw = d.get("submitted_at") or d.get("submission_date")
+            if not sub_raw:
+                continue
+            sub_text = str(sub_raw).strip()
+            if len(sub_text) == 10 and sub_text[4] == "-" and sub_text[7] == "-":
+                sub_dt = datetime.fromisoformat(f"{sub_text}T00:00:00+00:00")
+            else:
+                sub_dt = datetime.fromisoformat(sub_text.replace("Z", "+00:00"))
+                if sub_dt.tzinfo is None:
+                    sub_dt = sub_dt.replace(tzinfo=timezone.utc)
+                else:
+                    sub_dt = sub_dt.astimezone(timezone.utc)
+
+            anchor_now = ref_dt if d.get("data_origin") == "SYNTHETIC_DEMO" else now_dt
+            age_hours = (anchor_now - sub_dt).total_seconds() / 3600.0
+            age_days = age_hours / 24.0
+
+            if is_held:
+                if age_hours < float(limit_hours):
+                    continue
+                d["age_days"] = round(age_days, 1)
+                d["days_overdue"] = round(max(0.0, (age_hours - float(limit_hours)) / 24.0), 1)
+                d["overdue_reason"] = "TRIAGE_LIMIT_EXCEEDED"
+            else:
+                sla_days = float(d["sla_days"])
+                if age_days <= sla_days:
+                    continue
+                d["age_days"] = round(age_days, 1)
+                d["days_overdue"] = round(max(0.0, age_days - sla_days), 1)
+                d["overdue_reason"] = "SLA_EXCEEDED"
             out.append(d)
-        return out
+
+        out.sort(
+            key=lambda x: (-float(x["days_overdue"]), prio_rank.get(str(x.get("priority") or "").upper(), 3))
+        )
+        return out[: max(1, min(limit, 200))]
