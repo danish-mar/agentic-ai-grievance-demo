@@ -27,5 +27,5 @@ These rules apply to all agents and contributors working in this repository (`ag
 ## 5. Runtime, Testing & Scope Conventions
 - On Windows, start `laya-serve` (`127.0.0.1:8000`) **before** starting Flask (`127.0.0.1:5050`) so Flask attaches to `laya-serve` instead of spawning a duplicate GPU copy.
 - Use `.venv\Scripts\python.exe -m pytest -v` (or `uv run --no-sync ...`) when background servers are running to avoid locking `demo-zero.exe`.
-- Every change to `policy.py`, `db.py`, `observability.py`, or `web.py` auth must include corresponding assertions in `tests/test_pipeline.py`.
+- Every change to `policy.py`, `db.py`, `observability.py`, or `web.py` auth must include corresponding assertions in `tests/test_pipeline.py` or `tests/extensions/`.
 - Keep optional extensions (`WS /api/call/live`, Sarvam `saaras:v4`, FastAPI/Next.js, LangGraph checkpoints) cleanly decoupled from the core spine.
