@@ -100,8 +100,9 @@ def process_confirmed_grievance(
     # Screen untrusted citizen text via extension hook before any AI call; keep blocked instructions out.
     raw_check = ext.check_text(raw_text, source="CITIZEN_INPUT")
     norm_check = ext.check_text(normalized_english, source="CITIZEN_INPUT")
-    # Dedupe so one submission containing the attack in both raw_text and normalized_english saves exactly one event.
-    flagged_checks = [r for r in (raw_check, norm_check) if r.flagged]
+    summary_check = ext.check_text(ai_summary, source="CITIZEN_INPUT") if ai_summary else norm_check
+    # Dedupe so one submission containing the attack across fields saves exactly one event.
+    flagged_checks = [r for r in (raw_check, norm_check, summary_check) if r.flagged]
     if len(flagged_checks) > 1:
         from dataclasses import replace as _dc_replace
 
@@ -114,10 +115,18 @@ def process_confirmed_grievance(
         save_extra["security_results"] = flagged_checks
     screened_raw = raw_check.sanitized_text if raw_check.sanitized_text is not None else raw_text
     screened_norm = norm_check.sanitized_text if norm_check.sanitized_text is not None else normalized_english
-    input_risk_codes = tuple(sorted(set(raw_check.risk_codes) | set(norm_check.risk_codes)))
-    input_text_flagged = bool(raw_check.flagged or norm_check.flagged)
+    screened_summary = (
+        summary_check.sanitized_text if summary_check.sanitized_text is not None else ai_summary
+    )
+    input_risk_codes = tuple(
+        sorted(set(raw_check.risk_codes) | set(norm_check.risk_codes) | set(summary_check.risk_codes))
+    )
+    input_text_flagged = bool(raw_check.flagged or norm_check.flagged or summary_check.flagged)
     safe_raw = scrub_pii(screened_raw)
     safe_norm = scrub_pii(screened_norm)
+    safe_summary = scrub_pii(screened_summary)
+    if summary_check.flagged and not safe_summary.strip():
+        safe_summary = safe_norm or "Input withheld pending officer review."
     has_local_pii = (safe_raw != screened_raw) or (safe_norm != screened_norm)
 
     # Avoid sending raw PII to hosted cloud System-One endpoints while preserving tone locally.
@@ -341,7 +350,7 @@ def process_confirmed_grievance(
             saved = db.save_ticket_bundle(
                 grievance_id=grievance_id,
                 raw_text=raw_text,
-                normalized_text=normalized_english,
+                normalized_text=screened_norm,
                 masked_text=masked,
                 language=language,
                 intake_channel=intake_channel,
@@ -355,7 +364,7 @@ def process_confirmed_grievance(
                 affected_scope=None,
                 sentiment=None,
                 confidence=None,
-                ai_summary=f"[AI-Assisted Estimate] {ai_summary}",
+                ai_summary=f"[AI-Assisted Estimate] {safe_summary}",
                 policy_reasons=reasons,
                 precedent_ids=[p["grievance_id"] for p in sensitive_precedents],
                 duplicate_match=None,
@@ -555,7 +564,7 @@ def process_confirmed_grievance(
                 affected_scope=None,
                 sentiment=None,
                 confidence=None,
-                ai_summary=f"[AI-Assisted Estimate] {ai_summary}",
+                ai_summary=f"[AI-Assisted Estimate] {safe_summary}",
                 policy_reasons=reasons,
                 precedent_ids=[p["grievance_id"] for p in sensitive_precedents],
                 duplicate_match=None,
@@ -657,7 +666,7 @@ def process_confirmed_grievance(
             affected_scope=active_dec.affected_scope,
             sentiment=active_dec.sentiment,
             confidence=active_dec.confidence,
-            ai_summary=f"[AI-Assisted Estimate] {ai_summary}",
+            ai_summary=f"[AI-Assisted Estimate] {safe_summary}",
             policy_reasons=reasons,
             precedent_ids=[p["grievance_id"] for p in precedents],
             duplicate_match=dup_match,
@@ -775,7 +784,7 @@ def process_confirmed_grievance(
             input_tokens=final_dec.input_tokens if final_dec is not None else 0,
             output_tokens=0,
             intake_channel=intake_channel,
-            intake_output_summary=ai_summary,
+            intake_output_summary=safe_summary,
             post_ms=post_ms,
             db_ms=db_ms,
             pii_detected=bool((final_dec.contains_pii if final_dec is not None else False) or has_local_pii),

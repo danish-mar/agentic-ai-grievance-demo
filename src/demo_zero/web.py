@@ -388,7 +388,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 else None
             ),
             "masked_text": out["masked_text"],
-            "ai_summary": f"[AI-Assisted Estimate] {ai_summary}",
+            "ai_summary": (g_row["ai_summary"] if g_row and g_row.get("ai_summary") else f"[AI-Assisted Estimate] {ai_summary}"),
             "audit_logs": audit_logs,
             "langfuse_trace_url": out["langfuse_trace_url"],
             "resolution_text": out["resolution_text"],
