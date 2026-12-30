@@ -2974,8 +2974,60 @@ class GrievanceDB:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def list_overdue_tickets(self, *, limit: int = 60) -> list[dict[str, Any]]:
+    def list_overdue_tickets(
+        self,
+        *,
+        limit: int = 60,
+        triage_limit_hours: int = 24,
+        include_held: bool = False,
+    ) -> list[dict[str, Any]]:
         ref_date = self._snapshot_ref_date()
+        max_rows = max(1, min(limit, 200))
+        held_out: list[dict[str, Any]] = []
+        if include_held:
+            now_dt = self.clock.now() if getattr(self, "clock", None) is not None else datetime.now(timezone.utc)
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.replace(tzinfo=timezone.utc)
+            else:
+                now_dt = now_dt.astimezone(timezone.utc)
+            limit_hours = max(1, int(triage_limit_hours))
+            held_rows = self.conn.execute(
+                """
+                SELECT g.grievance_id, g.category_id, c.subcategory, g.department_id, d.department_name,
+                       g.priority, g.status, g.review_queue, g.sla_days, g.sla_risk_tier,
+                       g.submission_date, g.submitted_at,
+                       g.broad_location_locality, g.broad_location_taluka, g.masked_text,
+                       g.identity_hiding, g.data_origin
+                FROM grievances g
+                LEFT JOIN categories c ON g.category_id = c.category_id
+                LEFT JOIN departments d ON g.department_id = d.department_id
+                WHERE g.status NOT IN ('Resolved', 'Closed')
+                  AND (g.category_id IS NULL OR g.department_id IS NULL OR g.sla_days IS NULL)
+                """
+            ).fetchall()
+            for r in held_rows:
+                d = dict(r)
+                sub_raw = d.get("submitted_at") or d.get("submission_date")
+                if not sub_raw:
+                    continue
+                sub_text = str(sub_raw).strip()
+                if len(sub_text) == 10 and sub_text[4] == "-" and sub_text[7] == "-":
+                    sub_dt = datetime.fromisoformat(f"{sub_text}T00:00:00+00:00")
+                else:
+                    sub_dt = datetime.fromisoformat(sub_text.replace("Z", "+00:00"))
+                    if sub_dt.tzinfo is None:
+                        sub_dt = sub_dt.replace(tzinfo=timezone.utc)
+                    else:
+                        sub_dt = sub_dt.astimezone(timezone.utc)
+                age_hours = (now_dt - sub_dt).total_seconds() / 3600.0
+                if age_hours < float(limit_hours):
+                    continue
+                d["age_days"] = round(age_hours / 24.0, 1)
+                d["days_overdue"] = round(max(0.0, (age_hours - float(limit_hours)) / 24.0), 1)
+                d["overdue_reason"] = "TRIAGE_LIMIT_EXCEEDED"
+                held_out.append(d)
+            held_out.sort(key=lambda x: -float(x["days_overdue"]))
+
         rows = self.conn.execute(
             """
             SELECT g.grievance_id, g.category_id, c.subcategory, g.department_id, d.department_name,
@@ -2993,13 +3045,13 @@ class GrievanceDB:
                      CASE g.priority WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END
             LIMIT ?
             """,
-            (ref_date, ref_date, ref_date, max(1, min(limit, 200))),
+            (ref_date, ref_date, ref_date, max_rows),
         ).fetchall()
-        out = []
+        out = list(held_out)
         for r in rows:
             d = dict(r)
             age_days = round(float(d["age_days"]), 1)
             d["age_days"] = age_days
             d["days_overdue"] = round(max(0.0, age_days - float(d["sla_days"])), 1)
             out.append(d)
-        return out
+        return out[:max_rows]

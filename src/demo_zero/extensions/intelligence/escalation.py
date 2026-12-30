@@ -235,17 +235,22 @@ def start_dispute_escalation(
     )
 
 
+DEFAULT_TRIAGE_LIMIT_HOURS = 24
+
+
 def run_escalation_check(
     conn: Any,
     *,
     clock: Clock | None = None,
     resolve_policy: ResolvePolicyHook | None = None,
     enabled: bool = True,
+    triage_limit_hours: int = DEFAULT_TRIAGE_LIMIT_HOURS,
 ) -> list[dict[str, Any]]:
     """Evaluate active tickets idempotently and advance due escalation steps.
 
     - Skips Resolved / Closed tickets.
-    - Skips held / unclassified tickets (N-6: category_id IS NULL or department_id IS NULL).
+    - Escalates held / unclassified tickets (category_id IS NULL or department_id IS NULL)
+      only after ``triage_limit_hours`` from ``submitted_at``, without assigning any dept/WO.
     - Repeating at the same clock instant creates zero duplicate rows.
     - Never commits or rolls back; caller owns the transaction.
     """
@@ -253,31 +258,45 @@ def run_escalation_check(
         return []
     now = _utc_now(clock)
     resolver = resolve_policy or noop_resolve_policy
+    triage_delta = timedelta(hours=max(1, int(triage_limit_hours)))
     created: list[dict[str, Any]] = []
 
     rows = conn.execute(
         """
         SELECT grievance_id, category_id, department_id, broad_location_taluka,
-               status, due_date, escalation_level, level_due_at
+               status, due_date, escalation_level, level_due_at, submitted_at, submission_date
         FROM grievances
         WHERE status NOT IN ('Resolved', 'Closed')
-          AND category_id IS NOT NULL
-          AND department_id IS NOT NULL
         """
     ).fetchall()
 
     for r in rows:
         gid = str(r[0])
-        cat_id = str(r[1])
+        is_held = r[1] is None or r[2] is None
+        cat_id = str(r[1]) if r[1] is not None else ""
         taluka = str(r[3] or "")
         due_dt = _parse_utc(r[5])
         esc_level = int(r[6] or 0)
         level_due_dt = _parse_utc(r[7])
-        policy = resolver(cat_id, taluka)
+        submitted_dt = _parse_utc(r[8]) or _parse_utc(r[9])
+        policy = resolver(cat_id, taluka) if not is_held else noop_resolve_policy("", taluka)
 
         if esc_level == 0:
-            # Start overdue escalation only when the original SLA deadline has genuinely passed.
-            if due_dt is not None and due_dt < now:
+            if is_held:
+                if submitted_dt is not None and (now - submitted_dt) >= triage_delta:
+                    cycle = _max_cycle(conn, gid) + 1
+                    ev = _insert_escalation_event(
+                        conn,
+                        grievance_id=gid,
+                        escalation_cycle=cycle,
+                        level=1,
+                        trigger_reason="TRIAGE_TIMEOUT",
+                        policy=policy,
+                        now=now,
+                    )
+                    if ev is not None:
+                        created.append(ev)
+            elif due_dt is not None and due_dt < now:
                 cycle = _max_cycle(conn, gid) + 1
                 ev = _insert_escalation_event(
                     conn,

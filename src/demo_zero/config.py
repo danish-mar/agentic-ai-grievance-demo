@@ -141,6 +141,7 @@ class Settings:
     enable_ext_07_escalation_ladder: bool = False
     evidence_dir: Path = DEFAULT_EVIDENCE_DIR
     senior_officers: tuple[str, ...] = ()
+    triage_limit_hours: int = 24
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -217,6 +218,7 @@ class Settings:
             enable_ext_07_escalation_ladder=_parse_bool_env("ENABLE_EXT_07_ESCALATION_LADDER", False),
             evidence_dir=Path(os.getenv("EVIDENCE_DIR", str(DEFAULT_EVIDENCE_DIR))),
             senior_officers=parse_senior_officers(os.getenv("SENIOR_OFFICERS", "")),
+            triage_limit_hours=_parse_positive_int_env("TRIAGE_LIMIT_HOURS", 24),
         )
 
     def extension_flags(self) -> dict[str, bool]:
