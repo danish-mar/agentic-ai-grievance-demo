@@ -10,6 +10,7 @@ from ..config import Settings
 from ..db import GrievanceDB
 from .contracts import ExtensionRegistry
 from .operations.e03 import TaskService, TaskValidationError
+from .operations.e04 import EvidenceService, EvidenceValidationError
 
 
 @dataclass
@@ -202,6 +203,99 @@ def _register_e03_routes(bp: Blueprint) -> None:
         return jsonify(out)
 
 
+def _register_e04_routes(bp: Blueprint) -> None:
+    def _service_or_503() -> tuple[EvidenceService | None, Any]:
+        ctx = get_extension_context()
+        if not ctx.flags.get("E04", False):
+            return None, (jsonify({"error": "E04 field verification extension is disabled."}), 404)
+        svc = current_app.extensions.get("axiom_e04_service")
+        if svc is None:
+            return None, (jsonify({"error": "E04 evidence service is not initialized."}), 503)
+        return svc, None
+
+    @bp.get("/grievances/<grievance_id>/evidence")
+    def list_grievance_evidence(grievance_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _service_or_503()
+        if err:
+            return err
+        assert svc is not None
+        with ctx.lock:
+            items = svc.list_submissions(grievance_id)
+        return jsonify({"grievance_id": grievance_id, "items": items})
+
+    @bp.post("/grievances/<grievance_id>/evidence")
+    def submit_grievance_evidence(grievance_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _service_or_503()
+        if err:
+            return err
+        assert svc is not None
+        officer_id = ctx.authenticated_officer() or "duty_officer"
+        if request.content_type and "multipart/form-data" in request.content_type:
+            mode = (request.form.get("evidence_mode") or "").strip() or None
+            work_note = request.form.get("work_note") or ""
+            b_file = request.files.get("before_photo")
+            a_file = request.files.get("after_photo")
+            b_bytes = b_file.read() if b_file else None
+            a_bytes = a_file.read() if a_file else None
+            b_name = b_file.filename if b_file and b_file.filename else "before.jpg"
+            a_name = a_file.filename if a_file and a_file.filename else "after.jpg"
+        else:
+            body = request.get_json(silent=True) or {}
+            mode = (str(body.get("evidence_mode") or "")).strip() or None
+            work_note = str(body.get("work_note") or "")
+            b_bytes = None
+            a_bytes = None
+            b_name = "before.jpg"
+            a_name = "after.jpg"
+        try:
+            with ctx.lock:
+                sub = svc.submit_evidence(
+                    grievance_id,
+                    officer_id=officer_id,
+                    evidence_mode=mode,
+                    work_note=work_note,
+                    before_bytes=b_bytes,
+                    before_filename=b_name,
+                    after_bytes=a_bytes,
+                    after_filename=a_name,
+                )
+        except EvidenceValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(sub), 201
+
+    @bp.post("/evidence/<submission_id>/review")
+    def review_e04_evidence(submission_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _service_or_503()
+        if err:
+            return err
+        assert svc is not None
+        body = request.get_json(silent=True) or {}
+        officer_id = ctx.authenticated_officer() or "duty_officer"
+        try:
+            with ctx.lock:
+                sub = svc.review_submission(
+                    submission_id,
+                    str(body.get("decision") or ""),
+                    officer_id=officer_id,
+                    note=str(body.get("note") or ""),
+                )
+        except EvidenceValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(sub)
+
+
 def register_extension_blueprints(app: Flask, ctx: ExtensionAppContext) -> dict[str, Blueprint]:
     """Attach shared context and register the three module Flask Blueprints."""
     app.extensions["axiom_ext_ctx"] = ctx
@@ -211,6 +305,7 @@ def register_extension_blueprints(app: Flask, ctx: ExtensionAppContext) -> dict[
         "operations": _build_module_blueprint("operations", ("E03", "E04", "E05")),
     }
     _register_e03_routes(blueprints["operations"])
+    _register_e04_routes(blueprints["operations"])
     for bp in blueprints.values():
         app.register_blueprint(bp)
     return blueprints

@@ -866,6 +866,11 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
 
         app.extensions["axiom_e03_service"] = register_e03(db.registry, db)
 
+    if settings.enable_ext_04_field_verification:
+        from .extensions.operations.e04 import register_e04
+
+        app.extensions["axiom_e04_service"] = register_e04(db.registry, db)
+
     ext_ctx = ExtensionAppContext(
         db=db,
         lock=lock,
