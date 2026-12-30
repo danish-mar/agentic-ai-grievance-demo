@@ -1167,6 +1167,13 @@
         <div class="flex flex-wrap items-center justify-end gap-1.5 w-full">${actionBtns}</div>
       `;
       document.getElementById('ticketDrawer').classList.remove('hidden');
+      if (window.AxiomExt) {
+        window.AxiomExt.renderSlot('officer-ticket', {
+          ticketId: t.grievance_id,
+          headers: () => officerHeaders(),
+          refresh: () => openTicketDrawer(t.grievance_id),
+        });
+      }
     }
 
     function closeDrawer() { document.getElementById('ticketDrawer').classList.add('hidden'); }
@@ -1254,6 +1261,15 @@
         slot.textContent = 'Unlock with officer token to inspect extension status.';
         return;
       }
+      if (window.AxiomExt) {
+        const slotName = `module-${mod}`;
+        window.AxiomExt.renderSlot(slotName, {
+          ticketId: null,
+          headers: () => officerHeaders(),
+          refresh: () => loadExtensionPanel(mod),
+        });
+        if (slot.children.length > 0) return;
+      }
       try {
         const res = await fetch(`/api/${mod}/panel`, { headers: officerHeaders() });
         if (!res.ok) { slot.textContent = `Unable to load ${mod} panel (HTTP ${res.status}).`; return; }
@@ -1278,5 +1294,9 @@
     updateAuthBadge();
     loadSummary().then(() => loadOverviewQueue());
   </script>
+  <script src="/static/extensions/loader.js"></script>
+  <script src="/static/extensions/intelligence.js"></script>
+  <script src="/static/extensions/governance.js"></script>
+  <script src="/static/extensions/operations.js"></script>
 </body>
 </html>

@@ -754,6 +754,14 @@
       const sec = document.getElementById('resultSection');
       sec.classList.remove('hidden');
       sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (window.AxiomExt) {
+        window.AxiomExt.renderSlot('citizen-ticket', {
+          ticketId: out.grievance_id,
+          ticketToken: currentTicketToken,
+          headers: () => (currentTicketToken ? { 'X-Ticket-Token': currentTicketToken } : {}),
+          refresh: () => trackTicket(),
+        });
+      }
     }
 
     function renderAuditTrail(logs) {
@@ -858,10 +866,22 @@
       const cb = document.getElementById('trackConfirmBtn');
       if (cb) cb.addEventListener('click', () => confirmResolution(cb.dataset.id, cb.dataset.tok));
       const dbBtn = document.getElementById('trackDisputeBtn');
+      if (window.AxiomExt) {
+        window.AxiomExt.renderSlot('citizen-ticket', {
+          ticketId: data.grievance_id,
+          ticketToken: tok,
+          headers: () => headers,
+          refresh: () => trackTicket(),
+        });
+      }
       if (dbBtn) dbBtn.addEventListener('click', () => disputeResolution(dbBtn.dataset.id, dbBtn.dataset.tok));
     }
 
     initMeta();
   </script>
+  <script src="/static/extensions/loader.js"></script>
+  <script src="/static/extensions/intelligence.js"></script>
+  <script src="/static/extensions/governance.js"></script>
+  <script src="/static/extensions/operations.js"></script>
 </body>
 </html>
