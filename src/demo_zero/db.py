@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from .embeddings import EmbeddingProvider, cosine_similarity, pack_vector, unpack_vector
+from .extensions.clock import DBClock
+from .extensions.contracts import ExtensionRegistry
+from .extensions.migrations import run_extension_migrations
 
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -401,6 +404,7 @@ class GrievanceDB:
         *,
         database_url: str = "",
         vector_store: Any | None = None,
+        registry: ExtensionRegistry | None = None,
         _pg_conn: Any | None = None,
     ) -> None:
         self.db_path = db_path
@@ -418,7 +422,21 @@ class GrievanceDB:
             self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA foreign_keys = ON;")
+        self.clock = DBClock(self.conn)
+        self.registry: ExtensionRegistry = (
+            registry if registry is not None else ExtensionRegistry(clock=self.clock)
+        )
+        if isinstance(self.registry.clock, DBClock):
+            self.registry.clock.bind(self.conn)
+            self.clock = self.registry.clock
         self._init_schema()
+
+    def _now(self) -> datetime:
+        """Return current UTC time from the shared extension clock (DB-persisted demo offset)."""
+        now = self.registry.clock.now()
+        if now.tzinfo is None:
+            return now.replace(tzinfo=timezone.utc)
+        return now.astimezone(timezone.utc)
 
     def close(self) -> None:
         self.conn.close()
@@ -522,7 +540,12 @@ class GrievanceDB:
                     resolution_date TEXT,
                     submitted_at TEXT,
                     resolved_at TEXT,
-                    data_origin TEXT NOT NULL DEFAULT 'LIVE_DEMO'
+                    data_origin TEXT NOT NULL DEFAULT 'LIVE_DEMO',
+                    policy_version TEXT,
+                    answers_json TEXT,
+                    missing_fields_json TEXT,
+                    escalation_level INTEGER NOT NULL DEFAULT 0,
+                    level_due_at TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS work_orders (
@@ -614,6 +637,7 @@ class GrievanceDB:
                   AND resolution_date IS NOT NULL AND BTRIM(resolution_date) != '';
                 """
             )
+            run_extension_migrations(self.conn, is_postgres=True, commit=False)
             self.conn.commit()
             return
 
@@ -699,6 +723,11 @@ class GrievanceDB:
                 submitted_at TEXT,
                 resolved_at TEXT,
                 data_origin TEXT NOT NULL DEFAULT 'LIVE_DEMO',
+                policy_version TEXT,
+                answers_json TEXT,
+                missing_fields_json TEXT,
+                escalation_level INTEGER NOT NULL DEFAULT 0,
+                level_due_at TEXT,
                 FOREIGN KEY (category_id) REFERENCES categories(category_id),
                 FOREIGN KEY (department_id) REFERENCES departments(department_id)
             );
@@ -764,6 +793,7 @@ class GrievanceDB:
         self._migrate_embeddings_pk_sqlite()
         self._migrate_grievances_nullable_sqlite()
         self._backfill_utc_timestamps_sqlite()
+        run_extension_migrations(self.conn, is_postgres=False, commit=False)
         self.conn.commit()
 
     def _migrate_grievances_nullable_sqlite(self) -> None:
@@ -1161,7 +1191,7 @@ class GrievanceDB:
             return 0
         texts = [str(r["body"] or "") for r in rows]
         vecs, used_model = self.embedder.embed_batch_with_model(texts)
-        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now_iso = self._now().isoformat(timespec="seconds")
         self.conn.executemany(
             "INSERT INTO grievance_embeddings (grievance_id, model, dim, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT (grievance_id, model) DO UPDATE SET dim = EXCLUDED.dim, "
@@ -1489,7 +1519,7 @@ class GrievanceDB:
             # Validate ISO date/datetime up front so boundary checks never fail silently.
             datetime.fromisoformat(ref_str.replace("Z", "+00:00"))
         else:
-            ref_str = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            ref_str = self._now().isoformat(timespec="seconds")
 
         q_vec, q_model = self._resolve_query_embedding(
             query_text, query_vec=query_vec, query_model=query_model, ensure_ready=ensure_ready
@@ -1615,7 +1645,7 @@ class GrievanceDB:
         ).fetchone()
         if row and row[0]:
             return str(row[0])
-        return datetime.now(timezone.utc).date().isoformat()
+        return self._now().date().isoformat()
 
     def compute_sla_stats(self, category_id: str, department_id: str, sla_days: int) -> SLAStats:
         """Hierarchical resolved-only baseline (Category n>=15 -> Dept n>=10) with category-scoped overdue count."""
@@ -1774,7 +1804,7 @@ class GrievanceDB:
         audit_action: str | None = None,
         notification_message: str | None = None,
     ) -> dict[str, Any]:
-        now = datetime.now(timezone.utc)
+        now = self._now()
         now_iso = now.isoformat(timespec="seconds")
         is_unclassified = category is None or department is None
         if is_unclassified:
@@ -1969,6 +1999,23 @@ class GrievanceDB:
                     now_iso,
                 ),
             )
+            save_context: dict[str, Any] = {
+                "grievance_id": grievance_id,
+                "category_id": cat_id,
+                "department_id": dept_id,
+                "status": status,
+                "review_queue": effective_decision,
+                "priority": priority,
+                "taluka": taluka,
+                "locality": locality,
+                "sensitive": bool(effective_sensitive),
+                "identity_hiding": bool(effective_identity_hiding),
+                "submitted_at": now_iso,
+                "due_date": due_iso,
+                "is_unclassified": is_unclassified,
+            }
+            self.registry.run_on_ticket_save(grievance_id, save_context, conn=self.conn)
+            self.registry.run_on_ticket_event("CREATED", grievance_id, save_context, conn=self.conn)
             self.conn.commit()
         except Exception:
             # D-04 rollback fix: never leave half-written ghost tickets or poisoned PG transactions.
@@ -2159,8 +2206,8 @@ class GrievanceDB:
         event_type: str,
         payload: dict[str, Any],
     ) -> dict[str, Any]:
-        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        wo_id = f"WO-{event_type}-{grievance_id}-{int(datetime.now(timezone.utc).timestamp())}"
+        now_iso = self._now().isoformat(timespec="seconds")
+        wo_id = f"WO-{event_type}-{grievance_id}-{int(self._now().timestamp())}"
         self.conn.execute(
             "INSERT INTO work_orders (work_order_id, grievance_id, department_id, mock_webhook_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (wo_id, grievance_id, department_id, mock_webhook_id, event_type, json.dumps(payload), now_iso),
@@ -2193,7 +2240,7 @@ class GrievanceDB:
         dept = self.get_department(department_id)
         if not dept:
             return None
-        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now_iso = self._now().isoformat(timespec="seconds")
         new_assignee = assignee.strip() or row.get("assignee") or officer_id
         try:
             self.conn.execute(
@@ -2210,6 +2257,18 @@ class GrievanceDB:
                     f"[officer={officer_id}] Reassigned to {department_id} ({dept['department_name']}) / {new_assignee}",
                     now_iso,
                 ),
+            )
+            self.registry.run_on_ticket_event(
+                "ASSIGNED",
+                grievance_id,
+                {
+                    "grievance_id": grievance_id,
+                    "department_id": department_id,
+                    "assignee": new_assignee,
+                    "officer_id": officer_id,
+                    "timestamp": now_iso,
+                },
+                conn=self.conn,
             )
             self.conn.commit()
         except Exception:
@@ -2252,13 +2311,13 @@ class GrievanceDB:
         orig_dt = (
             parse_utc_timestamp(row.get("submitted_at"))
             or parse_utc_timestamp(row.get("submission_date"))
-            or datetime.now(timezone.utc)
+            or self._now()
         )
         due_date = (orig_dt + timedelta(days=sla_days)).date().isoformat()
         new_assignee = assignee.strip() or cat.get("default_assignee") or officer_id
         effective_sensitive = max(int(row.get("sensitive") or 0), int(cat["sensitive"]))
         effective_identity_hiding = max(int(row.get("identity_hiding") or 0), int(cat["identity_hiding"]))
-        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now_iso = self._now().isoformat(timespec="seconds")
         wo_id = f"WO-{grievance_id}"
 
         try:
@@ -2342,6 +2401,21 @@ class GrievanceDB:
                     now_iso,
                 ),
             )
+            self.registry.run_on_ticket_event(
+                "TRIAGED",
+                grievance_id,
+                {
+                    "grievance_id": grievance_id,
+                    "category_id": cat["category_id"],
+                    "department_id": dept["department_id"],
+                    "assignee": new_assignee,
+                    "sla_days": sla_days,
+                    "due_date": due_date,
+                    "officer_id": officer_id,
+                    "timestamp": now_iso,
+                },
+                conn=self.conn,
+            )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
@@ -2357,8 +2431,12 @@ class GrievanceDB:
             return None
         current_status = str(row["status"])
         validate_status_transition(current_status, "Closed", "CITIZEN")
+        gate = self.registry.check_can_close(grievance_id, actor="CITIZEN", target_status="Closed")
+        if not gate.allowed:
+            reason_msg = "; ".join(gate.reasons) or "closure blocked by extension policy"
+            raise ValueError(f"Cannot close ticket {grievance_id}: {reason_msg}")
 
-        now = datetime.now(timezone.utc)
+        now = self._now()
         now_iso = now.isoformat(timespec="seconds")
         try:
             cur = self.conn.execute(
@@ -2382,6 +2460,18 @@ class GrievanceDB:
                 """,
                 (grievance_id, now_iso),
             )
+            self.registry.run_on_ticket_event(
+                "STATUS_CHANGED",
+                grievance_id,
+                {
+                    "grievance_id": grievance_id,
+                    "from_status": current_status,
+                    "to_status": "Closed",
+                    "actor": "CITIZEN",
+                    "timestamp": now_iso,
+                },
+                conn=self.conn,
+            )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
@@ -2395,7 +2485,7 @@ class GrievanceDB:
         current_status = str(row["status"])
         validate_status_transition(current_status, "In Progress", "CITIZEN")
 
-        now = datetime.now(timezone.utc)
+        now = self._now()
         now_iso = now.isoformat(timespec="seconds")
         try:
             cur = self.conn.execute(
@@ -2435,6 +2525,18 @@ class GrievanceDB:
                 VALUES (?, 'CITIZEN', NULL, NULL, 'DISPUTE_REOPEN', 'Dispute Loop', ?, ?)
                 """,
                 (grievance_id, reopen_note, now_iso),
+            )
+            self.registry.run_on_ticket_event(
+                "DISPUTED",
+                grievance_id,
+                {
+                    "grievance_id": grievance_id,
+                    "from_status": current_status,
+                    "to_status": "In Progress",
+                    "reason": reason,
+                    "timestamp": now_iso,
+                },
+                conn=self.conn,
             )
             self.conn.commit()
         except Exception:
@@ -2526,8 +2628,15 @@ class GrievanceDB:
             raise InvalidStatusTransitionError(
                 f"Cannot move unclassified ticket {grievance_id} to {status!r}; complete manual triage first."
             )
+        if status in {"Resolved", "Closed"}:
+            gate = self.registry.check_can_close(
+                grievance_id, actor="HUMAN_OFFICER", target_status=status
+            )
+            if not gate.allowed:
+                reason_msg = "; ".join(gate.reasons) or "closure blocked by extension policy"
+                raise ValueError(f"Cannot close ticket {grievance_id}: {reason_msg}")
 
-        now = datetime.now(timezone.utc)
+        now = self._now()
         now_iso = now.isoformat(timespec="seconds")
         try:
             if status in {"Resolved", "Closed"}:
@@ -2589,6 +2698,19 @@ class GrievanceDB:
                             now_iso,
                         ),
                     )
+            self.registry.run_on_ticket_event(
+                "STATUS_CHANGED",
+                grievance_id,
+                {
+                    "grievance_id": grievance_id,
+                    "from_status": current_status,
+                    "to_status": status,
+                    "actor": "HUMAN_OFFICER",
+                    "officer_id": officer_id,
+                    "timestamp": now_iso,
+                },
+                conn=self.conn,
+            )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
@@ -2616,7 +2738,7 @@ class GrievanceDB:
             )
             if status == "SPLIT":
                 self.conn.execute("UPDATE grievances SET incident_group_id = NULL WHERE incident_group_id = ?", (group_id,))
-            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            now_iso = self._now().isoformat(timespec="seconds")
             if linked:
                 self.conn.execute(
                     """
