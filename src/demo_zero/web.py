@@ -861,11 +861,16 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             }
         )
 
+    if settings.enable_ext_03_dept_dependencies:
+        from .extensions.operations.e03 import register_e03
+
+        app.extensions["axiom_e03_service"] = register_e03(db.registry, db)
+
     ext_ctx = ExtensionAppContext(
         db=db,
         lock=lock,
         settings=settings,
-        registry=ExtensionRegistry(),
+        registry=db.registry,
         require_officer=_require_officer,
         authenticated_officer=_authenticated_officer,
         require_ticket_or_officer=_require_ticket_or_officer,

@@ -4,11 +4,12 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from flask import Blueprint, Flask, current_app, jsonify
+from flask import Blueprint, Flask, current_app, jsonify, request
 
 from ..config import Settings
 from ..db import GrievanceDB
 from .contracts import ExtensionRegistry
+from .operations.e03 import TaskService, TaskValidationError
 
 
 @dataclass
@@ -74,6 +75,133 @@ def _build_module_blueprint(module_name: str, flag_codes: tuple[str, ...]) -> Bl
     return bp
 
 
+def _register_e03_routes(bp: Blueprint) -> None:
+    def _service_or_503() -> tuple[TaskService | None, Any]:
+        ctx = get_extension_context()
+        if not ctx.flags.get("E03", False):
+            return None, (jsonify({"error": "E03 tasks extension is disabled."}), 404)
+        svc = current_app.extensions.get("axiom_e03_service")
+        if svc is None:
+            return None, (jsonify({"error": "E03 tasks service is not initialized."}), 503)
+        return svc, None
+
+    @bp.get("/grievances/<grievance_id>/tasks")
+    def list_grievance_tasks(grievance_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _service_or_503()
+        if err:
+            return err
+        assert svc is not None
+        with ctx.lock:
+            tasks = svc.list_tasks(grievance_id)
+            transfers = svc.list_transfers(grievance_id)
+        return jsonify({"grievance_id": grievance_id, "tasks": tasks, "transfers": transfers})
+
+    @bp.post("/grievances/<grievance_id>/tasks")
+    def create_grievance_task(grievance_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _service_or_503()
+        if err:
+            return err
+        assert svc is not None
+        body = request.get_json(silent=True) or {}
+        officer_id = ctx.authenticated_officer() or "duty_officer"
+        try:
+            with ctx.lock:
+                task = svc.create_task(
+                    grievance_id=grievance_id,
+                    title=str(body.get("title") or ""),
+                    department_id=str(body.get("department_id") or ""),
+                    assignee=str(body.get("assignee") or ""),
+                    required=bool(body.get("required", True)),
+                    depends_on=body.get("depends_on") if isinstance(body.get("depends_on"), list) else [],
+                    notes=str(body.get("notes") or ""),
+                    officer_id=officer_id,
+                )
+        except TaskValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(task), 201
+
+    @bp.patch("/tasks/<task_id>/status")
+    def update_e03_task_status(task_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _service_or_503()
+        if err:
+            return err
+        assert svc is not None
+        body = request.get_json(silent=True) or {}
+        officer_id = ctx.authenticated_officer() or "duty_officer"
+        try:
+            with ctx.lock:
+                task = svc.update_task_status(
+                    task_id,
+                    str(body.get("status") or ""),
+                    notes=str(body.get("notes") or ""),
+                    officer_id=officer_id,
+                    unfreeze=bool(body.get("unfreeze", False)),
+                )
+        except TaskValidationError as exc:
+            return jsonify({"error": str(exc)}), 409
+        return jsonify(task)
+
+    @bp.put("/tasks/<task_id>/dependencies")
+    def update_e03_task_deps(task_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _service_or_503()
+        if err:
+            return err
+        assert svc is not None
+        body = request.get_json(silent=True) or {}
+        deps = body.get("depends_on")
+        if not isinstance(deps, list):
+            return jsonify({"error": "depends_on must be a list of task_id strings."}), 400
+        officer_id = ctx.authenticated_officer() or "duty_officer"
+        try:
+            with ctx.lock:
+                task = svc.set_dependencies(task_id, deps, officer_id=officer_id)
+        except TaskValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(task)
+
+    @bp.post("/tasks/<task_id>/transfer")
+    def transfer_e03_task(task_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _service_or_503()
+        if err:
+            return err
+        assert svc is not None
+        body = request.get_json(silent=True) or {}
+        officer_id = ctx.authenticated_officer() or "duty_officer"
+        try:
+            with ctx.lock:
+                out = svc.transfer_task(
+                    task_id,
+                    str(body.get("to_department_id") or ""),
+                    to_assignee=str(body.get("to_assignee") or ""),
+                    progress_made=bool(body.get("progress_made", False)),
+                    reason=str(body.get("reason") or ""),
+                    officer_id=officer_id,
+                )
+        except TaskValidationError as exc:
+            return jsonify({"error": str(exc)}), 409
+        return jsonify(out)
+
+
 def register_extension_blueprints(app: Flask, ctx: ExtensionAppContext) -> dict[str, Blueprint]:
     """Attach shared context and register the three module Flask Blueprints."""
     app.extensions["axiom_ext_ctx"] = ctx
@@ -82,6 +210,7 @@ def register_extension_blueprints(app: Flask, ctx: ExtensionAppContext) -> dict[
         "governance": _build_module_blueprint("governance", ("E01", "E07")),
         "operations": _build_module_blueprint("operations", ("E03", "E04", "E05")),
     }
+    _register_e03_routes(blueprints["operations"])
     for bp in blueprints.values():
         app.register_blueprint(bp)
     return blueprints
