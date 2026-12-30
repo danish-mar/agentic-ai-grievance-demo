@@ -137,29 +137,29 @@
       "</div>" +
       '<style>' +
       '@keyframes d5PipeFlow{to{stroke-dashoffset:-24}}' +
-      '@keyframes d5Rise{0%{transform:translateY(0) scale(.6);opacity:0}30%{opacity:.9}100%{transform:translateY(-24px) scale(1.1);opacity:0}}' +
-      '.d5-stage{position:relative;border-radius:14px;background:linear-gradient(180deg,#0f172a 0%,#0b1220 100%);border:1px solid #1e293b;padding:20px;overflow:hidden}' +
-      '.d5-pipe{fill:none;stroke:#1e293b;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;transition:stroke .35s ease}' +
-      '.d5-pipe.is-ready{stroke:#10b981;stroke-dasharray:6 6;animation:d5PipeFlow .85s linear infinite}' +
-      '.d5-pipe.is-done{stroke:#34d399;stroke-dasharray:none;animation:none}' +
-      '.d5-pipe.is-err{stroke:#ef4444;stroke-dasharray:none;animation:none}' +
-      '.d5-drop-card{position:relative;z-index:2;border:1.5px dashed #334155;background:rgba(15,23,42,.95);border-radius:12px;padding:10px 11px;cursor:pointer;transition:all .22s cubic-bezier(.22,1,.36,1);user-select:none}' +
-      '.d5-drop-card:hover,.d5-drop-card.is-drag{border-color:#34d399;background:rgba(16,185,129,.1);transform:translateY(-2px)}' +
-      '.d5-drop-card.is-ready{border-style:solid;border-color:#10b981;background:rgba(16,185,129,.12);box-shadow:0 0 18px rgba(16,185,129,.16)}' +
-      '.d5-drop-card.is-err{border-style:solid;border-color:#ef4444;background:rgba(239,68,68,.14)}' +
-      '.d5-brew-core{position:relative;z-index:2;width:100%;max-width:340px;margin:0 auto;border:1.5px solid #334155;background:#0f172a;border-radius:14px;padding:14px 18px;overflow:hidden;transition:border-color .28s ease,box-shadow .28s ease}' +
-      '.d5-brew-core.is-armed{border-color:#10b981;box-shadow:0 0 28px rgba(16,185,129,.22)}' +
-      '.d5-brew-core.is-err{border-color:#ef4444;box-shadow:0 0 24px rgba(239,68,68,.22)}' +
-      '.d5-liquid{position:absolute;inset:auto 0 0 0;height:0%;background:linear-gradient(180deg,rgba(52,211,153,.28) 0%,rgba(16,185,129,.42) 100%);transition:height 520ms cubic-bezier(.22,1,.36,1);pointer-events:none}' +
-      '.d5-liquid.is-err{background:linear-gradient(180deg,rgba(248,113,113,.25) 0%,rgba(220,38,38,.4) 100%)}' +
+      '@keyframes d5Rise{0%{transform:translateY(0) scale(.6);opacity:0}30%{opacity:.7}100%{transform:translateY(-22px) scale(1.05);opacity:0}}' +
+      '.d5-stage{position:relative;border-radius:18px;background:linear-gradient(180deg,#f5f5f7 0%,#eceef2 100%);border:1px solid rgba(15,23,42,.08);padding:24px;overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,.85)}' +
+      '.d5-pipe{fill:none;stroke:#cbd5e1;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round;transition:stroke .35s ease}' +
+      '.d5-pipe.is-ready{stroke:#059669;stroke-dasharray:6 6;animation:d5PipeFlow .9s linear infinite}' +
+      '.d5-pipe.is-done{stroke:#10b981;stroke-dasharray:none;animation:none}' +
+      '.d5-pipe.is-err{stroke:#dc2626;stroke-dasharray:none;animation:none}' +
+      '.d5-drop-card{position:relative;z-index:2;border:1.5px dashed #cbd5e1;background:rgba(255,255,255,.78);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-radius:14px;padding:12px 14px;cursor:pointer;transition:all .24s cubic-bezier(.22,1,.36,1);user-select:none;box-shadow:0 2px 10px rgba(15,23,42,.04)}' +
+      '.d5-drop-card:hover,.d5-drop-card.is-drag{border-color:#059669;background:rgba(255,255,255,.96);transform:translateY(-2px);box-shadow:0 8px 22px rgba(15,23,42,.08)}' +
+      '.d5-drop-card.is-ready{border-style:solid;border-color:rgba(5,150,105,.55);background:rgba(255,255,255,.96);box-shadow:0 4px 16px rgba(16,185,129,.14),0 1px 2px rgba(15,23,42,.04)}' +
+      '.d5-drop-card.is-err{border-style:solid;border-color:rgba(220,38,38,.6);background:rgba(254,242,242,.92)}' +
+      '.d5-brew-core{position:relative;z-index:2;width:100%;max-width:360px;margin:0 auto;border:1px solid rgba(15,23,42,.1);background:rgba(255,255,255,.9);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-radius:18px;padding:18px 22px;overflow:hidden;box-shadow:0 10px 30px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.95);transition:border-color .28s ease,box-shadow .28s ease}' +
+      '.d5-brew-core.is-armed{border-color:rgba(5,150,105,.55);box-shadow:0 12px 34px rgba(16,185,129,.18),inset 0 1px 0 rgba(255,255,255,.95)}' +
+      '.d5-brew-core.is-err{border-color:rgba(220,38,38,.55);box-shadow:0 12px 34px rgba(220,38,38,.16)}' +
+      '.d5-liquid{position:absolute;inset:auto 0 0 0;height:0%;background:linear-gradient(180deg,rgba(52,211,153,.18) 0%,rgba(16,185,129,.3) 100%);transition:height 540ms cubic-bezier(.22,1,.36,1);pointer-events:none}' +
+      '.d5-liquid.is-err{background:linear-gradient(180deg,rgba(248,113,113,.16) 0%,rgba(220,38,38,.26) 100%)}' +
       '.d5-bubbles{position:absolute;inset:0;pointer-events:none;opacity:0;transition:opacity .25s ease}' +
       '.d5-brew-core.is-brewing .d5-bubbles{opacity:1}' +
-      '.d5-bubble{position:absolute;bottom:8px;width:5px;height:5px;border-radius:99px;background:#6ee7b7;animation:d5Rise 1.15s ease-in infinite}' +
-      '.d5-prog-fill{height:100%;width:0%;border-radius:99px;background:linear-gradient(90deg,#10b981,#34d399,#22d3ee);transition:width 360ms cubic-bezier(.22,1,.36,1)}' +
-      '.d5-term{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.55;background:#020617;border:1px solid #1e293b;border-radius:10px;padding:10px 12px;max-height:150px;overflow-y:auto;color:#cbd5e1}' +
+      '.d5-bubble{position:absolute;bottom:8px;width:5px;height:5px;border-radius:99px;background:#10b981;animation:d5Rise 1.15s ease-in infinite}' +
+      '.d5-prog-fill{height:100%;width:0%;border-radius:99px;background:linear-gradient(90deg,#1f7a5c,#10b981);transition:width 380ms cubic-bezier(.22,1,.36,1)}' +
+      '.d5-term{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.6;background:rgba(255,255,255,.82);backdrop-filter:blur(12px);border:1px solid rgba(15,23,42,.08);border-radius:12px;padding:10px 14px;max-height:148px;overflow-y:auto;color:#334155;box-shadow:0 1px 3px rgba(15,23,42,.04)}' +
       '@media (prefers-reduced-motion:reduce){.d5-pipe.is-ready,.d5-bubble{animation:none !important}.d5-prog-fill,.d5-liquid,.d5-drop-card{transition:none !important}}' +
       '</style>' +
-      '<div data-d5-visualizer class="d5-stage space-y-3">' +
+      '<div data-d5-visualizer class="d5-stage space-y-4">' +
       '<div class="relative">' +
       '<svg data-d5-pipes-svg class="hidden sm:block absolute inset-0 w-full h-full pointer-events-none" style="z-index:1;overflow:visible">' +
       '<path data-d5-pipe="departments" class="d5-pipe" d="" />' +
@@ -168,15 +168,15 @@
       '<path data-d5-pipe="fields" class="d5-pipe" d="" />' +
       "</svg>" +
       '<div class="relative z-[2] grid grid-cols-2 gap-6 max-w-2xl mx-auto">' +
-      '<label data-d5-card="departments" class="d5-drop-card block text-slate-200">' +
+      '<label data-d5-card="departments" class="d5-drop-card block text-slate-800">' +
       '<input data-d5-csv="departments" type="file" accept=".csv,text/csv" class="hidden" />' +
-      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">departments.csv</span><span data-d5-badge="departments" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
-      '<div data-d5-meta="departments" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="text-[12px] font-semibold tracking-tight truncate">departments.csv</span><span data-d5-badge="departments" class="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">Drop</span></div>' +
+      '<div data-d5-meta="departments" class="mt-0.5 text-[11px] text-slate-500 truncate">Click or drop CSV</div>' +
       "</label>" +
-      '<label data-d5-card="categories" class="d5-drop-card block text-slate-200">' +
+      '<label data-d5-card="categories" class="d5-drop-card block text-slate-800">' +
       '<input data-d5-csv="categories" type="file" accept=".csv,text/csv" class="hidden" />' +
-      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">categories.csv</span><span data-d5-badge="categories" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
-      '<div data-d5-meta="categories" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="text-[12px] font-semibold tracking-tight truncate">categories.csv</span><span data-d5-badge="categories" class="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">Drop</span></div>' +
+      '<div data-d5-meta="categories" class="mt-0.5 text-[11px] text-slate-500 truncate">Click or drop CSV</div>' +
       "</label>" +
       "</div>" +
       '<div class="h-10 hidden sm:block"></div>' +
@@ -190,38 +190,44 @@
       '<span class="d5-bubble" style="left:85%;animation-delay:.28s"></span>' +
       "</div>" +
       '<div class="relative z-[2] space-y-1">' +
-      '<div class="text-[10.5px] font-mono font-bold uppercase tracking-widest text-emerald-300">RAG · Policy Core</div>' +
-      '<div data-d5-stage class="font-mono text-[12px] font-semibold text-white">Waiting for 4 CSV pipes (0/4)</div>' +
-      '<div class="text-[10px] font-mono text-slate-400">2 top + 2 bottom conduits → validate → brew live</div>' +
+      '<div class="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#1f7a5c]">RAG · Policy Core</div>' +
+      '<div data-d5-stage class="text-[13.5px] font-semibold tracking-tight text-slate-900">Waiting for 4 CSV pipes (0/4)</div>' +
+      '<div class="text-[11px] text-slate-500">Drop 4 files · validate atomically · activate live</div>' +
       "</div>" +
       "</div>" +
       '<div class="h-10 hidden sm:block"></div>' +
       '<div class="relative z-[2] grid grid-cols-2 gap-6 max-w-2xl mx-auto">' +
-      '<label data-d5-card="local_rules" class="d5-drop-card block text-slate-200">' +
+      '<label data-d5-card="local_rules" class="d5-drop-card block text-slate-800">' +
       '<input data-d5-csv="local_rules" type="file" accept=".csv,text/csv" class="hidden" />' +
-      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">local_rules.csv</span><span data-d5-badge="local_rules" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
-      '<div data-d5-meta="local_rules" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="text-[12px] font-semibold tracking-tight truncate">local_rules.csv</span><span data-d5-badge="local_rules" class="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">Drop</span></div>' +
+      '<div data-d5-meta="local_rules" class="mt-0.5 text-[11px] text-slate-500 truncate">Click or drop CSV</div>' +
       "</label>" +
-      '<label data-d5-card="fields" class="d5-drop-card block text-slate-200">' +
+      '<label data-d5-card="fields" class="d5-drop-card block text-slate-800">' +
       '<input data-d5-csv="fields" type="file" accept=".csv,text/csv" class="hidden" />' +
-      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">fields.csv</span><span data-d5-badge="fields" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
-      '<div data-d5-meta="fields" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="text-[12px] font-semibold tracking-tight truncate">fields.csv</span><span data-d5-badge="fields" class="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">Drop</span></div>' +
+      '<div data-d5-meta="fields" class="mt-0.5 text-[11px] text-slate-500 truncate">Click or drop CSV</div>' +
       "</label>" +
       "</div>" +
       "</div>" +
-      '<div class="space-y-1.5">' +
-      '<div class="flex items-center justify-between text-[11px] font-mono">' +
-      '<span data-d5-status class="text-slate-300">Pipeline idle · drop 4 CSVs to arm the RAG core</span>' +
-      '<span data-d5-pct class="text-emerald-300 font-bold">0%</span>' +
+      '<div class="space-y-1.5 pt-1">' +
+      '<div class="flex items-center justify-between text-[11.5px]">' +
+      '<span data-d5-status class="font-medium text-slate-600">Ready — drop 4 CSVs to arm the policy core</span>' +
+      '<span data-d5-pct class="font-mono font-semibold text-[#1f7a5c] tabular">0%</span>' +
       "</div>" +
-      '<div class="h-2 w-full rounded-full bg-slate-800 overflow-hidden"><div data-d5-prog class="d5-prog-fill"></div></div>' +
+      '<div class="h-2 w-full rounded-full bg-slate-200/80 overflow-hidden"><div data-d5-prog class="d5-prog-fill"></div></div>' +
       "</div>" +
       '<div data-d5-term class="d5-term">' +
-      '<div class="text-slate-500">$ axiom-rag --watch  # ready for policy snapshot CSVs</div>' +
+      '<div class="flex items-center gap-1.5 mb-1.5 pb-1.5 border-b border-slate-100">' +
+      '<span class="w-2.5 h-2.5 rounded-full bg-[#ff5f57]"></span>' +
+      '<span class="w-2.5 h-2.5 rounded-full bg-[#febc2e]"></span>' +
+      '<span class="w-2.5 h-2.5 rounded-full bg-[#28c840]"></span>' +
+      '<span class="ml-2 text-[10px] font-medium text-slate-400">RAG Activity</span>' +
+      "</div>" +
+      '<div class="text-slate-400">Ready for policy snapshot CSVs…</div>' +
       "</div>" +
       '<div class="flex flex-wrap items-center justify-between gap-2">' +
-      '<button type="button" data-d5-activate-csv class="rounded-lg bg-emerald-600 px-4 py-1.5 text-[12px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed">Build &amp; Activate World</button>' +
-      '<span class="text-[10.5px] font-mono text-slate-400">Invalid packs roll back atomically — active policy stays live.</span>' +
+      '<button type="button" data-d5-activate-csv class="rounded-full bg-[#1f7a5c] px-5 py-2 text-[12.5px] font-semibold text-white shadow-sm hover:bg-[#19664c] active:scale-[0.97] transition disabled:opacity-50 disabled:cursor-not-allowed">Build &amp; Activate</button>' +
+      '<span class="text-[11px] text-slate-500">Invalid packs roll back automatically — active policy stays live.</span>' +
       "</div>" +
       "</div>" +
       '<div data-d5-feedback class="hidden"></div>' +
@@ -331,12 +337,12 @@
       const ts = new Date().toTimeString().slice(0, 8);
       const cls =
         tone === "ok"
-          ? "text-emerald-300"
+          ? "text-[#1f7a5c] font-medium"
           : tone === "err"
-            ? "text-red-300"
+            ? "text-red-600 font-medium"
             : tone === "warn"
-              ? "text-amber-300"
-              : "text-slate-300";
+              ? "text-amber-700 font-medium"
+              : "text-slate-600";
       const line = document.createElement("div");
       line.className = cls;
       line.textContent = "[" + ts + "] " + msg;
@@ -404,13 +410,13 @@
         loadedFiles[key] = { name: file.name, rows: rows };
         if (card) { card.classList.remove("is-err"); card.classList.add("is-ready"); }
         if (pipe) { pipe.classList.remove("is-err", "is-done"); pipe.classList.add("is-ready"); }
-        if (badge) { badge.textContent = rows.length + " ROWS"; badge.className = "text-[10px] font-mono text-emerald-300 font-bold"; }
+        if (badge) { badge.textContent = rows.length + " ROWS"; badge.className = "text-[9.5px] font-semibold text-[#1f7a5c] shrink-0"; }
         if (meta) meta.textContent = file.name;
         termLog("loaded " + key + " <- " + file.name + " (" + rows.length + " rows)", "ok");
       } catch (err) {
         if (card) { card.classList.remove("is-ready"); card.classList.add("is-err"); }
         if (pipe) { pipe.classList.remove("is-ready", "is-done"); pipe.classList.add("is-err"); }
-        if (badge) { badge.textContent = "ERR"; badge.className = "text-[10px] font-mono text-red-300 font-bold"; }
+        if (badge) { badge.textContent = "ERR"; badge.className = "text-[9.5px] font-semibold text-red-600 shrink-0"; }
         termLog("failed reading " + key + ": " + (err && err.message ? err.message : String(err)), "err");
       }
       const readyCount = csvKeys.filter(function (k) { return Boolean(loadedFiles[k]); }).length;
