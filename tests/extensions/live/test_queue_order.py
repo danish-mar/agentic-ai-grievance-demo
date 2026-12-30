@@ -20,6 +20,14 @@ def test_queue_returns_most_recent_live_ticket_first(live_app: dict[str, Any]) -
     assert r1.status_code == 201, r1.get_data(as_text=True)
     gid1 = r1.get_json()["grievance_id"]
 
+    # Even if older ticket is disputed/sla_alert/sensitive, newer live ticket stays on top
+    db = live_app["app"].extensions["axiom_ext_ctx"].db
+    db.conn.execute(
+        "UPDATE grievances SET disputed = 1, sla_alert = 1, sensitive = 1 WHERE grievance_id = ?",
+        (gid1,),
+    )
+    db.conn.commit()
+
     r2 = client.post(
         "/api/grievances",
         json={
