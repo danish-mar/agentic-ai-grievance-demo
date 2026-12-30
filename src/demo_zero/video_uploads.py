@@ -250,6 +250,8 @@ def register_video_blueprint(
         err = require_ticket_or_officer(grievance_id)
         if err is not None:
             return err
+        if db.get_grievance(grievance_id) is None:
+            return jsonify({"error": f"Ticket '{grievance_id}' not found."}), 404
 
         upload = request.files.get("video") or request.files.get("file")
         if upload is None:
@@ -313,6 +315,8 @@ def register_video_blueprint(
         err = require_ticket_or_officer(grievance_id)
         if err is not None:
             return err
+        if db.get_grievance(grievance_id) is None:
+            return jsonify({"error": f"Ticket '{grievance_id}' not found."}), 404
         rows = db.conn.execute(
             "SELECT * FROM citizen_videos WHERE grievance_id = ? ORDER BY created_at DESC, video_id DESC",
             (grievance_id,),
@@ -324,6 +328,8 @@ def register_video_blueprint(
         err = require_ticket_or_officer(grievance_id)
         if err is not None:
             return err
+        if db.get_grievance(grievance_id) is None:
+            return jsonify({"error": f"Ticket '{grievance_id}' not found."}), 404
         row = db.conn.execute(
             "SELECT * FROM citizen_videos WHERE video_id = ? AND grievance_id = ?",
             (video_id, grievance_id),
@@ -344,6 +350,8 @@ def register_video_blueprint(
         err = require_ticket_or_officer(grievance_id)
         if err is not None:
             return err
+        if db.get_grievance(grievance_id) is None:
+            return jsonify({"error": f"Ticket '{grievance_id}' not found."}), 404
         row = db.conn.execute(
             "SELECT stored_filename FROM citizen_videos WHERE video_id = ? AND grievance_id = ?",
             (video_id, grievance_id),
