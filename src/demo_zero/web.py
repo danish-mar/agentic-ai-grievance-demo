@@ -861,6 +861,13 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             }
         )
 
+    if settings.enable_ext_01_live_policy:
+        from .extensions.governance.activation import register_e01
+
+        app.extensions["axiom_e01_service"] = register_e01(
+            db.registry, db, decision_engine=decision_engine
+        )
+
     if settings.enable_ext_03_dept_dependencies:
         from .extensions.operations.e03 import register_e03
 

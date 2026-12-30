@@ -202,6 +202,115 @@ def _register_e03_routes(bp: Blueprint) -> None:
         return jsonify(out)
 
 
+def _register_e01_routes(bp: Blueprint) -> None:
+    def _e01_service_or_err() -> tuple[Any | None, Any]:
+        ctx = get_extension_context()
+        if not ctx.flags.get("E01", False):
+            return None, (jsonify({"error": "E01 live policy extension is disabled."}), 404)
+        svc = current_app.extensions.get("axiom_e01_service")
+        if svc is None:
+            return None, (jsonify({"error": "E01 live policy service is not initialized."}), 503)
+        return svc, None
+
+    @bp.get("/policies")
+    def list_policies():
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _e01_service_or_err()
+        if err:
+            return err
+        return jsonify({"active_version": svc.get_active_version(), "versions": svc.list_versions()})
+
+    @bp.post("/policies/activate")
+    def activate_policy():
+        from .governance.validator import validate_policy_rows
+
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _e01_service_or_err()
+        if err:
+            return err
+        body = request.get_json(silent=True) or {}
+        version_id = str(body.get("version_id") or "").strip()
+        if not version_id:
+            return jsonify({"error": "version_id is required."}), 400
+        snap = validate_policy_rows(
+            version_id=version_id,
+            departments=list(body.get("departments") or []),
+            categories=list(body.get("categories") or []),
+            local_rules=list(body.get("local_rules") or []),
+            fields=list(body.get("fields") or []),
+        )
+        if not snap.is_valid:
+            return (
+                jsonify(
+                    {
+                        "error": f"Policy snapshot '{version_id}' failed validation.",
+                        "validation_errors": [e.format() for e in snap.errors],
+                    }
+                ),
+                400,
+            )
+        officer_id = ctx.authenticated_officer() or "policy_admin"
+        with ctx.lock:
+            res = svc.activate_snapshot(
+                snap, source_label=str(body.get("source_label") or "api"), officer_id=officer_id
+            )
+        return jsonify(res.__dict__)
+
+    @bp.get("/intake/schema")
+    def get_intake_schema():
+        svc, err = _e01_service_or_err()
+        if err:
+            return err
+        category_id = str(request.args.get("category_id") or "").strip()
+        taluka = str(request.args.get("taluka") or "").strip()
+        return jsonify(svc.get_intake_schema(category_id, taluka))
+
+    @bp.post("/grievances/<grievance_id>/supplement")
+    def submit_supplement(grievance_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_ticket_or_officer(grievance_id)
+        if denied:
+            return denied
+        svc, err = _e01_service_or_err()
+        if err:
+            return err
+        body = request.get_json(silent=True) or {}
+        answers = body.get("answers")
+        if not isinstance(answers, dict):
+            return jsonify({"error": "answers object is required."}), 400
+        with ctx.lock:
+            out = svc.submit_supplement_answers(grievance_id, answers)
+        if out is None:
+            return jsonify({"error": "Grievance not found."}), 404
+        return jsonify(out)
+
+    @bp.post("/clock/advance")
+    def advance_clock():
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        if not ctx.flags.get("E01", False) and not ctx.flags.get("E07", False):
+            return jsonify({"error": "Simulated clock requires E01 or E07 enabled."}), 404
+        body = request.get_json(silent=True) or {}
+        with ctx.lock:
+            if body.get("reset"):
+                now = ctx.db.clock.reset()
+            else:
+                now = ctx.db.clock.advance(
+                    seconds=float(body.get("seconds") or 0.0),
+                    hours=float(body.get("hours") or 0.0),
+                    days=float(body.get("days") or 0.0),
+                )
+        return jsonify({"now": now.isoformat(timespec="seconds"), "offset_seconds": ctx.db.clock.get_offset_seconds()})
+
+
 def register_extension_blueprints(app: Flask, ctx: ExtensionAppContext) -> dict[str, Blueprint]:
     """Attach shared context and register the three module Flask Blueprints."""
     app.extensions["axiom_ext_ctx"] = ctx
@@ -210,6 +319,7 @@ def register_extension_blueprints(app: Flask, ctx: ExtensionAppContext) -> dict[
         "governance": _build_module_blueprint("governance", ("E01", "E07")),
         "operations": _build_module_blueprint("operations", ("E03", "E04", "E05")),
     }
+    _register_e01_routes(blueprints["governance"])
     _register_e03_routes(blueprints["operations"])
     for bp in blueprints.values():
         app.register_blueprint(bp)
