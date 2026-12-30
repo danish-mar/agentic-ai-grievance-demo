@@ -420,21 +420,28 @@ def _register_e01_routes(bp: Blueprint) -> None:
             return jsonify({"error": "Simulated clock requires E01 or E07 enabled."}), 404
         body = request.get_json(silent=True) or {}
         with ctx.lock:
-            if body.get("reset"):
-                now = ctx.db.clock.reset()
-            else:
-                now = ctx.db.clock.advance(
-                    seconds=float(body.get("seconds") or 0.0),
-                    hours=float(body.get("hours") or 0.0),
-                    days=float(body.get("days") or 0.0),
-                )
             from .intelligence.routes import run_time_checks
 
-            checks = run_time_checks(ctx.db, ctx.registry, ctx.flags)
+            try:
+                if body.get("reset"):
+                    now = ctx.db.clock.reset(commit=False)
+                else:
+                    now = ctx.db.clock.advance(
+                        seconds=float(body.get("seconds") or 0.0),
+                        hours=float(body.get("hours") or 0.0),
+                        days=float(body.get("days") or 0.0),
+                        commit=False,
+                    )
+                checks = run_time_checks(ctx.db, ctx.registry, ctx.flags)
+                ctx.db.conn.commit()
+            except Exception:
+                ctx.db.conn.rollback()
+                raise
+            offset_seconds = ctx.db.clock.get_offset_seconds()
         return jsonify(
             {
                 "now": now.isoformat(timespec="seconds"),
-                "offset_seconds": ctx.db.clock.get_offset_seconds(),
+                "offset_seconds": offset_seconds,
                 "escalations": int(checks.get("escalations", 0)),
                 "reminders": int(checks.get("reminders", 0)),
             }
