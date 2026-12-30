@@ -358,18 +358,59 @@
     });
   }
 
-  function openModal(title, bodyHtml) {
+  function ensureStyles() {
+    if (document.getElementById("axiomAuthStyles")) return;
+    const style = document.createElement("style");
+    style.id = "axiomAuthStyles";
+    style.textContent = `
+      @keyframes axiomModalIn {
+        from { opacity: 0; transform: scale(0.96) translateY(6px); }
+        to { opacity: 1; transform: scale(1) translateY(0); }
+      }
+      @keyframes axiomFadeIn {
+        from { opacity: 0; }
+        to { opacity: 1; }
+      }
+      .axiom-modal-backdrop { animation: axiomFadeIn 150ms cubic-bezier(0.23, 1, 0.32, 1) both; }
+      .axiom-modal-panel { animation: axiomModalIn 200ms cubic-bezier(0.23, 1, 0.32, 1) both; }
+      .axiom-press { transition: transform 120ms cubic-bezier(0.23, 1, 0.32, 1), background-color 140ms ease, border-color 140ms ease; }
+      .axiom-press:active { transform: scale(0.97); }
+      .axiom-field {
+        width: 100%;
+        border-radius: 10px;
+        background: #ffffff;
+        border: 1px solid #d5dfe9;
+        padding: 8px 11px;
+        font-size: 13px;
+        color: #0f1f30;
+        transition: border-color 140ms ease, box-shadow 140ms ease;
+      }
+      .axiom-field:focus {
+        outline: none;
+        border-color: #1f6b56;
+        box-shadow: 0 0 0 3px rgba(31, 107, 86, 0.12);
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function openModal(title, subtitle, bodyHtml) {
+    ensureStyles();
     closeModal();
     const wrap = document.createElement("div");
     wrap.id = "axiomAccountModal";
-    wrap.className = "fixed inset-0 z-50 bg-[#0f1f30]/55 backdrop-blur-sm flex items-center justify-center p-4";
+    wrap.className = "axiom-modal-backdrop fixed inset-0 z-50 bg-[#0b1622]/55 backdrop-blur-[6px] flex items-center justify-center p-4";
     wrap.innerHTML = `
-      <div class="w-full max-w-2xl rounded-2xl bg-white border border-[#dce5ee] shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
-        <div class="flex items-center justify-between px-5 py-3.5 border-b border-[#eef3f7]">
-          <h3 class="text-[15px] font-bold text-[#0f1f30]">${esc(title)}</h3>
-          <button type="button" id="axiomModalClose" class="text-[#7a8da1] hover:text-[#0f1f30] text-[18px] leading-none px-1">&times;</button>
+      <div class="axiom-modal-panel w-full max-w-[680px] rounded-2xl bg-white shadow-[0_24px_70px_rgba(10,20,32,0.28)] overflow-hidden max-h-[88vh] flex flex-col">
+        <div class="flex items-start justify-between gap-4 px-6 pt-5 pb-4 border-b border-[#edf1f5]">
+          <div>
+            <h3 class="text-[17px] font-semibold tracking-[-0.02em] text-[#0f1f30]">${esc(title)}</h3>
+            ${subtitle ? `<p class="text-[12.5px] text-[#5f7185] mt-0.5">${esc(subtitle)}</p>` : ""}
+          </div>
+          <button type="button" id="axiomModalClose" aria-label="Close"
+            class="axiom-press w-8 h-8 rounded-full flex items-center justify-center text-[#7a8da1] hover:text-[#0f1f30] hover:bg-[#f1f5f9] text-[18px] leading-none">&times;</button>
         </div>
-        <div id="axiomModalBody" class="p-5 overflow-y-auto space-y-4">${bodyHtml}</div>
+        <div id="axiomModalBody" class="overflow-y-auto flex-1">${bodyHtml}</div>
       </div>`;
     document.body.appendChild(wrap);
     wrap.querySelector("#axiomModalClose").addEventListener("click", closeModal);
@@ -386,61 +427,131 @@
 
   async function openAdminModal() {
     const body = openModal(
-      "Manage Officer Accounts (ADMIN)",
+      "Officer Accounts",
+      "Create accounts, assign hierarchy roles, and manage two-factor access.",
       `
-        <div id="admMsg" class="hidden rounded-lg px-3 py-2 text-[12px]"></div>
-        <form id="admCreateForm" class="rounded-xl bg-[#f4f7fa] border border-[#dce5ee] p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[12px]">
-          <input name="username" placeholder="username" required class="rounded-lg bg-white border border-[#cfdbe7] px-2.5 py-1.5" />
-          <input name="display_name" placeholder="Display Name" class="rounded-lg bg-white border border-[#cfdbe7] px-2.5 py-1.5" />
-          <input name="password" type="password" placeholder="Temp password (8+ chars)" required class="rounded-lg bg-white border border-[#cfdbe7] px-2.5 py-1.5" />
-          <input name="department_id" placeholder="Dept ID (optional)" class="rounded-lg bg-white border border-[#cfdbe7] px-2.5 py-1.5" />
-          <select name="role" class="rounded-lg bg-white border border-[#cfdbe7] px-2.5 py-1.5">
-            ${ROLES.map((r) => `<option value="${r.value}">${esc(r.label)}</option>`).join("")}
-          </select>
-          <button type="submit" class="rounded-full bg-[#0f1f30] hover:bg-[#1a334e] text-white font-semibold py-1.5">Create Account</button>
+        <div id="admMsg" class="hidden mx-6 mt-4 rounded-xl px-3.5 py-2.5 text-[12.5px]"></div>
+        <form id="admCreateForm" class="px-6 py-5 bg-[#f7f9fb] border-b border-[#edf1f5] space-y-3.5">
+          <div class="text-[12px] font-semibold text-[#33465a]">Add an account</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label class="block space-y-1">
+              <span class="text-[11.5px] font-medium text-[#4b5d70]">Username</span>
+              <input name="username" placeholder="e.g. ravi.k" required class="axiom-field" autocomplete="off" />
+            </label>
+            <label class="block space-y-1">
+              <span class="text-[11.5px] font-medium text-[#4b5d70]">Full name</span>
+              <input name="display_name" placeholder="e.g. Ravi Kulkarni" class="axiom-field" />
+            </label>
+            <label class="block space-y-1">
+              <span class="text-[11.5px] font-medium text-[#4b5d70]">Temporary password</span>
+              <input name="password" type="password" placeholder="At least 8 characters" required class="axiom-field" autocomplete="new-password" />
+            </label>
+            <label class="block space-y-1">
+              <span class="text-[11.5px] font-medium text-[#4b5d70]">Department ID <span class="text-[#8b9cb0] font-normal">(optional)</span></span>
+              <input name="department_id" placeholder="e.g. DEP01" class="axiom-field font-mono" />
+            </label>
+          </div>
+          <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-0.5">
+            <label class="block space-y-1 sm:w-60">
+              <span class="text-[11.5px] font-medium text-[#4b5d70]">Role</span>
+              <select name="role" class="axiom-field">
+                ${ROLES.map((r) => `<option value="${r.value}">${esc(r.label)}</option>`).join("")}
+              </select>
+            </label>
+            <button type="submit"
+              class="axiom-press px-5 py-2.5 rounded-xl bg-[#1f6b56] hover:bg-[#195947] text-white text-[13px] font-semibold shadow-sm">
+              Create account
+            </button>
+          </div>
         </form>
-        <div id="admList" class="space-y-2 text-[12px]">Loading accounts…</div>
+        <div class="px-6 py-4">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-[12px] font-semibold text-[#33465a]">Active roster</span>
+            <span id="admCount" class="text-[11.5px] text-[#7a8da1] tabular"></span>
+          </div>
+          <div id="admList" class="divide-y divide-[#edf1f5]">Loading accounts…</div>
+        </div>
       `
     );
 
     const msgEl = body.querySelector("#admMsg");
     const listEl = body.querySelector("#admList");
+    const countEl = body.querySelector("#admCount");
+    const selfUsername = (currentAccount && currentAccount.officer_id) || "";
+
     const showMsg = (m, isErr) => {
       msgEl.textContent = m;
       msgEl.className = isErr
-        ? "rounded-lg px-3 py-2 text-[12px] bg-red-50 border border-red-200 text-[#b42318]"
-        : "rounded-lg px-3 py-2 text-[12px] bg-[#e6f4ee] border border-[#1f6b56]/25 text-[#1f6b56]";
+        ? "mx-6 mt-4 rounded-xl px-3.5 py-2.5 text-[12.5px] bg-red-50 border border-red-200 text-[#b42318]"
+        : "mx-6 mt-4 rounded-xl px-3.5 py-2.5 text-[12.5px] bg-[#e6f4ee] border border-[#1f6b56]/25 text-[#1f6b56]";
     };
 
     async function loadList() {
       try {
         const data = await api("/api/admin/officers");
         const items = data.items || [];
+        countEl.textContent = `${items.length} account${items.length === 1 ? "" : "s"}`;
         listEl.innerHTML = items
-          .map(
-            (a) => `
-              <div class="rounded-xl bg-white border border-[#dce5ee] p-3 flex flex-wrap items-center justify-between gap-2">
-                <div class="space-y-0.5 min-w-0">
+          .map((a) => {
+            const isSelf = a.username === selfUsername;
+            return `
+              <div class="py-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div class="min-w-0 flex-1 space-y-1">
                   <div class="flex items-center gap-2 flex-wrap">
-                    <span class="font-semibold text-[#0f1f30]">${esc(a.display_name)}</span>
-                    <span class="font-mono text-[11px] text-[#7a8da1]">@${esc(a.username)}</span>
-                    ${roleBadge(a.role)}
-                    ${a.totp_enabled ? `<span class="text-[10.5px] text-[#1f6b56] font-semibold">2FA ON</span>` : `<span class="text-[10.5px] text-amber-700 font-semibold">2FA PENDING</span>`}
-                    ${a.active ? "" : `<span class="text-[10.5px] text-[#b42318] font-semibold">DISABLED</span>`}
+                    <span class="text-[13.5px] font-semibold text-[#0f1f30]">${esc(a.display_name)}</span>
+                    <span class="font-mono text-[11.5px] text-[#7a8da1]">@${esc(a.username)}</span>
+                    ${isSelf ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#eef3f7] text-[#4b5d70]">You</span>` : ""}
+                    ${a.active ? "" : `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-red-50 text-[#b42318] border border-red-200">Disabled</span>`}
                   </div>
-                  ${a.department_id ? `<div class="text-[11px] text-[#5f7185] font-mono">Dept: ${esc(a.department_id)}</div>` : ""}
+                  <div class="flex items-center gap-2.5 text-[11.5px] text-[#5f7185] flex-wrap">
+                    ${a.totp_enabled ? `<span class="inline-flex items-center gap-1 text-[#1f6b56] font-medium"><span class="w-1.5 h-1.5 rounded-full bg-[#1f7a5c]"></span>2FA active</span>` : `<span class="inline-flex items-center gap-1 text-amber-700 font-medium"><span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span>2FA pending setup</span>`}
+                    ${a.department_id ? `<span class="font-mono text-[#7a8da1]">Dept ${esc(a.department_id)}</span>` : ""}
+                  </div>
                 </div>
-                <div class="flex items-center gap-1.5 shrink-0">
-                  <button type="button" data-act="reset_totp" data-u="${esc(a.username)}" class="px-2.5 py-1 rounded-full border border-[#cfdbe7] hover:bg-slate-50 text-[11px] font-semibold">Reset 2FA</button>
-                  <button type="button" data-act="toggle_active" data-u="${esc(a.username)}" data-active="${a.active ? "1" : "0"}"
-                    class="px-2.5 py-1 rounded-full border border-[#cfdbe7] hover:bg-slate-50 text-[11px] font-semibold">
-                    ${a.active ? "Disable" : "Enable"}
+                <div class="flex items-center gap-2 shrink-0 flex-wrap">
+                  ${
+                    isSelf
+                      ? roleBadge(a.role)
+                      : `<select data-act="role" data-u="${esc(a.username)}" class="rounded-lg bg-[#f7f9fb] border border-[#d5dfe9] px-2 py-1 text-[11.5px] font-medium text-[#0f1f30] focus:outline-none focus:border-[#1f6b56]">
+                          ${ROLES.map((r) => `<option value="${r.value}" ${r.value === a.role ? "selected" : ""}>${esc(r.label)}</option>`).join("")}
+                        </select>`
+                  }
+                  <button type="button" data-act="reset_totp" data-u="${esc(a.username)}"
+                    class="axiom-press px-2.5 py-1 rounded-lg border border-[#d5dfe9] bg-white hover:bg-[#f7f9fb] text-[#33465a] text-[11.5px] font-medium">
+                    Reset 2FA
                   </button>
+                  ${
+                    isSelf
+                      ? ""
+                      : `<button type="button" data-act="toggle_active" data-u="${esc(a.username)}" data-active="${a.active ? "1" : "0"}"
+                          class="axiom-press px-2.5 py-1 rounded-lg border ${a.active ? "border-red-200 text-[#b42318] hover:bg-red-50" : "border-[#1f6b56]/30 text-[#1f6b56] hover:bg-[#e6f4ee]"} bg-white text-[11.5px] font-medium">
+                          ${a.active ? "Disable" : "Enable"}
+                        </button>`
+                  }
                 </div>
               </div>
-            `
-          )
+            `;
+          })
           .join("");
+
+        listEl.querySelectorAll("select[data-act='role']").forEach((sel) => {
+          sel.addEventListener("change", async () => {
+            const u = sel.dataset.u;
+            const role = sel.value;
+            try {
+              await api(`/api/admin/officers/${encodeURIComponent(u)}`, {
+                method: "PATCH",
+                body: JSON.stringify({ role }),
+              });
+              showMsg(`Updated @${u} to ${role}.`, false);
+              loadList();
+            } catch (err) {
+              showMsg(err.message, true);
+              loadList();
+            }
+          });
+        });
+
         listEl.querySelectorAll("button[data-act]").forEach((btn) => {
           btn.addEventListener("click", async () => {
             const u = btn.dataset.u;
@@ -451,7 +562,7 @@
                   method: "PATCH",
                   body: JSON.stringify({ reset_totp: true }),
                 });
-                showMsg(`2FA reset for @${u}. They will re-enroll on next sign-in.`, false);
+                showMsg(`2FA reset for @${u}. They will scan a new QR code on next sign-in.`, false);
               } else {
                 const nextActive = btn.dataset.active !== "1";
                 await api(`/api/admin/officers/${encodeURIComponent(u)}`, {
@@ -467,7 +578,7 @@
           });
         });
       } catch (err) {
-        listEl.innerHTML = `<div class="text-[#b42318]">${esc(err.message)}</div>`;
+        listEl.innerHTML = `<div class="py-4 text-[12.5px] text-[#b42318]">${esc(err.message)}</div>`;
       }
     }
 
