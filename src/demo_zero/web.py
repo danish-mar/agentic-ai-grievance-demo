@@ -397,11 +397,11 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
 
     @app.get("/")
     def index():
-        return render_template("index.html")
+        return render_template("index.html", extension_flags=settings.extension_flags())
 
     @app.get("/console")
     def console_ui():
-        return render_template("console.html")
+        return render_template("console.html", extension_flags=settings.extension_flags())
 
     @app.get("/api/console/summary")
     def api_console_summary():
@@ -489,6 +489,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
     def api_intake():
         if not _rate_ok(_client_ip(), limit=20, window=60):
             return jsonify({"error": "Rate limit exceeded. Please wait a moment and try again."}), 429
+        original_raw_text: str | None = None
         if request.files and "audio" in request.files:
             audio_file = request.files["audio"]
             mime = (audio_file.mimetype or "").split(";", 1)[0].strip().lower()
@@ -529,6 +530,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             if len(raw_text) > MAX_TEXT_CHARS:
                 return jsonify({"error": f"Complaint text exceeds {MAX_TEXT_CHARS} characters."}), 400
 
+            original_raw_text = raw_text
             try:
                 checked_in = db.registry.check_text(raw_text, source="CITIZEN_INPUT")
                 screened_in = checked_in.sanitized_text if checked_in.sanitized_text is not None else raw_text
@@ -544,7 +546,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
 
         return jsonify(
             {
-                "raw_text": res.raw_text,
+                "raw_text": original_raw_text if original_raw_text is not None else res.raw_text,
                 "normalized_english": res.normalized_english,
                 "language": res.language,
                 "broad_location_taluka": res.broad_location_taluka,

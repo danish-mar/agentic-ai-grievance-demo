@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import os
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
 
@@ -11,6 +14,13 @@ from demo_zero.decision import CandidateScore, DecisionResult
 from demo_zero.web import create_app
 
 _MUNICIPAL_CSV_DIR = Path(__file__).resolve().parents[2] / "data" / "municipal_csvs"
+_FT_PG = os.environ.get("FT_PG", "").strip()
+assert not _FT_PG or urlparse(_FT_PG).hostname in ("127.0.0.1", "localhost"), (
+    "FT_PG must point to a local throwaway PostgreSQL instance"
+)
+assert _FT_PG or not os.environ.get("CI"), (
+    "FT_PG is required in CI so PostgreSQL live extension tests are never silently skipped"
+)
 
 
 class StandInDecisionEngine:
@@ -170,13 +180,13 @@ def build_policy_payload(version_id: str) -> dict[str, Any]:
     }
 
 
-def make_live_settings(tmp_path: Path, *, all_on: bool = True) -> Settings:
+def make_live_settings(tmp_path: Path, *, all_on: bool = True, database_url: str = "") -> Settings:
     assert _MUNICIPAL_CSV_DIR.is_dir(), f"Missing municipal CSV fixtures at {_MUNICIPAL_CSV_DIR}"
     return replace(
         Settings.from_env(),
         db_path=tmp_path / ("live_on.db" if all_on else "live_off.db"),
         csv_dir=_MUNICIPAL_CSV_DIR,
-        database_url="",
+        database_url=database_url,
         qdrant_url="",
         embedding_model="local",
         gemini_api_key="",
@@ -195,10 +205,21 @@ def make_live_settings(tmp_path: Path, *, all_on: bool = True) -> Settings:
     )
 
 
-@pytest.fixture
-def live_app(tmp_path: Path) -> dict[str, Any]:
+@pytest.fixture(params=["sqlite", "postgres"])
+def live_app(request: pytest.FixtureRequest, tmp_path: Path) -> dict[str, Any]:
+    db_url = ""
+    if request.param == "postgres":
+        if not _FT_PG:
+            pytest.skip("BLOCKED: FT_PG not set (runs live on postgres:17 in CI)")
+        import psycopg
+
+        temp_db_name = "d1b_" + uuid.uuid4().hex[:10]
+        with psycopg.connect(_FT_PG, autocommit=True) as conn:
+            conn.execute(f"CREATE DATABASE {temp_db_name}")
+        db_url = _FT_PG.rsplit("/", 1)[0] + "/" + temp_db_name
+
     engine = StandInDecisionEngine()
-    settings = make_live_settings(tmp_path, all_on=True)
+    settings = make_live_settings(tmp_path, all_on=True, database_url=db_url)
     app = create_app(settings=settings, decision_engine_override=engine)
     client = app.test_client()
     officer = {"X-Officer-Token": "priya-token"}
@@ -216,4 +237,5 @@ def live_app(tmp_path: Path) -> dict[str, Any]:
         "settings": settings,
         "officer": officer,
         "activate": activate,
+        "backend": request.param,
     }

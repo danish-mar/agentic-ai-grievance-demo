@@ -402,7 +402,17 @@ def _register_e01_routes(bp: Blueprint) -> None:
                     hours=float(body.get("hours") or 0.0),
                     days=float(body.get("days") or 0.0),
                 )
-        return jsonify({"now": now.isoformat(timespec="seconds"), "offset_seconds": ctx.db.clock.get_offset_seconds()})
+            from .intelligence.routes import run_time_checks
+
+            checks = run_time_checks(ctx.db, ctx.registry, ctx.flags)
+        return jsonify(
+            {
+                "now": now.isoformat(timespec="seconds"),
+                "offset_seconds": ctx.db.clock.get_offset_seconds(),
+                "escalations": int(checks.get("escalations", 0)),
+                "reminders": int(checks.get("reminders", 0)),
+            }
+        )
 
 
 def register_extension_blueprints(app: Flask, ctx: ExtensionAppContext) -> dict[str, Blueprint]:
@@ -416,6 +426,11 @@ def register_extension_blueprints(app: Flask, ctx: ExtensionAppContext) -> dict[
     _register_e01_routes(blueprints["governance"])
     _register_e03_routes(blueprints["operations"])
     _register_e04_routes(blueprints["operations"])
+    from .governance.routes import register_routes as register_governance_routes
+    from .intelligence.routes import register_routes as register_intelligence_routes
+
+    register_governance_routes(blueprints["governance"])
+    register_intelligence_routes(blueprints["intelligence"])
     for bp in blueprints.values():
         app.register_blueprint(bp)
     return blueprints

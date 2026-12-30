@@ -38,4 +38,4 @@ jobs:
       - name: Project tests, college data
         env:
           CSV_DIR: tests/data/unseen_college_csvs
-        run: uv run --no-sync pytest -v --ignore=tests/functional
+        run: uv run --no-sync pytest -v --ignore=tests/functional --ignore=tests/extensions/live
