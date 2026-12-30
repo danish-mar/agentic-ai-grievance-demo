@@ -136,70 +136,74 @@
       "</label>" +
       "</div>" +
       '<style>' +
-      '@keyframes d5VoxelPop{0%{opacity:.08;transform:scale(.38)}65%{opacity:1;transform:scale(1.09)}100%{opacity:1;transform:scale(1)}}' +
-      '@keyframes d5PipeFlow{to{stroke-dashoffset:-28}}' +
-      '@keyframes d5Glow{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,.42)}50%{box-shadow:0 0 0 8px rgba(16,185,129,0)}}' +
-      '.d5-stage{position:relative;border-radius:14px;background:radial-gradient(circle at 50% 45%,#0f172a 0%,#020617 100%);border:1px solid #1e293b;padding:18px;overflow:hidden}' +
-      '.d5-pipe{fill:none;stroke:#1e293b;stroke-width:3;stroke-linecap:round;transition:stroke .35s ease}' +
-      '.d5-pipe.is-ready{stroke:#10b981;stroke-dasharray:8 6;animation:d5PipeFlow .9s linear infinite}' +
+      '@keyframes d5PipeFlow{to{stroke-dashoffset:-24}}' +
+      '@keyframes d5Rise{0%{transform:translateY(0) scale(.6);opacity:0}30%{opacity:.9}100%{transform:translateY(-24px) scale(1.1);opacity:0}}' +
+      '.d5-stage{position:relative;border-radius:14px;background:linear-gradient(180deg,#0f172a 0%,#0b1220 100%);border:1px solid #1e293b;padding:20px;overflow:hidden}' +
+      '.d5-pipe{fill:none;stroke:#1e293b;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;transition:stroke .35s ease}' +
+      '.d5-pipe.is-ready{stroke:#10b981;stroke-dasharray:6 6;animation:d5PipeFlow .85s linear infinite}' +
       '.d5-pipe.is-done{stroke:#34d399;stroke-dasharray:none;animation:none}' +
       '.d5-pipe.is-err{stroke:#ef4444;stroke-dasharray:none;animation:none}' +
-      '.d5-drop-card{position:relative;z-index:2;border:1.5px dashed #334155;background:rgba(15,23,42,.92);border-radius:12px;padding:11px 12px;cursor:pointer;transition:all .22s cubic-bezier(.22,1,.36,1);user-select:none}' +
-      '.d5-drop-card:hover,.d5-drop-card.is-drag{border-color:#34d399;background:rgba(16,185,129,.1);transform:translateY(-1px)}' +
-      '.d5-drop-card.is-ready{border-style:solid;border-color:#10b981;background:rgba(16,185,129,.12);animation:d5Glow 1.8s ease 2}' +
+      '.d5-drop-card{position:relative;z-index:2;border:1.5px dashed #334155;background:rgba(15,23,42,.95);border-radius:12px;padding:10px 11px;cursor:pointer;transition:all .22s cubic-bezier(.22,1,.36,1);user-select:none}' +
+      '.d5-drop-card:hover,.d5-drop-card.is-drag{border-color:#34d399;background:rgba(16,185,129,.1);transform:translateY(-2px)}' +
+      '.d5-drop-card.is-ready{border-style:solid;border-color:#10b981;background:rgba(16,185,129,.12);box-shadow:0 0 18px rgba(16,185,129,.16)}' +
       '.d5-drop-card.is-err{border-style:solid;border-color:#ef4444;background:rgba(239,68,68,.14)}' +
-      '.d5-core{position:relative;z-index:2;border:1.5px solid #334155;background:rgba(15,23,42,.95);border-radius:14px;padding:12px;display:flex;flex-direction:column;align-items:center;gap:8px;transition:all .28s ease}' +
-      '.d5-core.is-armed{border-color:#10b981;box-shadow:0 0 28px rgba(16,185,129,.18)}' +
-      '.d5-voxel{width:16px;height:16px;border-radius:3px;background:#1e293b;border:1px solid #334155;transition:background .18s ease}' +
-      '.d5-voxel.t-sky{background:linear-gradient(135deg,#38bdf8,#0284c7);border-color:#7dd3fc;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
-      '.d5-voxel.t-leaf{background:linear-gradient(135deg,#22c55e,#15803d);border-color:#86efac;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
-      '.d5-voxel.t-grass{background:linear-gradient(180deg,#4ade80 0%,#4ade80 35%,#92400e 36%,#78350f 100%);border-color:#86efac;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
-      '.d5-voxel.t-wood{background:linear-gradient(135deg,#a16207,#713f12);border-color:#ca8a04;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
-      '.d5-voxel.t-stone{background:linear-gradient(135deg,#94a3b8,#475569);border-color:#cbd5e1;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
-      '.d5-voxel.t-ore{background:linear-gradient(135deg,#10b981,#047857);border-color:#6ee7b7;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
-      '.d5-voxel.is-err{background:linear-gradient(135deg,#ef4444,#991b1b);border-color:#fca5a5}' +
+      '.d5-brew-core{position:relative;z-index:2;width:100%;max-width:340px;margin:0 auto;border:1.5px solid #334155;background:#0f172a;border-radius:14px;padding:14px 18px;overflow:hidden;transition:border-color .28s ease,box-shadow .28s ease}' +
+      '.d5-brew-core.is-armed{border-color:#10b981;box-shadow:0 0 28px rgba(16,185,129,.22)}' +
+      '.d5-brew-core.is-err{border-color:#ef4444;box-shadow:0 0 24px rgba(239,68,68,.22)}' +
+      '.d5-liquid{position:absolute;inset:auto 0 0 0;height:0%;background:linear-gradient(180deg,rgba(52,211,153,.28) 0%,rgba(16,185,129,.42) 100%);transition:height 520ms cubic-bezier(.22,1,.36,1);pointer-events:none}' +
+      '.d5-liquid.is-err{background:linear-gradient(180deg,rgba(248,113,113,.25) 0%,rgba(220,38,38,.4) 100%)}' +
+      '.d5-bubbles{position:absolute;inset:0;pointer-events:none;opacity:0;transition:opacity .25s ease}' +
+      '.d5-brew-core.is-brewing .d5-bubbles{opacity:1}' +
+      '.d5-bubble{position:absolute;bottom:8px;width:5px;height:5px;border-radius:99px;background:#6ee7b7;animation:d5Rise 1.15s ease-in infinite}' +
       '.d5-prog-fill{height:100%;width:0%;border-radius:99px;background:linear-gradient(90deg,#10b981,#34d399,#22d3ee);transition:width 360ms cubic-bezier(.22,1,.36,1)}' +
       '.d5-term{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.55;background:#020617;border:1px solid #1e293b;border-radius:10px;padding:10px 12px;max-height:150px;overflow-y:auto;color:#cbd5e1}' +
-      '@media (prefers-reduced-motion:reduce){.d5-pipe.is-ready,.d5-drop-card.is-ready,.d5-voxel{animation:none !important}.d5-prog-fill,.d5-drop-card{transition:none !important}}' +
+      '@media (prefers-reduced-motion:reduce){.d5-pipe.is-ready,.d5-bubble{animation:none !important}.d5-prog-fill,.d5-liquid,.d5-drop-card{transition:none !important}}' +
       '</style>' +
       '<div data-d5-visualizer class="d5-stage space-y-3">' +
-      '<div class="relative grid grid-cols-1 md:grid-cols-3 gap-6 items-center">' +
-      '<svg data-d5-pipes-svg class="hidden md:block absolute inset-0 w-full h-full pointer-events-none" style="z-index:3;overflow:visible">' +
+      '<div class="relative">' +
+      '<svg data-d5-pipes-svg class="hidden sm:block absolute inset-0 w-full h-full pointer-events-none" style="z-index:1;overflow:visible">' +
       '<path data-d5-pipe="departments" class="d5-pipe" d="" />' +
       '<path data-d5-pipe="categories" class="d5-pipe" d="" />' +
       '<path data-d5-pipe="local_rules" class="d5-pipe" d="" />' +
       '<path data-d5-pipe="fields" class="d5-pipe" d="" />' +
       "</svg>" +
-      '<div class="space-y-4">' +
+      '<div class="relative z-[2] grid grid-cols-2 md:grid-cols-4 gap-3">' +
       '<label data-d5-card="departments" class="d5-drop-card block text-slate-200">' +
       '<input data-d5-csv="departments" type="file" accept=".csv,text/csv" class="hidden" />' +
-      '<div class="flex items-center justify-between gap-2"><span class="font-mono text-[11px] font-bold">department_directory.csv</span><span data-d5-badge="departments" class="text-[10px] font-mono text-slate-400">DROP</span></div>' +
-      '<div data-d5-meta="departments" class="mt-1 text-[10.5px] text-slate-400">Click or drop CSV</div>' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">departments.csv</span><span data-d5-badge="departments" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
+      '<div data-d5-meta="departments" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
       "</label>" +
       '<label data-d5-card="categories" class="d5-drop-card block text-slate-200">' +
       '<input data-d5-csv="categories" type="file" accept=".csv,text/csv" class="hidden" />' +
-      '<div class="flex items-center justify-between gap-2"><span class="font-mono text-[11px] font-bold">category_master.csv</span><span data-d5-badge="categories" class="text-[10px] font-mono text-slate-400">DROP</span></div>' +
-      '<div data-d5-meta="categories" class="mt-1 text-[10.5px] text-slate-400">Click or drop CSV</div>' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">categories.csv</span><span data-d5-badge="categories" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
+      '<div data-d5-meta="categories" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
       "</label>" +
-      "</div>" +
-      '<div data-d5-core class="d5-core">' +
-      '<div class="text-[10.5px] font-mono font-bold uppercase tracking-widest text-emerald-300">RAG · Policy World</div>' +
-      '<div data-d5-grid class="grid grid-cols-6 gap-1 p-2 rounded-lg border border-slate-800 bg-slate-950/90">' +
-      Array.from({ length: 36 }).map(function (_, i) { return '<div class="d5-voxel" data-v="' + i + '"></div>'; }).join("") +
-      "</div>" +
-      '<div data-d5-stage class="font-mono text-[10.5px] text-slate-400 text-center">Waiting for 4 CSV pipes (0/4)</div>' +
-      "</div>" +
-      '<div class="space-y-4">' +
       '<label data-d5-card="local_rules" class="d5-drop-card block text-slate-200">' +
       '<input data-d5-csv="local_rules" type="file" accept=".csv,text/csv" class="hidden" />' +
-      '<div class="flex items-center justify-between gap-2"><span class="font-mono text-[11px] font-bold">local_rules.csv</span><span data-d5-badge="local_rules" class="text-[10px] font-mono text-slate-400">DROP</span></div>' +
-      '<div data-d5-meta="local_rules" class="mt-1 text-[10.5px] text-slate-400">Click or drop CSV</div>' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">local_rules.csv</span><span data-d5-badge="local_rules" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
+      '<div data-d5-meta="local_rules" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
       "</label>" +
       '<label data-d5-card="fields" class="d5-drop-card block text-slate-200">' +
       '<input data-d5-csv="fields" type="file" accept=".csv,text/csv" class="hidden" />' +
-      '<div class="flex items-center justify-between gap-2"><span class="font-mono text-[11px] font-bold">fields.csv</span><span data-d5-badge="fields" class="text-[10px] font-mono text-slate-400">DROP</span></div>' +
-      '<div data-d5-meta="fields" class="mt-1 text-[10.5px] text-slate-400">Click or drop CSV</div>' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">fields.csv</span><span data-d5-badge="fields" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
+      '<div data-d5-meta="fields" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
       "</label>" +
+      "</div>" +
+      '<div class="h-12 hidden sm:block"></div>' +
+      '<div data-d5-core class="d5-brew-core text-center">' +
+      '<div data-d5-liquid class="d5-liquid"></div>' +
+      '<div class="d5-bubbles">' +
+      '<span class="d5-bubble" style="left:18%;animation-delay:0s"></span>' +
+      '<span class="d5-bubble" style="left:36%;animation-delay:.35s"></span>' +
+      '<span class="d5-bubble" style="left:54%;animation-delay:.18s"></span>' +
+      '<span class="d5-bubble" style="left:71%;animation-delay:.52s"></span>' +
+      '<span class="d5-bubble" style="left:85%;animation-delay:.28s"></span>' +
+      "</div>" +
+      '<div class="relative z-[2] space-y-1">' +
+      '<div class="text-[10.5px] font-mono font-bold uppercase tracking-widest text-emerald-300">RAG · Policy Core</div>' +
+      '<div data-d5-stage class="font-mono text-[12px] font-semibold text-white">Waiting for 4 CSV pipes (0/4)</div>' +
+      '<div class="text-[10px] font-mono text-slate-400">All 4 flow downward → validate → brew live</div>' +
+      "</div>" +
       "</div>" +
       "</div>" +
       '<div class="space-y-1.5">' +
@@ -352,32 +356,27 @@
       const svgRect = svgEl.getBoundingClientRect();
       if (!svgRect.width || !svgRect.height) return;
       const coreRect = coreEl.getBoundingClientRect();
-      const coreMidY = coreRect.top + coreRect.height / 2 - svgRect.top;
+      const coreTop = coreRect.top - svgRect.top;
       const coreLeft = coreRect.left - svgRect.left;
-      const coreRight = coreRect.right - svgRect.left;
-      const targets = {
-        departments: { side: "left", yOff: -34 },
-        categories: { side: "left", yOff: 34 },
-        local_rules: { side: "right", yOff: -34 },
-        fields: { side: "right", yOff: 34 },
-      };
-      csvKeys.forEach(function (k) {
+      const coreWidth = coreRect.width;
+      const slots = [0.2, 0.4, 0.6, 0.8];
+      csvKeys.forEach(function (k, idx) {
         const card = container.querySelector('[data-d5-card="' + k + '"]');
         const pipe = container.querySelector('[data-d5-pipe="' + k + '"]');
         if (!card || !pipe) return;
         const r = card.getBoundingClientRect();
-        const t = targets[k];
-        const x1 = (t.side === "left" ? r.right : r.left) - svgRect.left;
-        const y1 = r.top + r.height / 2 - svgRect.top;
-        const x2 = t.side === "left" ? coreLeft : coreRight;
-        const y2 = coreMidY + t.yOff;
-        const cx = (x1 + x2) / 2;
+        const x1 = r.left + r.width / 2 - svgRect.left;
+        const y1 = r.bottom - svgRect.top;
+        const x2 = coreLeft + coreWidth * slots[idx];
+        const y2 = coreTop;
+        const midY = (y1 + y2) / 2;
+        // Crisp modern Brewing-Stand orthogonal-rounded conduit
         pipe.setAttribute(
           "d",
           "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
-          " C " + cx.toFixed(1) + " " + y1.toFixed(1) + ", " +
-          cx.toFixed(1) + " " + y2.toFixed(1) + ", " +
-          x2.toFixed(1) + " " + y2.toFixed(1)
+          " L " + x1.toFixed(1) + " " + midY.toFixed(1) +
+          " L " + x2.toFixed(1) + " " + midY.toFixed(1) +
+          " L " + x2.toFixed(1) + " " + y2.toFixed(1)
         );
       });
     }
@@ -437,11 +436,12 @@
       if (!statusEl || !feedbackEl) return;
       feedbackEl.classList.add("hidden");
       feedbackEl.innerHTML = "";
-      const voxels = visEl ? Array.from(visEl.querySelectorAll(".d5-voxel")) : [];
-      voxels.forEach(function (v) { v.className = "d5-voxel"; });
+      const liquidEl = container.querySelector("[data-d5-liquid]");
+      if (liquidEl) { liquidEl.classList.remove("is-err"); liquidEl.style.height = "38%"; }
+      if (coreEl) { coreEl.classList.remove("is-err"); coreEl.classList.add("is-brewing", "is-armed"); }
       setProgress(65, "Validating schema, foreign keys & safety guards…");
       termLog("$ POST /api/governance/policies/activate (" + (parsed.version_id || "?") + ")", "info");
-      if (stageEl) stageEl.textContent = "Validating all 4 CSVs…";
+      if (stageEl) stageEl.textContent = "Brewing & validating 4 CSVs…";
       if (triggerBtn) triggerBtn.disabled = true;
       try {
         const res = await Ext.api("/api/governance/policies/activate", {
@@ -449,27 +449,18 @@
           headers: authHeaders(),
           body: JSON.stringify(parsed),
         });
-        setProgress(85, "All 4 verified! Generating RAG policy world…");
-        termLog("validation OK · building 6x6 world & reloading classifier…", "ok");
+        setProgress(88, "All 4 verified! Finalizing live policy core…");
+        if (liquidEl) liquidEl.style.height = "78%";
+        termLog("validation OK · sealing policy core & reloading classifier…", "ok");
         csvKeys.forEach(function (k) {
           const pipe = container.querySelector('[data-d5-pipe="' + k + '"]');
           if (pipe) { pipe.classList.remove("is-ready", "is-err"); pipe.classList.add("is-done"); }
         });
-        if (stageEl) stageEl.textContent = "Generating world chunks…";
-        await new Promise(function (resolve) {
-          let step = 0;
-          const t = setInterval(function () {
-            if (step < voxels.length) {
-              voxels[step].className = "d5-voxel " + (WORLD_MAP[step] || "t-stone");
-              step++;
-            } else {
-              clearInterval(t);
-              resolve();
-            }
-          }, 38);
-        });
-        setProgress(100, "World built · " + (res.version_id || "LIVE") + " is active!");
-        if (stageEl) stageEl.textContent = "✓ World live · " + (res.version_id || "ACTIVE");
+        await new Promise(function (resolve) { setTimeout(resolve, 420); });
+        if (liquidEl) liquidEl.style.height = "100%";
+        if (coreEl) coreEl.classList.remove("is-brewing");
+        setProgress(100, "Policy core ready · " + (res.version_id || "LIVE") + " is active!");
+        if (stageEl) stageEl.textContent = "✓ Live · " + (res.version_id || "ACTIVE");
         termLog(
           "LIVE: " + res.version_id + " (" + (res.departments_upserted ?? 0) + " depts, " +
           (res.categories_upserted ?? 0) + " cats, " + (res.open_tickets_reevaluated ?? 0) + " open checked, " +
@@ -501,7 +492,8 @@
           }, 2200);
         }
       } catch (err) {
-        voxels.forEach(function (v) { v.className = "d5-voxel is-err"; });
+        if (liquidEl) { liquidEl.classList.add("is-err"); liquidEl.style.height = "100%"; }
+        if (coreEl) { coreEl.classList.remove("is-brewing", "is-armed"); coreEl.classList.add("is-err"); }
         csvKeys.forEach(function (k) {
           const pipe = container.querySelector('[data-d5-pipe="' + k + '"]');
           if (pipe) { pipe.classList.remove("is-ready", "is-done"); pipe.classList.add("is-err"); }
