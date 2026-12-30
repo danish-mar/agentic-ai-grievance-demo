@@ -2618,6 +2618,9 @@ class GrievanceDB:
             LEFT JOIN incident_groups ig ON g.incident_group_id = ig.group_id
             {where_sql}
             ORDER BY CASE g.data_origin WHEN 'LIVE_DEMO' THEN 0 ELSE 1 END,
+                     g.disputed DESC,
+                     g.sla_alert DESC,
+                     g.sensitive DESC,
                      COALESCE(g.submitted_at, g.submission_date) DESC,
                      g.grievance_id DESC
             LIMIT ?
