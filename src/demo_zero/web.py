@@ -452,7 +452,11 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         if denied:
             return denied
         with lock:
-            items = db.list_overdue_tickets(limit=_safe_limit(request.args.get("limit"), default=60, max_val=200))
+            items = db.list_overdue_tickets(
+                limit=_safe_limit(request.args.get("limit"), default=60, max_val=200),
+                triage_limit_hours=settings.triage_limit_hours,
+                include_held=bool(settings.enable_ext_07_escalation_ladder),
+            )
         return jsonify({"items": items})
 
     @app.get("/api/meta")
