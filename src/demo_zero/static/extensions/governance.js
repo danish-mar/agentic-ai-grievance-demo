@@ -163,12 +163,12 @@
       '@media (prefers-reduced-motion:reduce){.d5-pipe.is-ready,.d5-drop-card.is-ready,.d5-voxel{animation:none !important}.d5-prog-fill,.d5-drop-card{transition:none !important}}' +
       '</style>' +
       '<div data-d5-visualizer class="d5-stage space-y-3">' +
-      '<div class="relative grid grid-cols-1 md:grid-cols-3 gap-4 items-center">' +
-      '<svg class="hidden md:block absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 600 220" preserveAspectRatio="none">' +
-      '<path data-d5-pipe="departments" class="d5-pipe" d="M 190 50 C 260 50, 250 110, 265 110" />' +
-      '<path data-d5-pipe="categories" class="d5-pipe" d="M 190 170 C 260 170, 250 110, 265 110" />' +
-      '<path data-d5-pipe="local_rules" class="d5-pipe" d="M 410 50 C 340 50, 350 110, 335 110" />' +
-      '<path data-d5-pipe="fields" class="d5-pipe" d="M 410 170 C 340 170, 350 110, 335 110" />' +
+      '<div class="relative grid grid-cols-1 md:grid-cols-3 gap-6 items-center">' +
+      '<svg data-d5-pipes-svg class="hidden md:block absolute inset-0 w-full h-full pointer-events-none" style="z-index:3;overflow:visible">' +
+      '<path data-d5-pipe="departments" class="d5-pipe" d="" />' +
+      '<path data-d5-pipe="categories" class="d5-pipe" d="" />' +
+      '<path data-d5-pipe="local_rules" class="d5-pipe" d="" />' +
+      '<path data-d5-pipe="fields" class="d5-pipe" d="" />' +
       "</svg>" +
       '<div class="space-y-4">' +
       '<label data-d5-card="departments" class="d5-drop-card block text-slate-200">' +
@@ -346,6 +346,44 @@
 
     const csvKeys = ["departments", "categories", "local_rules", "fields"];
 
+    function layoutPipes() {
+      const svgEl = container.querySelector("[data-d5-pipes-svg]");
+      if (!svgEl || !coreEl) return;
+      const svgRect = svgEl.getBoundingClientRect();
+      if (!svgRect.width || !svgRect.height) return;
+      const coreRect = coreEl.getBoundingClientRect();
+      const coreMidY = coreRect.top + coreRect.height / 2 - svgRect.top;
+      const coreLeft = coreRect.left - svgRect.left;
+      const coreRight = coreRect.right - svgRect.left;
+      const targets = {
+        departments: { side: "left", yOff: -34 },
+        categories: { side: "left", yOff: 34 },
+        local_rules: { side: "right", yOff: -34 },
+        fields: { side: "right", yOff: 34 },
+      };
+      csvKeys.forEach(function (k) {
+        const card = container.querySelector('[data-d5-card="' + k + '"]');
+        const pipe = container.querySelector('[data-d5-pipe="' + k + '"]');
+        if (!card || !pipe) return;
+        const r = card.getBoundingClientRect();
+        const t = targets[k];
+        const x1 = (t.side === "left" ? r.right : r.left) - svgRect.left;
+        const y1 = r.top + r.height / 2 - svgRect.top;
+        const x2 = t.side === "left" ? coreLeft : coreRight;
+        const y2 = coreMidY + t.yOff;
+        const cx = (x1 + x2) / 2;
+        pipe.setAttribute(
+          "d",
+          "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
+          " C " + cx.toFixed(1) + " " + y1.toFixed(1) + ", " +
+          cx.toFixed(1) + " " + y2.toFixed(1) + ", " +
+          x2.toFixed(1) + " " + y2.toFixed(1)
+        );
+      });
+    }
+    requestAnimationFrame(function () { requestAnimationFrame(layoutPipes); });
+    window.addEventListener("resize", layoutPipes);
+
     async function handleFileSelected(key, file) {
       if (!file) return;
       const card = container.querySelector('[data-d5-card="' + key + '"]');
@@ -371,6 +409,7 @@
       setProgress(readyCount * 15, readyCount === 4 ? "All 4 pipes charged — ready to build RAG world!" : "Loaded " + readyCount + "/4 CSV pipes…");
       if (stageEl) stageEl.textContent = readyCount === 4 ? "All 4 pipes ready · click Build" : "Waiting for 4 CSV pipes (" + readyCount + "/4)";
       if (coreEl) coreEl.classList.toggle("is-armed", readyCount === 4);
+      layoutPipes();
     }
 
     csvKeys.forEach(function (k) {
