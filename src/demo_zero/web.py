@@ -167,6 +167,9 @@ def serialize_officer_ticket(g: dict[str, Any]) -> dict[str, Any]:
 
 def create_app(settings: Settings | None = None, decision_engine_override: DecisionEngine | None = None) -> Flask:
     app = Flask(__name__, template_folder="templates")
+    app.secret_key = os.getenv("FLASK_SECRET_KEY", "").strip() or secrets.token_hex(32)
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
 
     @app.errorhandler(413)
@@ -230,12 +233,17 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         print(f"[auth] Generated OFFICER_API_TOKEN for duty_officer: {gen_tok}", flush=True)
 
     def _authenticated_officer() -> str | None:
+        from flask import session
+
         provided = (request.headers.get("X-Officer-Token") or "").strip()
-        if not provided:
+        if provided:
+            for officer_id, expected in officer_tokens.items():
+                if expected and hmac.compare_digest(provided, expected):
+                    return officer_id
             return None
-        for officer_id, expected in officer_tokens.items():
-            if expected and hmac.compare_digest(provided, expected):
-                return officer_id
+        sess_officer = str(session.get("officer_id") or "").strip()
+        if sess_officer and sess_officer in officer_tokens:
+            return sess_officer
         return None
 
     def _is_officer() -> bool:
@@ -968,10 +976,23 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         authenticated_officer=_authenticated_officer,
         require_ticket_or_officer=_require_ticket_or_officer,
     )
+    from .auth import create_auth_blueprint
+
+    app.register_blueprint(
+        create_auth_blueprint(
+            officer_tokens=officer_tokens,
+            senior_officers=settings.senior_officers,
+            authenticated_officer=_authenticated_officer,
+        )
+    )
     from .exports import create_export_blueprint
 
     app.register_blueprint(create_export_blueprint(db=db, lock=lock, require_officer=_require_officer))
     register_extension_blueprints(app, ext_ctx)
+
+    from .video_uploads import register_video_blueprint
+
+    register_video_blueprint(app, db=db, require_ticket_or_officer=_require_ticket_or_officer)
 
     return app
 
