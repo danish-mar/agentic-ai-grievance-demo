@@ -119,6 +119,13 @@ class Settings:
     enable_dup_time_window: bool = True
     dup_window_days: int = 7
     langfuse_public_traces: bool = False
+    enable_ext_01_live_policy: bool = False
+    enable_ext_02_prompt_injection: bool = False
+    enable_ext_03_dept_dependencies: bool = False
+    enable_ext_04_field_verification: bool = False
+    enable_ext_05_offline_resilience: bool = False
+    enable_ext_06_recurring_hotspots: bool = False
+    enable_ext_07_escalation_ladder: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -186,7 +193,26 @@ class Settings:
             enable_dup_time_window=_parse_bool_env("ENABLE_DUP_TIME_WINDOW", True),
             dup_window_days=_parse_positive_int_env("DUP_WINDOW_DAYS", 7),
             langfuse_public_traces=_parse_bool_env("LANGFUSE_PUBLIC_TRACES", False),
+            enable_ext_01_live_policy=_parse_bool_env("ENABLE_EXT_01_LIVE_POLICY", False),
+            enable_ext_02_prompt_injection=_parse_bool_env("ENABLE_EXT_02_PROMPT_INJECTION", False),
+            enable_ext_03_dept_dependencies=_parse_bool_env("ENABLE_EXT_03_DEPT_DEPENDENCIES", False),
+            enable_ext_04_field_verification=_parse_bool_env("ENABLE_EXT_04_FIELD_VERIFICATION", False),
+            enable_ext_05_offline_resilience=_parse_bool_env("ENABLE_EXT_05_OFFLINE_RESILIENCE", False),
+            enable_ext_06_recurring_hotspots=_parse_bool_env("ENABLE_EXT_06_RECURRING_HOTSPOTS", False),
+            enable_ext_07_escalation_ladder=_parse_bool_env("ENABLE_EXT_07_ESCALATION_LADDER", False),
         )
+
+    def extension_flags(self) -> dict[str, bool]:
+        """Return per-extension on/off flags keyed by E01..E07."""
+        return {
+            "E01": self.enable_ext_01_live_policy,
+            "E02": self.enable_ext_02_prompt_injection,
+            "E03": self.enable_ext_03_dept_dependencies,
+            "E04": self.enable_ext_04_field_verification,
+            "E05": self.enable_ext_05_offline_resilience,
+            "E06": self.enable_ext_06_recurring_hotspots,
+            "E07": self.enable_ext_07_escalation_ladder,
+        }
 
     def missing_keys(self, require_xkiro: bool = True, require_gemini: bool | None = None) -> list[str]:
         if require_gemini is None:
