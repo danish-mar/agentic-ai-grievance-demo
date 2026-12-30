@@ -100,7 +100,18 @@ def process_confirmed_grievance(
     # Screen untrusted citizen text via extension hook before any AI call; keep blocked instructions out.
     raw_check = ext.check_text(raw_text, source="CITIZEN_INPUT")
     norm_check = ext.check_text(normalized_english, source="CITIZEN_INPUT")
-    save_extra["security_results"] = [r for r in (raw_check, norm_check) if r.flagged]
+    # Dedupe so one submission containing the attack in both raw_text and normalized_english saves exactly one event.
+    flagged_checks = [r for r in (raw_check, norm_check) if r.flagged]
+    if len(flagged_checks) > 1:
+        from dataclasses import replace as _dc_replace
+
+        merged_codes = tuple(sorted({c for r in flagged_checks for c in r.risk_codes}))
+        merged_blocked = " | ".join(dict.fromkeys(r.blocked_instruction for r in flagged_checks if r.blocked_instruction))
+        save_extra["security_results"] = [
+            _dc_replace(flagged_checks[0], risk_codes=merged_codes, blocked_instruction=merged_blocked)
+        ]
+    else:
+        save_extra["security_results"] = flagged_checks
     screened_raw = raw_check.sanitized_text if raw_check.sanitized_text is not None else raw_text
     screened_norm = norm_check.sanitized_text if norm_check.sanitized_text is not None else normalized_english
     input_risk_codes = tuple(sorted(set(raw_check.risk_codes) | set(norm_check.risk_codes)))

@@ -879,6 +879,7 @@
 
     initMeta();
   </script>
+  <script>window.AXIOM_EXT_FLAGS = {{ (extension_flags or {}) | tojson }};</script>
   <script src="/static/extensions/loader.js"></script>
   <script src="/static/extensions/intelligence.js"></script>
   <script src="/static/extensions/governance.js"></script>

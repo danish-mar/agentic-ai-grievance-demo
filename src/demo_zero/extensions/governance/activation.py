@@ -99,7 +99,7 @@ class PolicyActivationService:
         meta_map = {
             str(r[0]): {
                 "required_fields": str(r[1] or ""),
-                "evidence_mode": str(r[2] or "officer_note"),
+                "evidence_mode": str(r[2] or ""),
                 "escalation_hours": str(r[3] or "24|12"),
             }
             for r in meta_rows
@@ -120,7 +120,7 @@ class PolicyActivationService:
                     "identity_hiding": "True" if int(c.get("identity_hiding") or 0) else "False",
                     "auto_resolution_allowed": "True" if int(c.get("auto_resolution_allowed") or 0) else "False",
                     "required_fields": meta.get("required_fields", ""),
-                    "evidence_mode": meta.get("evidence_mode", "officer_note"),
+                    "evidence_mode": meta.get("evidence_mode", ""),
                     "escalation_hours": meta.get("escalation_hours", "24|12"),
                 }
             )
@@ -355,7 +355,7 @@ class PolicyActivationService:
                         snapshot.version_id,
                         c["category_id"],
                         c.get("required_fields", ""),
-                        (c.get("evidence_mode") or "officer_note").strip().lower(),
+                        (c.get("evidence_mode") or "").strip().lower(),
                         (c.get("escalation_hours") or "24|12").strip(),
                     ),
                 )

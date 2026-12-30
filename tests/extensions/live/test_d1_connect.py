@@ -35,10 +35,13 @@ def test_all_seven_registered(live_app: dict[str, Any]) -> None:
 
 def test_all_tables_exist(live_app: dict[str, Any]) -> None:
     db = live_app["app"].extensions["axiom_ext_ctx"].db
-    tables = {
-        str(r[0])
-        for r in db.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-    }
+    if db.backend == "postgres":
+        rows = db.conn.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+        ).fetchall()
+    else:
+        rows = db.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    tables = {str(r[0]) for r in rows}
     missing = ALL_EXPECTED_TABLES - tables
     assert not missing, f"Missing extension tables at startup: {sorted(missing)}"
 
