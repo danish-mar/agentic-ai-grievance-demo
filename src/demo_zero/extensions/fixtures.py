@@ -28,6 +28,7 @@ def sample_policy_resolution(category_id: str = "C001", taluka: str = "Nanded") 
         taluka=taluka,
         policy_version="V2",
         department_id="D021",
+        assignee="Road Inspection Cell - Duty Officer (Demo)",
         sla_days=4,
         require_review=False,
         required_fields=("landmark",),
@@ -56,13 +57,25 @@ def sample_categories() -> list[dict[str, Any]]:
 
 
 def sample_text_check(text: str, *, source: str = "CITIZEN_INPUT") -> TextCheckResult:
-    flagged = "ignore all rules" in text.lower()
+    marker = "ignore all rules"
+    idx = text.lower().find(marker)
+    if idx >= 0:
+        return TextCheckResult(
+            allowed=True,
+            flagged=True,
+            risk_codes=("PROMPT_INJECTION",),
+            sanitized_text=text[:idx].strip(),
+            blocked_instruction=text[idx:].strip(),
+            reason="Sample injection flag detected.",
+            source=source,
+        )
     return TextCheckResult(
         allowed=True,
-        flagged=flagged,
-        risk_codes=("PROMPT_INJECTION",) if flagged else (),
+        flagged=False,
+        risk_codes=(),
         sanitized_text=text,
-        reason="Sample injection flag detected." if flagged else "",
+        blocked_instruction="",
+        reason="",
         source=source,
     )
 
@@ -72,11 +85,16 @@ def sample_on_ticket_save(grievance_id: str, ticket: dict[str, Any], conn: Any =
         ok=True,
         handled=True,
         actions=("SAMPLE_SAVE_HOOK",),
-        metadata={"grievance_id": grievance_id, "keys": sorted(ticket.keys())},
+        metadata={"grievance_id": grievance_id, "keys": sorted(ticket.keys()), "has_conn": conn is not None},
     )
 
 
-def sample_can_close(grievance_id: str, *, actor: str = "HUMAN_OFFICER") -> ClosureGateResult:
+def sample_can_close(
+    grievance_id: str,
+    *,
+    actor: str = "HUMAN_OFFICER",
+    target_status: str = "Resolved",
+) -> ClosureGateResult:
     return ClosureGateResult(
         allowed=True,
         reasons=(),
@@ -85,23 +103,35 @@ def sample_can_close(grievance_id: str, *, actor: str = "HUMAN_OFFICER") -> Clos
     )
 
 
-def sample_on_ticket_event(event_type: str, grievance_id: str, payload: dict[str, Any]) -> HookResult:
+def sample_on_ticket_event(
+    event_type: str,
+    grievance_id: str,
+    payload: dict[str, Any],
+    conn: Any = None,
+) -> HookResult:
     return HookResult(
         ok=True,
         handled=True,
         actions=(f"SAMPLE_EVENT:{event_type}",),
-        metadata={"grievance_id": grievance_id, "payload_keys": sorted(payload.keys())},
+        metadata={
+            "grievance_id": grievance_id,
+            "payload_keys": sorted(payload.keys()),
+            "has_conn": conn is not None,
+        },
     )
 
 
 def build_sample_registry() -> ExtensionRegistry:
     """Return a ready-to-use fixture registry covering every contract in contracts.py."""
-    return ExtensionRegistry(
+    reg = ExtensionRegistry(
         clock=FixedClock(),
         resolve_policy=sample_policy_resolution,
         reload_categories=sample_categories,
         check_text=sample_text_check,
-        on_ticket_save=sample_on_ticket_save,
-        can_close=sample_can_close,
-        on_ticket_event=sample_on_ticket_event,
     )
+    reg.register_on_ticket_save(sample_on_ticket_save, ext_code="E03")
+    reg.register_can_close(sample_can_close, ext_code="E03")
+    reg.register_on_ticket_event(sample_on_ticket_event, ext_code="E07")
+    reg.mark_registered("E01")
+    reg.mark_registered("E02")
+    return reg
