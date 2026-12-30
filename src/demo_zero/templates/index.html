@@ -226,6 +226,8 @@
       </div>
     </section>
 
+    <div id="ext-citizen-form-slot" data-ext-slot="citizen-form" class="hidden space-y-3"></div>
+
     <!-- STEP 2: EDITABLE CONFIRMATION CARD (Shown after Analyze) -->
     <section id="confirmCard" class="hidden fade-in civic-card p-6 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -254,8 +256,6 @@
           <div id="metaExtracted" class="rounded-lg bg-[#f4f7fa] border border-[#dce5ee] px-3.5 py-2 text-[#33465a]"></div>
         </div>
       </div>
-
-      <div id="ext-citizen-form-slot" data-ext-slot="citizen-form" class="hidden space-y-3"></div>
 
       <div class="flex items-center justify-end gap-2.5 pt-1">
         <button onclick="document.getElementById('confirmCard').classList.add('hidden')"
@@ -433,6 +433,18 @@
     let mediaRecorder = null;
     let recordedChunks = [];
     const ticketTokens = JSON.parse(localStorage.getItem('ticketTokens') || '{}');
+    window.ticketTokens = ticketTokens;
+    window.saveTicketToken = function (gid, token) {
+      if (!gid || !token) return;
+      ticketTokens[gid] = token;
+      localStorage.setItem('ticketTokens', JSON.stringify(ticketTokens));
+      currentTicketId = gid;
+      currentTicketToken = token;
+      const idInp = document.getElementById('trackIdInput');
+      const tokInp = document.getElementById('trackTokenInput');
+      if (idInp) idInp.value = gid;
+      if (tokInp) tokInp.value = token;
+    };
 
     function esc(v) {
       return String(v ?? '').replace(/[&<>"']/g, s => ({
@@ -610,6 +622,31 @@
           const areaBits = [editedLocality, editedTaluka].filter(p => p && !editedNorm.toLowerCase().includes(p.toLowerCase()));
           aiSummary = areaBits.length ? `${editedNorm} (${areaBits.join(', ')})` : editedNorm;
         }
+        const draftKey = 'axiom_e05_draft_v1';
+        let sharedDraft = null;
+        try { sharedDraft = JSON.parse(localStorage.getItem(draftKey) || 'null'); } catch (_e) { sharedDraft = null; }
+        const sig = JSON.stringify([currentDraft.raw_text || '', editedNorm || '', editedTaluka || '', editedLocality || '']);
+        const samePayload = sharedDraft && sharedDraft.signature === sig && sharedDraft.idempotency_key;
+        const idemKey = samePayload
+          ? sharedDraft.idempotency_key
+          : 'idem-' + Math.random().toString(16).slice(2) + Date.now().toString(16);
+        const recoveryNonce = samePayload && sharedDraft.recovery_nonce
+          ? sharedDraft.recovery_nonce
+          : 'nonce-' + Math.random().toString(16).slice(2) + Date.now().toString(16);
+        const updatedShared = Object.assign({}, sharedDraft || {}, {
+          draft_id: (sharedDraft && sharedDraft.draft_id) || ('draft-' + Date.now().toString(16)),
+          idempotency_key: idemKey,
+          recovery_nonce: recoveryNonce,
+          signature: sig,
+          raw_text: currentDraft.raw_text || editedNorm,
+          normalized_english: editedNorm,
+          language: currentDraft.language || (document.getElementById('langHint') && document.getElementById('langHint').value) || 'en',
+          taluka: editedTaluka,
+          locality: editedLocality,
+          updated_at: new Date().toISOString(),
+        });
+        try { localStorage.setItem(draftKey, JSON.stringify(updatedShared)); } catch (_e) {}
+
         const payload = {
           raw_text: currentDraft.raw_text,
           normalized_english: editedNorm,
@@ -623,10 +660,11 @@
           ai_summary: aiSummary,
           intake_model: currentDraft.model,
           intake_ms: currentDraft.latency_ms,
+          recovery_nonce: recoveryNonce,
         };
         const res = await fetch('/api/grievances', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idemKey },
           body: JSON.stringify(payload),
         });
         const out = await res.json();

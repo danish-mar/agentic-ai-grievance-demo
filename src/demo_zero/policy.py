@@ -46,15 +46,16 @@ _NUKTA_FOLD_TABLE = str.maketrans(
 SENSITIVE_TERMS_RE = re.compile(
     r"\b(?:"
     # Harassment, stalking, ragging, sexual misconduct, abuse, assault
-    r"harass(?:ment|ing|ed)?|molest(?:ed|ation)?|stalk(?:ing|er)?|abuse[sd]?|assault(?:ed)?|"
+    r"harass(?:ment|ing|ed|es)?|molest(?:ed|ation)?|stalk(?:ing|er)?|abuse[sd]?|assault(?:ed)?|"
     r"ragging|eve[\s-]?teas(?:e|ed|ing)?|grop(?:e|ed|ing)|indecent|lewd|obscene|catcall(?:ing)?|"
     r"peep(?:ing)?|blackmail(?:ing|ed)?|bully(?:ed|ing)?|rape|sexual|"
     r"inappropriate(?:ly)?\s+(?:touch(?:ed|ing|es)?|behaviou?r|comments?|messages?|photos?|videos?)|"
+    r"touch(?:ed|ing|es)?\s+(?:me|her|him)|"
     r"touch(?:ed|ing|es)?\s+(?:(?:me|her|him|them|(?:(?:a|an|the|my|our|some)\s+)?(?:(?:female|young|college|school|minor)\s+)?(?:girls?|women|woman|lad(?:y|ies)|students?|child(?:ren)?|kids?|minor))\s+)?(?:inappropriately|badly|indecently|sexually|improperly|wrongly)|"
     r"(?:follow(?:s|ed|ing)?|chas(?:e|es|ed|ing))\s+(?:me|her|him|(?:(?:female|young|college|school|minor)\s+)?(?:girls?|women|students?|minor|child|kids?))|"
     r"unsafe\s+for\s+(?:girls?|women|female|students?|children|kids?)|"
     # Violence, threats, self-harm, intimidation, discrimination, identity-hiding requests
-    r"threat(?:en(?:ed|ing)?)?|intimidat(?:e|ed|ing|ion)|coerc(?:e|ed|ion)|"
+    r"threat(?:en(?:ed|ing|s)?)?|intimidat(?:e|ed|ing|ion)|coerc(?:e|ed|ion)|"
     r"beat(?:en|ing)?\s+(?:me|him|her|us|up|students?|staff|child|minor|woman|worker)|"
     r"slap(?:ped)?|punch(?:ed)?|weapon|knife|acid\s+attack|domestic\s+violence|dowry|"
     r"caste\s+(?:abuse|slur|discriminat\w*|harass\w*|violence|atrocity)|atrocity|"

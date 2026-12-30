@@ -705,7 +705,53 @@
       fbEl.classList.remove("hidden");
     }
 
-    function readForm() {
+    function draftSignature(rawText, normText, taluka, locality) {
+      return JSON.stringify([rawText || "", normText || "", taluka || "", locality || ""]);
+    }
+
+    function detectLanguage(current) {
+      const langSel = document.getElementById("langHint");
+      const val = (langSel && langSel.value ? String(langSel.value) : "").trim();
+      if (val) return val;
+      if (current && current.language) return String(current.language);
+      return "unknown";
+    }
+
+    function storeCitizenToken(gid, token) {
+      if (!gid || !token) return;
+      if (typeof window.saveTicketToken === "function") {
+        window.saveTicketToken(gid, token);
+        return;
+      }
+      try {
+        const map = window.ticketTokens && typeof window.ticketTokens === "object"
+          ? window.ticketTokens
+          : JSON.parse(window.localStorage.getItem("ticketTokens") || "{}");
+        map[gid] = token;
+        window.ticketTokens = map;
+        window.localStorage.setItem("ticketTokens", JSON.stringify(map));
+      } catch (_e) {}
+    }
+
+    // TASK 5b: restore saved draft text back into the complaint box on page reopen
+    if (saved && saved.raw_text) {
+      const initRaw = document.getElementById("complaintInput");
+      if (initRaw && !initRaw.value.trim()) {
+        initRaw.value = saved.raw_text;
+        if (typeof window.updateCharCount === "function") window.updateCharCount();
+      }
+      const initTaluka = document.getElementById("editTaluka");
+      if (initTaluka && !initTaluka.value.trim() && saved.taluka) initTaluka.value = saved.taluka;
+      const initLoc = document.getElementById("editLocality");
+      if (initLoc && !initLoc.value.trim() && saved.locality) initLoc.value = saved.locality;
+      const initLang = document.getElementById("langHint");
+      if (initLang && saved.language && Array.from(initLang.options || []).some(function (o) { return o.value === saved.language; })) {
+        initLang.value = saved.language;
+      }
+    }
+
+    function readForm(opts) {
+      const rotateIfChanged = Boolean(opts && opts.rotateIfChanged);
       const current = loadLocalDraft() || {};
       const pageRaw = document.getElementById("complaintInput");
       const pageNorm = document.getElementById("editNorm");
@@ -721,13 +767,30 @@
       const normText = ((pageNorm && pageNorm.value) || rawText).trim();
       const taluka = ((pageTaluka && pageTaluka.value) || current.taluka || "").trim();
       const locality = ((pageLoc && pageLoc.value) || current.locality || "").trim();
+      const language = detectLanguage(current);
+      const sig = draftSignature(rawText, normText, taluka, locality);
+
+      let idemKey = (idemEl && idemEl.value.trim()) || current.idempotency_key || saved.idempotency_key;
+      let recoveryNonce = current.recovery_nonce || saved.recovery_nonce || "nonce-" + randomHex(10);
+      let draftId = (idEl && idEl.value.trim()) || current.draft_id || saved.draft_id;
+
+      // TASK 3c: rotate key/nonce when a second, different complaint is sent via Safe Retry
+      if (rotateIfChanged && current.signature && current.signature !== sig) {
+        idemKey = "idem-" + randomHex(8);
+        recoveryNonce = "nonce-" + randomHex(10);
+        draftId = "draft-" + randomHex(6);
+        if (idemEl) idemEl.value = idemKey;
+        if (idEl) idEl.value = draftId;
+      }
 
       return {
-        draft_id: (idEl && idEl.value.trim()) || current.draft_id || saved.draft_id,
-        idempotency_key: (idemEl && idemEl.value.trim()) || current.idempotency_key || saved.idempotency_key,
-        recovery_nonce: current.recovery_nonce || saved.recovery_nonce || "nonce-" + randomHex(10),
+        draft_id: draftId,
+        idempotency_key: idemKey,
+        recovery_nonce: recoveryNonce,
+        signature: sig,
         raw_text: rawText,
         normalized_english: normText,
+        language: language,
         taluka: taluka,
         locality: locality,
         updated_at: new Date().toISOString(),
@@ -737,7 +800,7 @@
     const saveBtn = container.querySelector("[data-d6-save]");
     if (saveBtn) {
       saveBtn.addEventListener("click", async function () {
-        const d = readForm();
+        const d = readForm({ rotateIfChanged: true });
         if (!d.raw_text) {
           showFeedback("err", "Type your complaint in the box above first, then click Save Draft.");
           return;
@@ -753,6 +816,7 @@
               payload: {
                 raw_text: d.raw_text,
                 normalized_english: d.normalized_english,
+                language: d.language,
                 broad_location_taluka: d.taluka,
                 broad_location_locality: d.locality,
               },
@@ -770,7 +834,7 @@
     const retryBtn = container.querySelector("[data-d6-retry]");
     if (retryBtn) {
       retryBtn.addEventListener("click", async function () {
-        const d = readForm();
+        const d = readForm({ rotateIfChanged: true });
         if (!d.raw_text) {
           showFeedback("err", "Type your complaint in the box above first.");
           return;
@@ -787,28 +851,37 @@
             body: JSON.stringify({
               raw_text: d.raw_text,
               normalized_english: d.normalized_english,
-              language: "en",
+              language: d.language,
               broad_location_taluka: d.taluka,
               broad_location_locality: d.locality,
               recovery_nonce: d.recovery_nonce,
             }),
           });
           if (ctx.isStale()) return;
+          const gid = res.grievance_id;
+          const tok = res.access_token || (window.ticketTokens && window.ticketTokens[gid]) || "";
+          if (res.access_token) storeCitizenToken(gid, res.access_token);
+          const tokNote = tok
+            ? ' · Token: <code class="font-mono font-semibold">' + esc(tok) + "</code>"
+            : " · Token not returned on replay (click <strong>Recover Token</strong> if lost).";
           if (res.replayed) {
             showFeedback(
               "ok",
               "Already submitted — returned existing ticket <strong>" +
-                esc(res.grievance_id) +
-                "</strong> (no duplicate created)."
+                esc(gid) +
+                "</strong>" +
+                tokNote +
+                " (no duplicate created)."
             );
           } else {
             showFeedback(
               "ok",
               "Submitted ticket <strong>" +
-                esc(res.grievance_id) +
+                esc(gid) +
                 "</strong> (" +
                 esc(res.status || "submitted") +
-                "). Safe retry key stored."
+                ")" +
+                tokNote
             );
           }
         } catch (err) {
@@ -823,7 +896,7 @@
     const recoverBtn = container.querySelector("[data-d6-recover]");
     if (recoverBtn) {
       recoverBtn.addEventListener("click", async function () {
-        const d = readForm();
+        const d = readForm({ rotateIfChanged: false });
         recoverBtn.disabled = true;
         try {
           const res = await Ext.api("/api/governance/recover", {
@@ -835,11 +908,14 @@
             }),
           });
           if (ctx.isStale()) return;
+          storeCitizenToken(res.grievance_id, res.access_token);
           showFeedback(
             "ok",
             "Recovered access to <strong>" +
               esc(res.grievance_id) +
-              "</strong>. Fresh ticket token issued (old token revoked)."
+              '</strong> · New token: <code class="font-mono font-semibold">' +
+              esc(res.access_token) +
+              "</code> (old token revoked)."
           );
         } catch (err) {
           if (ctx.isStale()) return;

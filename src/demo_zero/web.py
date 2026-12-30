@@ -146,6 +146,7 @@ def serialize_citizen_ticket(g: dict[str, Any]) -> dict[str, Any]:
         "resolution_date": g.get("resolution_date"),
         "resolved_at": g.get("resolved_at"),
         "notifications": notifs,
+        "missing_fields_json": g.get("missing_fields_json"),
         "allowed_citizen_transitions": allowed_transitions_for(str(g["status"]), "CITIZEN"),
     }
 
