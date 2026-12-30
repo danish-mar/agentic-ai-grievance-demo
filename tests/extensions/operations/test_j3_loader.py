@@ -53,7 +53,14 @@ def _make_client(tmp_path: Path):
     seed_db = GrievanceDB(settings.db_path, embedder=EmbeddingProvider(model="local"))
     seed_db.seed_from_csvs(settings.csv_dir)
     seed_db.close()
-    app = create_app(settings=settings)
+
+    class _StubEngine:
+        MODEL_NAME = "stub-j3"
+
+        def evaluate(self, _text: str):
+            raise AssertionError("Not used in J3 loader tests")
+
+    app = create_app(settings=settings, decision_engine_override=_StubEngine())
     return app.test_client()
 
 
