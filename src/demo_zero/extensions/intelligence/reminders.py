@@ -95,6 +95,7 @@ def run_reminder_check(
                resolved_at, submitted_at, submission_date, missing_fields_json
         FROM grievances
         WHERE status NOT IN ('Resolved', 'Closed')
+          AND COALESCE(data_origin, 'LIVE_DEMO') != 'SYNTHETIC_DEMO'
         """
     ).fetchall()
 
