@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 from flask import Blueprint, Flask, jsonify, render_template
 
-GEMINI_LIVE_MODEL = "gemini-live-duplex-1"
+GEMINI_LIVE_MODEL = "gemini-live-1"
 GEMINI_LIVE_API_VERSION = "v1beta"
 GEMINI_LIVE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_VOICE = "Fola"
@@ -21,8 +21,31 @@ CIVIC_CALL_SYSTEM_INSTRUCTION = (
     "and how long it has been happening. You understand English, Hindi, Marathi, and Minglish. "
     "Keep replies brief and conversational (1-2 sentences). "
     "Never ask for Aadhaar, PAN, bank details, or unnecessary personal information. "
-    "Never promise a legal outcome or auto-reject any complaint; confirm the key details so the citizen can submit their ticket."
+    "Never promise a legal outcome or auto-reject any complaint. "
+    "Once you know the issue and approximate location and the caller confirms they want to file it, "
+    "call the file_grievance tool IMMEDIATELY. Never claim a ticket is filed until file_grievance returns "
+    "a real grievance_id, and then read that exact grievance_id back to the caller."
 )
+
+FILE_GRIEVANCE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": "file_grievance",
+    "description": (
+        "Register a confirmed civic grievance ticket in AXIOM ZERO after the caller describes the issue "
+        "and confirms they want to submit it. Returns the real grievance_id and status."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "complaint": {"type": "string", "description": "Clear English summary of the grievance."},
+            "raw_text": {"type": "string", "description": "Original complaint text in the caller's words."},
+            "taluka": {"type": "string", "description": "Zone, city, or taluka name (e.g. Campus Zone, Degloor)."},
+            "locality": {"type": "string", "description": "Specific building, hostel block, street, or landmark."},
+            "language": {"type": "string", "description": "Language code: en, hi, mr, or minglish."},
+        },
+        "required": ["complaint"],
+    },
+}
 
 
 class LiveCallUpstreamError(RuntimeError):
@@ -73,6 +96,7 @@ def create_live_duplex_session(
         "model": model,
         "store": False,
         "system_instruction": CIVIC_CALL_SYSTEM_INSTRUCTION,
+        "tools": [FILE_GRIEVANCE_TOOL],
         "generation_config": {
             "thinking_level": "low",
             "speech_config": [{"voice": voice, "language": language}],

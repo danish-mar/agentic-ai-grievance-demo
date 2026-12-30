@@ -61,15 +61,17 @@ def test_create_live_duplex_session_uses_v1beta_store_false_and_ephemeral_token(
 
     assert out["interactionId"] == "int_abc123"
     assert out["authToken"] == "auth_tokens/ephemeral_xyz"
-    assert out["model"] == GEMINI_LIVE_MODEL == "gemini-live-duplex-1"
+    assert out["model"] == GEMINI_LIVE_MODEL == "gemini-live-1"
     assert out["apiVersion"] == GEMINI_LIVE_API_VERSION == "v1beta"
     assert out["transport"] == "webrtc"
     assert out["webrtcUrl"] == f"{GEMINI_LIVE_BASE_URL}/interactions/int_abc123:webrtc"
     assert "super-secret-gemini-key" not in str(out)
 
     assert calls[0][0] == f"{GEMINI_LIVE_BASE_URL}/interactions"
-    assert calls[0][1]["model"] == "gemini-live-duplex-1"
+    assert calls[0][1]["model"] == "gemini-live-1"
     assert calls[0][1]["store"] is False
+    tools = calls[0][1].get("tools") or []
+    assert any(t.get("type") == "function" and t.get("name") == "file_grievance" for t in tools)
     assert calls[1][0] == f"{GEMINI_LIVE_BASE_URL}/interactions/int_abc123/auth_tokens"
 
 
@@ -87,14 +89,14 @@ def test_call_routes_render_status_and_fail_cleanly_without_key(
 
     page = client.get("/call")
     assert page.status_code == 200
-    assert b"gemini-live-duplex-1" in page.data
+    assert b"gemini-live-1" in page.data
     assert b"citizen_call.js" in page.data
 
     st = client.get("/api/call/status")
     assert st.status_code == 200
     assert st.get_json() == {
         "configured": False,
-        "model": "gemini-live-duplex-1",
+        "model": "gemini-live-1",
         "api_version": "v1beta",
         "transport": "webrtc",
     }
@@ -122,4 +124,4 @@ def test_call_session_endpoint_never_leaks_api_key(
     raw = r.get_data(as_text=True)
     assert secret_key not in raw
     assert r.get_json()["authToken"] == "auth_tokens/short_lived_tok"
-    assert r.get_json()["model"] == "gemini-live-duplex-1"
+    assert r.get_json()["model"] == "gemini-live-1"
