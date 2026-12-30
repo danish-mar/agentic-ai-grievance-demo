@@ -51,10 +51,32 @@
 
   function hideLegacySignInUI() {
     document.querySelectorAll("button").forEach((b) => {
-      if ((b.textContent || "").trim() === "Sign In" && !b.closest("#axiomLoginGate") && !b.closest("#axiomAccountBar")) {
+      const txt = (b.textContent || "").trim();
+      if (
+        (txt === "Sign In" || txt === "Sign Out") &&
+        !b.closest("#axiomLoginGate") &&
+        !b.closest("#axiomAccountBar")
+      ) {
         b.style.display = "none";
       }
+      if (txt.includes("Export") && txt.includes("CSV")) {
+        b.style.whiteSpace = "nowrap";
+        b.style.flexShrink = "0";
+      }
     });
+    // Hide duplicate legacy "admin · Senior" pill in top header so breadcrumb & search have room
+    document.querySelectorAll("header span, header div").forEach((el) => {
+      if (el.closest("#axiomAccountBar") || el.children.length > 0) return;
+      const t = (el.textContent || "").trim();
+      if (t.includes("· Senior") || t === "admin · Officer" || t.endsWith("· Officer")) {
+        el.style.display = "none";
+      }
+    });
+    const search = document.querySelector("header input[type='search'], header input[placeholder*='Search']");
+    if (search) {
+      search.style.maxWidth = "220px";
+      search.parentElement && (search.parentElement.style.minWidth = "140px");
+    }
   }
 
   function renderFullScreenGate(innerHtml) {
@@ -480,6 +502,8 @@
         currentAccount = me;
         removeGate();
         hideLegacySignInUI();
+        setTimeout(hideLegacySignInUI, 150);
+        setTimeout(hideLegacySignInUI, 600);
         renderBar();
         return;
       }
