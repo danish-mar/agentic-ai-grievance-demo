@@ -134,10 +134,52 @@
     @media (prefers-reduced-motion: reduce) {
       .grievance-page-overlay,
       .grievance-page-sheet,
-      .grievance-page-sheet button:active {
+      .grievance-page-sheet button:active,
+      .spark-line,
+      .spark-area,
+      .spark-dot,
+      .age-bar-fill {
         transition: none !important;
+        animation: none !important;
         transform: none !important;
       }
+    }
+    @keyframes sparkDraw {
+      from { stroke-dashoffset: 180; opacity: 0.4; }
+      to { stroke-dashoffset: 0; opacity: 1; }
+    }
+    @keyframes sparkFade {
+      from { opacity: 0; }
+      to { opacity: 1; }
+    }
+    @keyframes dotPop {
+      0% { transform: scale(0); opacity: 0; }
+      70% { transform: scale(1.25); opacity: 1; }
+      100% { transform: scale(1); opacity: 1; }
+    }
+    .spark-line {
+      stroke-dasharray: 180;
+      animation: sparkDraw 720ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .spark-area {
+      animation: sparkFade 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .spark-dot {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: dotPop 420ms cubic-bezier(0.22, 1, 0.36, 1) 460ms both;
+    }
+    .age-bar-fill {
+      transition: width 640ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .kpi-spark-wrap {
+      position: relative;
+      width: 96px;
+      height: 44px;
+      flex-shrink: 0;
+    }
+    .ops-card:hover .spark-dot {
+      filter: drop-shadow(0 0 4px rgba(31, 122, 92, 0.45));
     }
   </style>
 </head>
@@ -293,7 +335,7 @@
               <div id="kpiTotal" class="text-[26px] font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
               <div id="kpiTotalSub" class="text-[11px] text-slate-400 tabular">—</div>
             </div>
-            <svg id="sparkTotal" class="w-20 h-10 shrink-0" viewBox="0 0 80 40" preserveAspectRatio="none"></svg>
+            <svg id="sparkTotal" class="w-24 h-11 shrink-0" viewBox="0 0 96 44" preserveAspectRatio="xMidYMid meet"></svg>
           </div>
 
           <div class="ops-card p-4 flex items-end justify-between gap-2">
@@ -307,7 +349,7 @@
               <div id="kpiGroups" class="text-[26px] font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
               <div id="kpiGroupsSub" class="text-[11px] text-slate-400 tabular">—</div>
             </div>
-            <svg id="sparkGroups" class="w-20 h-10 shrink-0" viewBox="0 0 80 40" preserveAspectRatio="none"></svg>
+            <svg id="sparkGroups" class="w-24 h-11 shrink-0" viewBox="0 0 96 44" preserveAspectRatio="xMidYMid meet"></svg>
           </div>
 
           <div class="ops-card p-4 flex items-end justify-between gap-2">
@@ -321,7 +363,7 @@
               <div id="kpiWorkOrders" class="text-[26px] font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
               <div class="text-[11px] text-slate-400">Mock webhook dispatches</div>
             </div>
-            <svg id="sparkWorkOrders" class="w-20 h-10 shrink-0" viewBox="0 0 80 40" preserveAspectRatio="none"></svg>
+            <svg id="sparkWorkOrders" class="w-24 h-11 shrink-0" viewBox="0 0 96 44" preserveAspectRatio="xMidYMid meet"></svg>
           </div>
 
           <div class="ops-card p-4 flex items-end justify-between gap-2">
@@ -335,7 +377,7 @@
               <div id="kpiAudits" class="text-[26px] font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
               <div class="text-[11px] text-slate-400">Dual-actor immutable log</div>
             </div>
-            <svg id="sparkAudits" class="w-20 h-10 shrink-0" viewBox="0 0 80 40" preserveAspectRatio="none"></svg>
+            <svg id="sparkAudits" class="w-24 h-11 shrink-0" viewBox="0 0 96 44" preserveAspectRatio="xMidYMid meet"></svg>
           </div>
         </div>
 
@@ -754,15 +796,39 @@
     }
 
     function sparklineSVG(values, stroke, fill) {
-      const arr = (values && values.length > 1) ? values : [0, ...(values || [0])];
-      const max = Math.max(...arr, 1);
-      const pts = arr.map((v, i) => {
-        const x = (i / (arr.length - 1)) * 80;
-        const y = 36 - (v / max) * 28;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      }).join(' ');
-      const area = `0,40 ${pts} 80,40`;
-      return `<polygon points="${area}" fill="${fill}" opacity="0.25" /><polyline points="${pts}" fill="none" stroke="${stroke}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />`;
+      const raw = (values && values.length > 1) ? values.map(Number) : [0, ...((values || [0]).map(Number))];
+      const w = 96, h = 44, padX = 4, padTop = 7, padBot = 5;
+      const min = Math.min(...raw);
+      const max = Math.max(...raw, min + 1);
+      const range = Math.max(max - min, 1);
+      const pts = raw.map((v, i) => ({
+        x: padX + (i / (raw.length - 1)) * (w - padX * 2),
+        y: padTop + (1 - (v - min) / range) * (h - padTop - padBot),
+        v,
+      }));
+      // Smooth cubic Bezier path
+      let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p0 = pts[i], p1 = pts[i + 1];
+        const cx = ((p0.x + p1.x) / 2).toFixed(1);
+        d += ` C ${cx} ${p0.y.toFixed(1)}, ${cx} ${p1.y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
+      }
+      const last = pts[pts.length - 1];
+      const first = pts[0];
+      const areaD = `${d} L ${last.x.toFixed(1)} ${h} L ${first.x.toFixed(1)} ${h} Z`;
+      const gid = 'sg_' + Math.random().toString(36).slice(2, 8);
+      return `
+        <defs>
+          <linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${fill}" stop-opacity="0.38" />
+            <stop offset="100%" stop-color="${fill}" stop-opacity="0.02" />
+          </linearGradient>
+        </defs>
+        <path class="spark-area" d="${areaD}" fill="url(#${gid})" />
+        <path class="spark-line" d="${d}" fill="none" stroke="${stroke}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+        <circle class="spark-dot" cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="5.5" fill="${stroke}" opacity="0.16" />
+        <circle class="spark-dot" cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="2.8" fill="${stroke}" stroke="#ffffff" stroke-width="1.4" />
+      `;
     }
 
     function priorityBadge(p) {
@@ -789,17 +855,28 @@
 
     function renderAgeBands(containerId, bands) {
       const max = Math.max(...bands.map(b => b.count), 1);
-      const colors = ['#1f7a5c', '#3b6ea5', '#d97706', '#b42318'];
-      document.getElementById(containerId).innerHTML = bands.map((b, i) => {
-        const pct = Math.round((b.count / max) * 100);
-        return `<div class="flex items-center gap-3 text-[12px]">
-          <span class="w-20 text-slate-600 shrink-0">${esc(b.label)}</span>
-          <div class="flex-1 h-2.5 rounded bg-slate-100 overflow-hidden">
-            <div class="h-full rounded" style="width:${pct}%; background:${colors[i] || '#3b6ea5'}"></div>
+      const grads = [
+        'linear-gradient(90deg, #10b981, #059669)',
+        'linear-gradient(90deg, #60a5fa, #2563eb)',
+        'linear-gradient(90deg, #fbbf24, #d97706)',
+        'linear-gradient(90deg, #f87171, #dc2626)',
+      ];
+      const box = document.getElementById(containerId);
+      box.innerHTML = bands.map((b, i) => {
+        const pct = Math.max(b.count > 0 ? 4 : 0, Math.round((b.count / max) * 100));
+        return `<div class="group flex items-center gap-3 text-[12px]">
+          <span class="w-20 text-slate-600 font-medium shrink-0">${esc(b.label)}</span>
+          <div class="flex-1 h-2.5 rounded-full bg-slate-100 overflow-hidden">
+            <div class="age-bar-fill h-full rounded-full" data-pct="${pct}" style="width:0%; background:${grads[i] || grads[1]}"></div>
           </div>
-          <span class="w-10 text-right font-mono tabular text-slate-700 font-medium">${b.count}</span>
+          <span class="w-10 text-right font-mono tabular text-slate-800 font-semibold">${b.count}</span>
         </div>`;
       }).join('');
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        box.querySelectorAll('.age-bar-fill').forEach(el => {
+          el.style.width = (el.dataset.pct || '0') + '%';
+        });
+      }));
     }
 
     async function loadSummary() {
