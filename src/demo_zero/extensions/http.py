@@ -4,7 +4,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from flask import Blueprint, Flask, current_app, jsonify, request
+from flask import Blueprint, Flask, Response, current_app, jsonify, request
 
 from ..config import Settings
 from ..db import GrievanceDB
@@ -211,6 +211,8 @@ def _register_e04_routes(bp: Blueprint) -> None:
         svc = current_app.extensions.get("axiom_e04_service")
         if svc is None:
             return None, (jsonify({"error": "E04 evidence service is not initialized."}), 503)
+        if svc.evidence_dir is None and hasattr(ctx.settings, "evidence_dir"):
+            svc.evidence_dir = ctx.settings.evidence_dir
         return svc, None
 
     @bp.get("/grievances/<grievance_id>/evidence")
@@ -294,6 +296,25 @@ def _register_e04_routes(bp: Blueprint) -> None:
         except EvidenceValidationError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(sub)
+
+    @bp.get("/evidence/<submission_id>/photo/<side>")
+    def get_e04_evidence_photo(submission_id: str, side: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _service_or_503()
+        if err:
+            return err
+        assert svc is not None
+        if side not in {"before", "after"}:
+            return jsonify({"error": "Invalid photo side; expected 'before' or 'after'."}), 404
+        with ctx.lock:
+            result = svc.read_photo(submission_id, side)
+        if result is None:
+            return jsonify({"error": f"Photo not found for {submission_id} ({side})."}), 404
+        raw_bytes, mime = result
+        return Response(raw_bytes, mimetype=mime, headers={"Cache-Control": "no-store"})
 
 
 def _register_e01_routes(bp: Blueprint) -> None:

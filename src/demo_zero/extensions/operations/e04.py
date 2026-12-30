@@ -6,6 +6,7 @@ import json
 import math
 import secrets
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import imagehash
@@ -16,6 +17,11 @@ from ..migrations import ExtensionMigration, register_migration, run_extension_m
 
 MAX_PHOTO_BYTES = 5 * 1024 * 1024  # 5 MB
 ALLOWED_IMAGE_FORMATS: frozenset[str] = frozenset({"JPEG", "PNG", "WEBP"})
+FORMAT_TO_EXT_MIME: dict[str, tuple[str, str]] = {
+    "JPEG": ("jpg", "image/jpeg"),
+    "PNG": ("png", "image/png"),
+    "WEBP": ("webp", "image/webp"),
+}
 PHASH_SIMILARITY_THRESHOLD = 5
 MAX_GPS_DISTANCE_METERS = 500.0
 
@@ -65,6 +71,34 @@ E04_MIGRATION = ExtensionMigration(
     apply=_apply_e04_migration,
 )
 register_migration(E04_MIGRATION)
+
+
+def _apply_e04_photo_paths_migration(conn: Any, is_postgres: bool) -> None:
+    cols = (
+        ("before_path", "TEXT"),
+        ("after_path", "TEXT"),
+        ("before_mime", "TEXT"),
+        ("after_mime", "TEXT"),
+    )
+    if is_postgres:
+        for col_name, col_type in cols:
+            conn.execute(f"ALTER TABLE evidence_submissions ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+    else:
+        existing = {
+            str(r["name"] if hasattr(r, "keys") else r[1])
+            for r in conn.execute("PRAGMA table_info(evidence_submissions)").fetchall()
+        }
+        for col_name, col_type in cols:
+            if col_name not in existing:
+                conn.execute(f"ALTER TABLE evidence_submissions ADD COLUMN {col_name} {col_type}")
+
+
+E04_PHOTO_PATHS_MIGRATION = ExtensionMigration(
+    migration_id="operations_003_e04_photo_paths",
+    module="operations",
+    apply=_apply_e04_photo_paths_migration,
+)
+register_migration(E04_PHOTO_PATHS_MIGRATION)
 
 
 def _rational_to_float(val: Any) -> float:
@@ -186,9 +220,53 @@ class EvidenceService:
     Final approval or rejection is strictly made by a human officer.
     """
 
-    def __init__(self, db: Any, registry: ExtensionRegistry | None = None) -> None:
+    def __init__(
+        self,
+        db: Any,
+        registry: ExtensionRegistry | None = None,
+        *,
+        evidence_dir: Path | None = None,
+    ) -> None:
         self.db = db
         self.registry = registry or db.registry
+        self.evidence_dir: Path | None = Path(evidence_dir) if evidence_dir else None
+
+    def _safe_evidence_dir(self) -> Path:
+        base = (self.evidence_dir or Path(__file__).resolve().parents[2] / "evidence_uploads").resolve()
+        static_dir = (Path(__file__).resolve().parents[2] / "static").resolve()
+        if base == static_dir or static_dir in base.parents:
+            raise EvidenceValidationError("EVIDENCE_DIR must not be inside static/.")
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+
+    def _write_photo_file(self, submission_id: str, side: str, raw_bytes: bytes, fmt: str) -> tuple[Path, str, str]:
+        ext, mime = FORMAT_TO_EXT_MIME.get(fmt.upper(), ("bin", "application/octet-stream"))
+        base = self._safe_evidence_dir()
+        filename = f"{submission_id}_{side}.{ext}"
+        target = (base / filename).resolve()
+        if target.parent != base:
+            raise EvidenceValidationError("Invalid server-generated evidence path.")
+        target.write_bytes(raw_bytes)
+        return target, filename, mime
+
+    def read_photo(self, submission_id: str, side: str) -> tuple[bytes, str] | None:
+        if side not in {"before", "after"}:
+            return None
+        row = self.db.conn.execute(
+            f"SELECT {side}_path, {side}_mime FROM evidence_submissions WHERE submission_id = ?",
+            (submission_id,),
+        ).fetchone()
+        if not row:
+            return None
+        rel_name = row[0]
+        mime = str(row[1] or "application/octet-stream")
+        if not rel_name:
+            return None
+        base = self._safe_evidence_dir()
+        target = (base / str(rel_name)).resolve()
+        if target.parent != base or not target.is_file():
+            return None
+        return target.read_bytes(), mime
 
     def _now_iso(self) -> str:
         return self.db.clock.now().isoformat(timespec="seconds")
@@ -356,16 +434,32 @@ class EvidenceService:
         now_iso = self._now_iso()
         submission_id = f"EVD-{grievance_id}-{secrets.token_hex(3).upper()}"
         initial_review_status = "APPROVED" if mode == "officer_note" else "PENDING_REVIEW"
+        written_files: list[Path] = []
+        before_rel: str | None = None
+        after_rel: str | None = None
+        before_mime: str | None = None
+        after_mime: str | None = None
         try:
+            if mode == "before_after" and before_meta and after_meta and before_bytes and after_bytes:
+                b_path, before_rel, before_mime = self._write_photo_file(
+                    submission_id, "before", before_bytes, before_meta["format"]
+                )
+                written_files.append(b_path)
+                a_path, after_rel, after_mime = self._write_photo_file(
+                    submission_id, "after", after_bytes, after_meta["format"]
+                )
+                written_files.append(a_path)
+
             conn.execute(
                 """
                 INSERT INTO evidence_submissions (
                     submission_id, grievance_id, evidence_mode, work_note,
                     before_sha256, before_phash, before_filename, before_size_bytes, before_exif_json,
                     after_sha256, after_phash, after_filename, after_size_bytes, after_exif_json,
+                    before_path, after_path, before_mime, after_mime,
                     assessment, reasons_json, review_status, reviewed_by, review_note, reviewed_at,
                     submitted_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
                 """,
                 (
                     submission_id,
@@ -382,6 +476,10 @@ class EvidenceService:
                     after_meta["filename"] if after_meta else None,
                     after_meta["size_bytes"] if after_meta else None,
                     json.dumps(after_meta["exif"]) if after_meta else None,
+                    before_rel,
+                    after_rel,
+                    before_mime,
+                    after_mime,
                     assessment,
                     json.dumps(reasons),
                     initial_review_status,
@@ -402,6 +500,11 @@ class EvidenceService:
             )
             conn.commit()
         except Exception:
+            for fp in written_files:
+                try:
+                    fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             conn.rollback()
             raise
 
@@ -515,7 +618,11 @@ class EvidenceService:
 def register_e04(registry: ExtensionRegistry, db: Any) -> EvidenceService:
     """Ensure E04 schema exists and register its closure gate onto the shared registry."""
     is_pg = getattr(db, "backend", "sqlite") == "postgres"
-    run_extension_migrations(db.conn, is_postgres=is_pg, extra_migrations=[E04_MIGRATION])
+    run_extension_migrations(
+        db.conn,
+        is_postgres=is_pg,
+        extra_migrations=[E04_MIGRATION, E04_PHOTO_PATHS_MIGRATION],
+    )
     service = EvidenceService(db, registry=registry)
     registry.register_can_close(service.can_close, ext_code="E04")
     return service
