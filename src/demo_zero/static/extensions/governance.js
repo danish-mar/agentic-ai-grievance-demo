@@ -126,59 +126,95 @@
       "</table>" +
       "</div>" +
       '<div class="rounded-xl border border-slate-200 bg-white p-4 space-y-4">' +
+      '<div class="flex flex-wrap items-center justify-between gap-2">' +
       "<div>" +
-      '<div class="text-[13px] font-semibold text-slate-900">Upload &amp; Activate Policy CSVs (Zero Restart)</div>' +
-      '<div class="text-[12px] text-slate-500">Pick all 4 CSV files from a policy folder (e.g. <code>V2</code>, <code>V3</code>, <code>V4</code>, or test <code>invalid_V3</code>). Invalid packs are rejected without modifying the active policy.</div>' +
+      '<div class="text-[13px] font-semibold text-slate-900">Live Policy &amp; RAG World Builder (Zero Restart)</div>' +
+      '<div class="text-[12px] text-slate-500">Drop or click each of the 4 CSV nodes around the RAG core to charge its pipe, then activate the new policy world.</div>' +
       "</div>" +
-      '<label class="block text-[11.5px] font-semibold text-slate-700">Policy Version ID' +
-      '<input data-d5-version type="text" placeholder="e.g. V2, V3, V4" class="mt-1 w-full sm:w-56 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 font-mono text-[12px] text-slate-800 focus:border-slate-500 focus:bg-white focus:outline-none" />' +
-      "</label>" +
-      '<div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">' +
-      '<label class="block rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11.5px] font-semibold text-slate-700">department_directory.csv' +
-      '<input data-d5-csv="departments" type="file" accept=".csv,text/csv" class="mt-1.5 block w-full text-[11px] font-normal text-slate-600" />' +
-      "</label>" +
-      '<label class="block rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11.5px] font-semibold text-slate-700">grievance_category_master.csv' +
-      '<input data-d5-csv="categories" type="file" accept=".csv,text/csv" class="mt-1.5 block w-full text-[11px] font-normal text-slate-600" />' +
-      "</label>" +
-      '<label class="block rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11.5px] font-semibold text-slate-700">local_rules.csv' +
-      '<input data-d5-csv="local_rules" type="file" accept=".csv,text/csv" class="mt-1.5 block w-full text-[11px] font-normal text-slate-600" />' +
-      "</label>" +
-      '<label class="block rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11.5px] font-semibold text-slate-700">fields.csv' +
-      '<input data-d5-csv="fields" type="file" accept=".csv,text/csv" class="mt-1.5 block w-full text-[11px] font-normal text-slate-600" />' +
+      '<label class="flex items-center gap-2 text-[11.5px] font-semibold text-slate-700">Version' +
+      '<input data-d5-version type="text" placeholder="V4" class="w-28 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 font-mono text-[12px] text-slate-800 focus:border-emerald-500 focus:bg-white focus:outline-none" />' +
       "</label>" +
       "</div>" +
-      '<div class="flex flex-wrap items-center gap-2">' +
-      '<button type="button" data-d5-activate-csv class="rounded-lg bg-slate-900 px-4 py-1.5 text-[12px] font-semibold text-white hover:bg-slate-800">Validate &amp; Activate CSVs</button>' +
-      '<span data-d5-status class="text-[12px] text-slate-500"></span>' +
-      "</div>" +
-      '<div data-d5-visualizer class="hidden rounded-xl border border-slate-200 bg-slate-950 p-4 text-slate-100">' +
       '<style>' +
-      '@keyframes d5VoxelPop{0%{opacity:.12;transform:scale(.45)}65%{opacity:1;transform:scale(1.08)}100%{opacity:1;transform:scale(1)}}' +
-      '@keyframes d5NodePulse{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,.45)}50%{box-shadow:0 0 0 6px rgba(16,185,129,0)}}' +
-      '.d5-voxel{width:18px;height:18px;border-radius:3px;background:#1e293b;border:1px solid #334155;transition:background .2s ease,border-color .2s ease}' +
-      '.d5-voxel.is-built{background:linear-gradient(135deg,#10b981,#059669);border-color:#34d399;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) forwards}' +
-      '.d5-voxel.is-grass{background:linear-gradient(180deg,#4ade80 0%,#4ade80 32%,#92400e 33%,#78350f 100%);border-color:#86efac;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) forwards}' +
-      '.d5-voxel.is-err{background:linear-gradient(135deg,#ef4444,#b91c1c);border-color:#fca5a5}' +
-      '.d5-csv-node{border:1px solid #334155;background:#0f172a;border-radius:8px;padding:7px 9px;font-size:10.5px;transition:all .22s ease}' +
-      '.d5-csv-node.is-ok{border-color:#10b981;background:rgba(16,185,129,.12);color:#a7f3d0;animation:d5NodePulse 1.1s ease 2}' +
-      '.d5-csv-node.is-err{border-color:#ef4444;background:rgba(239,68,68,.15);color:#fecaca}' +
-      '@media (prefers-reduced-motion:reduce){.d5-voxel.is-built,.d5-voxel.is-grass,.d5-csv-node.is-ok{animation:none}}' +
+      '@keyframes d5VoxelPop{0%{opacity:.08;transform:scale(.38)}65%{opacity:1;transform:scale(1.09)}100%{opacity:1;transform:scale(1)}}' +
+      '@keyframes d5PipeFlow{to{stroke-dashoffset:-28}}' +
+      '@keyframes d5Glow{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,.42)}50%{box-shadow:0 0 0 8px rgba(16,185,129,0)}}' +
+      '.d5-stage{position:relative;border-radius:14px;background:radial-gradient(circle at 50% 45%,#0f172a 0%,#020617 100%);border:1px solid #1e293b;padding:18px;overflow:hidden}' +
+      '.d5-pipe{fill:none;stroke:#1e293b;stroke-width:3;stroke-linecap:round;transition:stroke .35s ease}' +
+      '.d5-pipe.is-ready{stroke:#10b981;stroke-dasharray:8 6;animation:d5PipeFlow .9s linear infinite}' +
+      '.d5-pipe.is-done{stroke:#34d399;stroke-dasharray:none;animation:none}' +
+      '.d5-pipe.is-err{stroke:#ef4444;stroke-dasharray:none;animation:none}' +
+      '.d5-drop-card{position:relative;z-index:2;border:1.5px dashed #334155;background:rgba(15,23,42,.92);border-radius:12px;padding:11px 12px;cursor:pointer;transition:all .22s cubic-bezier(.22,1,.36,1);user-select:none}' +
+      '.d5-drop-card:hover,.d5-drop-card.is-drag{border-color:#34d399;background:rgba(16,185,129,.1);transform:translateY(-1px)}' +
+      '.d5-drop-card.is-ready{border-style:solid;border-color:#10b981;background:rgba(16,185,129,.12);animation:d5Glow 1.8s ease 2}' +
+      '.d5-drop-card.is-err{border-style:solid;border-color:#ef4444;background:rgba(239,68,68,.14)}' +
+      '.d5-core{position:relative;z-index:2;border:1.5px solid #334155;background:rgba(15,23,42,.95);border-radius:14px;padding:12px;display:flex;flex-direction:column;align-items:center;gap:8px;transition:all .28s ease}' +
+      '.d5-core.is-armed{border-color:#10b981;box-shadow:0 0 28px rgba(16,185,129,.18)}' +
+      '.d5-voxel{width:16px;height:16px;border-radius:3px;background:#1e293b;border:1px solid #334155;transition:background .18s ease}' +
+      '.d5-voxel.t-sky{background:linear-gradient(135deg,#38bdf8,#0284c7);border-color:#7dd3fc;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
+      '.d5-voxel.t-leaf{background:linear-gradient(135deg,#22c55e,#15803d);border-color:#86efac;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
+      '.d5-voxel.t-grass{background:linear-gradient(180deg,#4ade80 0%,#4ade80 35%,#92400e 36%,#78350f 100%);border-color:#86efac;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
+      '.d5-voxel.t-wood{background:linear-gradient(135deg,#a16207,#713f12);border-color:#ca8a04;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
+      '.d5-voxel.t-stone{background:linear-gradient(135deg,#94a3b8,#475569);border-color:#cbd5e1;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
+      '.d5-voxel.t-ore{background:linear-gradient(135deg,#10b981,#047857);border-color:#6ee7b7;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) both}' +
+      '.d5-voxel.is-err{background:linear-gradient(135deg,#ef4444,#991b1b);border-color:#fca5a5}' +
+      '.d5-prog-fill{height:100%;width:0%;border-radius:99px;background:linear-gradient(90deg,#10b981,#34d399,#22d3ee);transition:width 360ms cubic-bezier(.22,1,.36,1)}' +
+      '.d5-term{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.55;background:#020617;border:1px solid #1e293b;border-radius:10px;padding:10px 12px;max-height:150px;overflow-y:auto;color:#cbd5e1}' +
+      '@media (prefers-reduced-motion:reduce){.d5-pipe.is-ready,.d5-drop-card.is-ready,.d5-voxel{animation:none !important}.d5-prog-fill,.d5-drop-card{transition:none !important}}' +
       '</style>' +
-      '<div class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">' +
-      '<div class="space-y-2">' +
-      '<div data-d5-node="departments" class="d5-csv-node font-mono">departments.csv</div>' +
-      '<div data-d5-node="categories" class="d5-csv-node font-mono">categories.csv</div>' +
+      '<div data-d5-visualizer class="d5-stage space-y-3">' +
+      '<div class="relative grid grid-cols-1 md:grid-cols-3 gap-4 items-center">' +
+      '<svg class="hidden md:block absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 600 220" preserveAspectRatio="none">' +
+      '<path data-d5-pipe="departments" class="d5-pipe" d="M 190 50 C 260 50, 250 110, 265 110" />' +
+      '<path data-d5-pipe="categories" class="d5-pipe" d="M 190 170 C 260 170, 250 110, 265 110" />' +
+      '<path data-d5-pipe="local_rules" class="d5-pipe" d="M 410 50 C 340 50, 350 110, 335 110" />' +
+      '<path data-d5-pipe="fields" class="d5-pipe" d="M 410 170 C 340 170, 350 110, 335 110" />' +
+      "</svg>" +
+      '<div class="space-y-4">' +
+      '<label data-d5-card="departments" class="d5-drop-card block text-slate-200">' +
+      '<input data-d5-csv="departments" type="file" accept=".csv,text/csv" class="hidden" />' +
+      '<div class="flex items-center justify-between gap-2"><span class="font-mono text-[11px] font-bold">department_directory.csv</span><span data-d5-badge="departments" class="text-[10px] font-mono text-slate-400">DROP</span></div>' +
+      '<div data-d5-meta="departments" class="mt-1 text-[10.5px] text-slate-400">Click or drop CSV</div>' +
+      "</label>" +
+      '<label data-d5-card="categories" class="d5-drop-card block text-slate-200">' +
+      '<input data-d5-csv="categories" type="file" accept=".csv,text/csv" class="hidden" />' +
+      '<div class="flex items-center justify-between gap-2"><span class="font-mono text-[11px] font-bold">category_master.csv</span><span data-d5-badge="categories" class="text-[10px] font-mono text-slate-400">DROP</span></div>' +
+      '<div data-d5-meta="categories" class="mt-1 text-[10.5px] text-slate-400">Click or drop CSV</div>' +
+      "</label>" +
       "</div>" +
-      '<div class="flex flex-col items-center gap-2">' +
-      '<div data-d5-grid class="grid grid-cols-4 gap-1 p-2 rounded-lg border border-slate-800 bg-slate-900/90">' +
-      Array.from({ length: 16 }).map(function (_, i) { return '<div class="d5-voxel" data-v="' + i + '"></div>'; }).join("") +
+      '<div data-d5-core class="d5-core">' +
+      '<div class="text-[10.5px] font-mono font-bold uppercase tracking-widest text-emerald-300">RAG · Policy World</div>' +
+      '<div data-d5-grid class="grid grid-cols-6 gap-1 p-2 rounded-lg border border-slate-800 bg-slate-950/90">' +
+      Array.from({ length: 36 }).map(function (_, i) { return '<div class="d5-voxel" data-v="' + i + '"></div>'; }).join("") +
       "</div>" +
-      '<div data-d5-stage class="font-mono text-[10.5px] text-emerald-300 text-center">Ready to build chunks…</div>' +
+      '<div data-d5-stage class="font-mono text-[10.5px] text-slate-400 text-center">Waiting for 4 CSV pipes (0/4)</div>' +
       "</div>" +
-      '<div class="space-y-2">' +
-      '<div data-d5-node="local_rules" class="d5-csv-node font-mono">local_rules.csv</div>' +
-      '<div data-d5-node="fields" class="d5-csv-node font-mono">fields.csv</div>' +
+      '<div class="space-y-4">' +
+      '<label data-d5-card="local_rules" class="d5-drop-card block text-slate-200">' +
+      '<input data-d5-csv="local_rules" type="file" accept=".csv,text/csv" class="hidden" />' +
+      '<div class="flex items-center justify-between gap-2"><span class="font-mono text-[11px] font-bold">local_rules.csv</span><span data-d5-badge="local_rules" class="text-[10px] font-mono text-slate-400">DROP</span></div>' +
+      '<div data-d5-meta="local_rules" class="mt-1 text-[10.5px] text-slate-400">Click or drop CSV</div>' +
+      "</label>" +
+      '<label data-d5-card="fields" class="d5-drop-card block text-slate-200">' +
+      '<input data-d5-csv="fields" type="file" accept=".csv,text/csv" class="hidden" />' +
+      '<div class="flex items-center justify-between gap-2"><span class="font-mono text-[11px] font-bold">fields.csv</span><span data-d5-badge="fields" class="text-[10px] font-mono text-slate-400">DROP</span></div>' +
+      '<div data-d5-meta="fields" class="mt-1 text-[10.5px] text-slate-400">Click or drop CSV</div>' +
+      "</label>" +
       "</div>" +
+      "</div>" +
+      '<div class="space-y-1.5">' +
+      '<div class="flex items-center justify-between text-[11px] font-mono">' +
+      '<span data-d5-status class="text-slate-300">Pipeline idle · drop 4 CSVs to arm the RAG core</span>' +
+      '<span data-d5-pct class="text-emerald-300 font-bold">0%</span>' +
+      "</div>" +
+      '<div class="h-2 w-full rounded-full bg-slate-800 overflow-hidden"><div data-d5-prog class="d5-prog-fill"></div></div>' +
+      "</div>" +
+      '<div data-d5-term class="d5-term">' +
+      '<div class="text-slate-500">$ axiom-rag --watch  # ready for policy snapshot CSVs</div>' +
+      "</div>" +
+      '<div class="flex flex-wrap items-center justify-between gap-2">' +
+      '<button type="button" data-d5-activate-csv class="rounded-lg bg-emerald-600 px-4 py-1.5 text-[12px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed">Build &amp; Activate World</button>' +
+      '<span class="text-[10.5px] font-mono text-slate-400">Invalid packs roll back atomically — active policy stays live.</span>' +
       "</div>" +
       "</div>" +
       '<div data-d5-feedback class="hidden"></div>' +
@@ -267,52 +303,140 @@
       return out;
     }
 
+    const WORLD_MAP = [
+      "t-sky", "t-sky", "t-leaf", "t-leaf", "t-sky", "t-sky",
+      "t-sky", "t-leaf", "t-leaf", "t-leaf", "t-leaf", "t-sky",
+      "t-sky", "t-sky", "t-wood", "t-wood", "t-sky", "t-sky",
+      "t-grass", "t-grass", "t-grass", "t-grass", "t-grass", "t-grass",
+      "t-stone", "t-ore", "t-stone", "t-stone", "t-ore", "t-stone",
+      "t-stone", "t-stone", "t-ore", "t-stone", "t-stone", "t-stone",
+    ];
+    const visEl = container.querySelector("[data-d5-visualizer]");
+    const coreEl = container.querySelector("[data-d5-core]");
+    const stageEl = container.querySelector("[data-d5-stage]");
+    const progEl = container.querySelector("[data-d5-prog]");
+    const pctEl = container.querySelector("[data-d5-pct]");
+    const termEl = container.querySelector("[data-d5-term]");
+    const loadedFiles = {};
+
+    function termLog(msg, tone) {
+      if (!termEl) return;
+      const ts = new Date().toTimeString().slice(0, 8);
+      const cls =
+        tone === "ok"
+          ? "text-emerald-300"
+          : tone === "err"
+            ? "text-red-300"
+            : tone === "warn"
+              ? "text-amber-300"
+              : "text-slate-300";
+      const line = document.createElement("div");
+      line.className = cls;
+      line.textContent = "[" + ts + "] " + msg;
+      termEl.appendChild(line);
+      termEl.scrollTop = termEl.scrollHeight;
+    }
+
+    function setProgress(pct, label) {
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      if (progEl) progEl.style.width = clamped + "%";
+      if (pctEl) pctEl.textContent = clamped + "%";
+      if (label && statusEl) statusEl.textContent = label;
+    }
+
+    const csvKeys = ["departments", "categories", "local_rules", "fields"];
+
+    async function handleFileSelected(key, file) {
+      if (!file) return;
+      const card = container.querySelector('[data-d5-card="' + key + '"]');
+      const pipe = container.querySelector('[data-d5-pipe="' + key + '"]');
+      const badge = container.querySelector('[data-d5-badge="' + key + '"]');
+      const meta = container.querySelector('[data-d5-meta="' + key + '"]');
+      try {
+        const text = await file.text();
+        const rows = parseCsvWithBom(text);
+        loadedFiles[key] = { name: file.name, rows: rows };
+        if (card) { card.classList.remove("is-err"); card.classList.add("is-ready"); }
+        if (pipe) { pipe.classList.remove("is-err", "is-done"); pipe.classList.add("is-ready"); }
+        if (badge) { badge.textContent = rows.length + " ROWS"; badge.className = "text-[10px] font-mono text-emerald-300 font-bold"; }
+        if (meta) meta.textContent = file.name;
+        termLog("loaded " + key + " <- " + file.name + " (" + rows.length + " rows)", "ok");
+      } catch (err) {
+        if (card) { card.classList.remove("is-ready"); card.classList.add("is-err"); }
+        if (pipe) { pipe.classList.remove("is-ready", "is-done"); pipe.classList.add("is-err"); }
+        if (badge) { badge.textContent = "ERR"; badge.className = "text-[10px] font-mono text-red-300 font-bold"; }
+        termLog("failed reading " + key + ": " + (err && err.message ? err.message : String(err)), "err");
+      }
+      const readyCount = csvKeys.filter(function (k) { return Boolean(loadedFiles[k]); }).length;
+      setProgress(readyCount * 15, readyCount === 4 ? "All 4 pipes charged — ready to build RAG world!" : "Loaded " + readyCount + "/4 CSV pipes…");
+      if (stageEl) stageEl.textContent = readyCount === 4 ? "All 4 pipes ready · click Build" : "Waiting for 4 CSV pipes (" + readyCount + "/4)";
+      if (coreEl) coreEl.classList.toggle("is-armed", readyCount === 4);
+    }
+
+    csvKeys.forEach(function (k) {
+      const inp = container.querySelector('[data-d5-csv="' + k + '"]');
+      const card = container.querySelector('[data-d5-card="' + k + '"]');
+      if (inp) {
+        inp.addEventListener("change", function () {
+          const f = inp.files && inp.files[0];
+          if (f) handleFileSelected(k, f);
+        });
+      }
+      if (card) {
+        card.addEventListener("dragover", function (e) { e.preventDefault(); card.classList.add("is-drag"); });
+        card.addEventListener("dragleave", function () { card.classList.remove("is-drag"); });
+        card.addEventListener("drop", function (e) {
+          e.preventDefault();
+          card.classList.remove("is-drag");
+          const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+          if (f) handleFileSelected(k, f);
+        });
+      }
+    });
+
     async function submitSnapshot(parsed, triggerBtn) {
       if (!statusEl || !feedbackEl) return;
       feedbackEl.classList.add("hidden");
       feedbackEl.innerHTML = "";
-      const visEl = container.querySelector("[data-d5-visualizer]");
-      const stageEl = container.querySelector("[data-d5-stage]");
       const voxels = visEl ? Array.from(visEl.querySelectorAll(".d5-voxel")) : [];
-      const nodes = visEl ? Array.from(visEl.querySelectorAll(".d5-csv-node")) : [];
-      let buildTimer = null;
-      if (visEl) {
-        visEl.classList.remove("hidden");
-        voxels.forEach(function (v) { v.className = "d5-voxel"; });
-        nodes.forEach(function (n) { n.className = "d5-csv-node font-mono"; });
-        if (stageEl) stageEl.textContent = "Generating policy & RAG chunks…";
-        const order = ["departments", "categories", "local_rules", "fields"];
-        order.forEach(function (k, idx) {
-          setTimeout(function () {
-            const node = visEl.querySelector('[data-d5-node="' + k + '"]');
-            if (node && !node.classList.contains("is-err")) node.classList.add("is-ok");
-          }, idx * 140);
-        });
-        let step = 0;
-        buildTimer = setInterval(function () {
-          if (step < voxels.length) {
-            voxels[step].classList.add(step < 4 ? "is-grass" : "is-built");
-            step++;
-          } else {
-            clearInterval(buildTimer);
-            buildTimer = null;
-          }
-        }, 70);
-      }
+      voxels.forEach(function (v) { v.className = "d5-voxel"; });
+      setProgress(65, "Validating schema, foreign keys & safety guards…");
+      termLog("$ POST /api/governance/policies/activate (" + (parsed.version_id || "?") + ")", "info");
+      if (stageEl) stageEl.textContent = "Validating all 4 CSVs…";
       if (triggerBtn) triggerBtn.disabled = true;
-      statusEl.textContent = "Validating & activating…";
       try {
         const res = await Ext.api("/api/governance/policies/activate", {
           method: "POST",
           headers: authHeaders(),
           body: JSON.stringify(parsed),
         });
-        if (buildTimer) clearInterval(buildTimer);
-        if (visEl) {
-          voxels.forEach(function (v, i) { v.classList.add(i < 4 ? "is-grass" : "is-built"); });
-          nodes.forEach(function (n) { n.classList.add("is-ok"); });
-          if (stageEl) stageEl.textContent = "✓ World built · " + (res.version_id || "LIVE") + " active";
-        }
+        setProgress(85, "All 4 verified! Generating RAG policy world…");
+        termLog("validation OK · building 6x6 world & reloading classifier…", "ok");
+        csvKeys.forEach(function (k) {
+          const pipe = container.querySelector('[data-d5-pipe="' + k + '"]');
+          if (pipe) { pipe.classList.remove("is-ready", "is-err"); pipe.classList.add("is-done"); }
+        });
+        if (stageEl) stageEl.textContent = "Generating world chunks…";
+        await new Promise(function (resolve) {
+          let step = 0;
+          const t = setInterval(function () {
+            if (step < voxels.length) {
+              voxels[step].className = "d5-voxel " + (WORLD_MAP[step] || "t-stone");
+              step++;
+            } else {
+              clearInterval(t);
+              resolve();
+            }
+          }, 38);
+        });
+        setProgress(100, "World built · " + (res.version_id || "LIVE") + " is active!");
+        if (stageEl) stageEl.textContent = "✓ World live · " + (res.version_id || "ACTIVE");
+        termLog(
+          "LIVE: " + res.version_id + " (" + (res.departments_upserted ?? 0) + " depts, " +
+          (res.categories_upserted ?? 0) + " cats, " + (res.open_tickets_reevaluated ?? 0) + " open checked, " +
+          (res.held_tickets_preserved ?? 0) + " held preserved)",
+          "ok"
+        );
         if (ctx.isStale()) return;
         feedbackEl.className =
           "rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[12px] text-emerald-800";
@@ -332,24 +456,26 @@
           " held preserved)." +
           (res.reloaded_categories ? " Classifier reloaded live." : "");
         feedbackEl.classList.remove("hidden");
-        statusEl.textContent = "Done.";
         if (ctx && typeof ctx.refresh === "function") {
           setTimeout(function () {
             if (!ctx.isStale()) ctx.refresh();
-          }, 1600);
+          }, 2200);
         }
       } catch (err) {
-        if (buildTimer) clearInterval(buildTimer);
-        if (visEl) {
-          voxels.forEach(function (v) { v.className = "d5-voxel is-err"; });
-          nodes.forEach(function (n) { n.classList.remove("is-ok"); n.classList.add("is-err"); });
-          if (stageEl) stageEl.textContent = "✕ Rolled back — active policy unchanged";
-        }
-        if (ctx.isStale()) return;
+        voxels.forEach(function (v) { v.className = "d5-voxel is-err"; });
+        csvKeys.forEach(function (k) {
+          const pipe = container.querySelector('[data-d5-pipe="' + k + '"]');
+          if (pipe) { pipe.classList.remove("is-ready", "is-done"); pipe.classList.add("is-err"); }
+        });
+        setProgress(100, "Rollback complete — active policy unchanged.");
+        if (stageEl) stageEl.textContent = "✕ Rejected · rolled back";
+        termLog("REJECTED: " + (err && err.message ? err.message : String(err)), "err");
         const vErrs =
           err && err.data && Array.isArray(err.data.validation_errors)
             ? err.data.validation_errors
             : [];
+        vErrs.forEach(function (item) { termLog("  -> " + item, "err"); });
+        if (ctx.isStale()) return;
         let html =
           "<strong>Rejected:</strong> " +
           esc(err && err.message ? err.message : String(err));
@@ -367,7 +493,6 @@
           "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
         feedbackEl.innerHTML = html;
         feedbackEl.classList.remove("hidden");
-        statusEl.textContent = "Active policy unchanged.";
       } finally {
         if (triggerBtn) triggerBtn.disabled = false;
       }
@@ -381,21 +506,20 @@
             "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
           feedbackEl.innerHTML = "Please enter a Policy Version ID (e.g. V2, V3, V4).";
           feedbackEl.classList.remove("hidden");
+          termLog("missing version_id — enter V2, V3, or V4 above", "warn");
           return;
         }
         const payload = { version_id: versionId, source_label: "csv-upload" };
-        const keys = ["departments", "categories", "local_rules", "fields"];
-        for (const k of keys) {
-          const inp = container.querySelector('[data-d5-csv="' + k + '"]');
-          const file = inp && inp.files && inp.files[0];
-          if (!file) {
+        for (const k of csvKeys) {
+          if (!loadedFiles[k]) {
             feedbackEl.className =
               "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
-            feedbackEl.innerHTML = "Please select all 4 CSV files (missing <code>" + esc(k) + "</code>).";
+            feedbackEl.innerHTML = "Please drop or select all 4 CSV files (missing <code>" + esc(k) + "</code>).";
             feedbackEl.classList.remove("hidden");
+            termLog("waiting on missing pipe: " + k, "warn");
             return;
           }
-          payload[k] = parseCsvWithBom(await file.text());
+          payload[k] = loadedFiles[k].rows;
         }
         await submitSnapshot(payload, activateCsvBtn);
       });
