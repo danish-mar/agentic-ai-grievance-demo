@@ -528,8 +528,17 @@
     });
   }
 
+  function renderOperationsOverview(el) {
+    el.innerHTML =
+      '<div class="rounded-xl border border-slate-200 bg-white p-5 space-y-1.5">' +
+      '<h3 class="text-[14px] font-semibold text-slate-900">Operations</h3>' +
+      '<p class="text-[13px] text-slate-600">Department tasks and photo evidence are inside each ticket. Open any ticket from the Grievance Queue to manage linked tasks, loop protection, and before/after photo verification.</p>' +
+      "</div>";
+  }
+
   global.AxiomExt.register("operations", "E03", {
     "officer-ticket": renderTasks,
+    "module-operations": renderOperationsOverview,
   });
   global.AxiomExt.register("operations", "E04", {
     "officer-ticket": renderEvidence,
