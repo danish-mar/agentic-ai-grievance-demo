@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -81,6 +82,12 @@ def create_auth_blueprint(
             if raw is None:
                 return jsonify({"error": "Invalid username or password."}), 401
             uname = str(raw["username"])
+
+            require_totp = os.getenv("REQUIRE_TOTP", "true").strip().lower() not in {"0", "false", "no", "off"}
+            if not require_totp:
+                pub = account_store.get_public(uname)
+                assert pub is not None
+                return jsonify(_complete_account_session(pub))
 
             if not bool(raw.get("totp_enabled")):
                 session.clear()

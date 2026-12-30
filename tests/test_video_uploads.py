@@ -276,3 +276,160 @@ def test_upload_valid_photos_jpg_png_webp_and_reject_fake(video_app: dict[str, A
         content_type="multipart/form-data",
     )
     assert bad.status_code == 400
+
+
+def test_citizen_photo_visible_to_officer_and_portal_scripts_loaded(video_app: dict[str, Any]) -> None:
+    """End-to-end: citizen uploads JPG -> officer lists & streams exact bytes -> delete cleans disk & DB."""
+    client = video_app["client"]
+    officer = video_app["officer"]
+    video_dir: Path = video_app["video_dir"]
+    gid, tok = _create_ticket(client)
+
+    up = client.post(
+        f"/api/grievances/{gid}/videos",
+        data={"video": (io.BytesIO(VALID_JPG), "evidence.jpg", "image/jpeg")},
+        headers={"X-Ticket-Token": tok},
+        content_type="multipart/form-data",
+    )
+    assert up.status_code == 201, up.get_data(as_text=True)
+    meta = up.get_json()
+    vid = meta["video_id"]
+    assert meta["kind"] == "photo"
+    assert meta["mime_type"] == "image/jpeg"
+    assert meta["url"] == f"/api/grievances/{gid}/videos/{vid}"
+
+    # Officer console fetches the list without a citizen token
+    ol = client.get(f"/api/grievances/{gid}/videos", headers=officer)
+    assert ol.status_code == 200
+    items = ol.get_json()["items"]
+    assert len(items) == 1
+    assert items[0]["video_id"] == vid
+    assert items[0]["kind"] == "photo"
+
+    # Officer streams exact image bytes with nosniff
+    osr = client.get(items[0]["url"], headers=officer)
+    assert osr.status_code == 200
+    assert osr.data == VALID_JPG
+    assert osr.headers.get("X-Content-Type-Options") == "nosniff"
+    assert osr.mimetype == "image/jpeg"
+
+    # Portal and console both serve the media JS scripts
+    assert b"citizen_video.js" in client.get("/").data
+    assert b"officer_accounts.js" in client.get("/console").data
+    assert b"installFetchAutoUploadHook" in client.get("/static/js/citizen_video.js").data
+    assert b"mountConsoleCitizenMedia" in client.get("/static/js/officer_accounts.js").data
+
+    # Delete cleans DB row and disk file
+    assert client.delete(items[0]["url"], headers={"X-Ticket-Token": tok}).status_code == 200
+    assert client.get(f"/api/grievances/{gid}/videos", headers=officer).get_json()["items"] == []
+    assert list(video_dir.iterdir()) == []
+
+
+def test_multiple_media_uploads_linked_to_same_ticket(video_app: dict[str, Any]) -> None:
+    client = video_app["client"]
+    gid, tok = _create_ticket(client)
+    headers = {"X-Ticket-Token": tok}
+
+    uploads = [
+        ("front.jpg", VALID_JPG, "image/jpeg", "photo"),
+        ("side.png", VALID_PNG, "image/png", "photo"),
+        ("walkthrough.mp4", VALID_MP4, "video/mp4", "video"),
+    ]
+    ids: list[str] = []
+    for fname, payload, mime, expected_kind in uploads:
+        r = client.post(
+            f"/api/grievances/{gid}/videos",
+            data={"video": (io.BytesIO(payload), fname, mime)},
+            headers=headers,
+            content_type="multipart/form-data",
+        )
+        assert r.status_code == 201, r.get_data(as_text=True)
+        body = r.get_json()
+        assert body["kind"] == expected_kind
+        ids.append(body["video_id"])
+
+    items = client.get(f"/api/grievances/{gid}/videos", headers=headers).get_json()["items"]
+    assert len(items) == 3
+    assert {i["video_id"] for i in items} == set(ids)
+
+    # Removing one keeps the other two intact
+    assert client.delete(f"/api/grievances/{gid}/videos/{ids[0]}", headers=headers).status_code == 200
+    remaining = client.get(f"/api/grievances/{gid}/videos", headers=headers).get_json()["items"]
+    assert len(remaining) == 2
+
+
+def test_format_extension_mismatch_and_bad_mime_rejected(video_app: dict[str, Any]) -> None:
+    client = video_app["client"]
+    gid, tok = _create_ticket(client)
+    headers = {"X-Ticket-Token": tok}
+
+    # Real PNG bytes renamed to .jpg
+    r1 = client.post(
+        f"/api/grievances/{gid}/videos",
+        data={"video": (io.BytesIO(VALID_PNG), "wrong.jpg", "image/jpeg")},
+        headers=headers,
+        content_type="multipart/form-data",
+    )
+    assert r1.status_code == 400
+
+    # Real JPEG bytes renamed to .mp4
+    r2 = client.post(
+        f"/api/grievances/{gid}/videos",
+        data={"video": (io.BytesIO(VALID_JPG), "wrong.mp4", "video/mp4")},
+        headers=headers,
+        content_type="multipart/form-data",
+    )
+    assert r2.status_code == 400
+
+    # Valid PNG bytes with disallowed client MIME
+    r3 = client.post(
+        f"/api/grievances/{gid}/videos",
+        data={"video": (io.BytesIO(VALID_PNG), "ok.png", "text/html")},
+        headers=headers,
+        content_type="multipart/form-data",
+    )
+    assert r3.status_code == 400
+
+
+def test_missing_file_field_and_nonexistent_ticket(video_app: dict[str, Any]) -> None:
+    client = video_app["client"]
+    officer = video_app["officer"]
+    gid, tok = _create_ticket(client)
+
+    # Missing form field
+    r = client.post(
+        f"/api/grievances/{gid}/videos",
+        data={},
+        headers={"X-Ticket-Token": tok},
+        content_type="multipart/form-data",
+    )
+    assert r.status_code == 400
+
+    # Nonexistent ticket
+    r404 = client.post(
+        "/api/grievances/GRV-99999/videos",
+        data={"video": (io.BytesIO(VALID_JPG), "a.jpg", "image/jpeg")},
+        headers=officer,
+        content_type="multipart/form-data",
+    )
+    assert r404.status_code == 404
+
+
+def test_video_range_request_partial_content(video_app: dict[str, Any]) -> None:
+    client = video_app["client"]
+    gid, tok = _create_ticket(client)
+    headers = {"X-Ticket-Token": tok}
+
+    up = client.post(
+        f"/api/grievances/{gid}/videos",
+        data={"video": (io.BytesIO(VALID_MP4), "clip.mp4", "video/mp4")},
+        headers=headers,
+        content_type="multipart/form-data",
+    )
+    assert up.status_code == 201
+    url = up.get_json()["url"]
+
+    rng = client.get(url, headers={**headers, "Range": "bytes=0-15"})
+    assert rng.status_code == 206
+    assert rng.data == VALID_MP4[:16]
+    assert rng.headers.get("Content-Range", "").startswith("bytes 0-15/")

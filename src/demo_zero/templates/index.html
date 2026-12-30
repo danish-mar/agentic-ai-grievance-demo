@@ -761,19 +761,19 @@
         replyBox.classList.add('hidden');
       }
 
-      const t = out.timings;
-      document.getElementById('totalMsBadge').textContent = `${t.total_ms.toFixed(1)} ms`;
-      document.getElementById('latModel').textContent = t.decision_model;
+      const t = out.timings || { total_ms: 0, intake_ms: 0, decision1_ms: 0, post_ms: 0, db_ms: 0, decision_model: '—' };
+      document.getElementById('totalMsBadge').textContent = `${Number(t.total_ms || 0).toFixed(1)} ms`;
+      document.getElementById('latModel').textContent = t.decision_model || '—';
       document.getElementById('latTokens').textContent = `${t.input_tokens ?? '-'} in · 0 out`;
-      document.getElementById('latLocal').textContent = `${(t.post_ms + t.db_ms).toFixed(1)} ms`;
+      document.getElementById('latLocal').textContent = `${(Number(t.post_ms || 0) + Number(t.db_ms || 0)).toFixed(1)} ms`;
       document.getElementById('latDue').textContent = out.due_date || (out.sla && out.sla.due_date) || '—';
 
-      const maxT = Math.max(t.total_ms, 1);
+      const maxT = Math.max(Number(t.total_ms || 0), 1);
       const stages = [
-        { label: '1. Multilingual Intake', ms: t.intake_ms, col: 'bg-[#c26d09]' },
-        { label: '2. System One (S1)', ms: t.decision1_ms, col: 'bg-[#3b6ea5]' },
-        { label: '3. RAG + Policy Gate', ms: t.post_ms, col: 'bg-[#1f6b56]' },
-        { label: '4. SQLite + Work Order', ms: t.db_ms, col: 'bg-[#0f1f30]' },
+        { label: '1. Multilingual Intake', ms: Number(t.intake_ms || 0), col: 'bg-[#c26d09]' },
+        { label: '2. System One (S1)', ms: Number(t.decision1_ms || 0), col: 'bg-[#3b6ea5]' },
+        { label: '3. RAG + Policy Gate', ms: Number(t.post_ms || 0), col: 'bg-[#1f6b56]' },
+        { label: '4. SQLite + Work Order', ms: Number(t.db_ms || 0), col: 'bg-[#0f1f30]' },
       ];
       document.getElementById('latencyBars').innerHTML = stages.map(s => {
         const w = Math.max(1.5, Math.round((s.ms / maxT) * 100));
