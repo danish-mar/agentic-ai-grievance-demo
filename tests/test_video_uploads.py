@@ -325,6 +325,15 @@ def test_citizen_photo_visible_to_officer_and_portal_scripts_loaded(video_app: d
     assert list(video_dir.iterdir()) == []
 
 
+def test_console_media_panel_is_outside_the_extension_slot(video_app: dict[str, Any]) -> None:
+    # The extension loader empties and hides its slot on every render, which used to wipe the media panel.
+    html = video_app["client"].get("/console").get_data(as_text=True)
+    assert '<div id="drCitizenMedia"></div>' in html
+    assert html.index('id="drCitizenMedia"') < html.index('id="ext-officer-ticket-slot"')
+    js = video_app["client"].get("/static/js/officer_accounts.js").get_data(as_text=True)
+    assert 'getElementById("drCitizenMedia")' in js
+
+
 def test_multiple_media_uploads_linked_to_same_ticket(video_app: dict[str, Any]) -> None:
     client = video_app["client"]
     gid, tok = _create_ticket(client)
