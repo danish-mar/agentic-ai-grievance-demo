@@ -189,7 +189,12 @@ def test_e07_missed_deadline_escalates_classified_and_skips_held_tickets(tmp_pat
         _save_ticket(db, "GRV-OVERDUE", cat=cat, dept=dept, decision="HUMAN_REVIEW")
         _save_ticket(db, "GRV-HELD", cat=None, dept=None, decision="HUMAN_REVIEW")
 
-        # Advance 30 days past SLA deadline.
+        # Before 24h triage limit: held ticket is NOT escalated yet.
+        clock.advance(hours=23)
+        early = run_escalation_check(db.conn, clock=clock)
+        assert "GRV-HELD" not in [e["grievance_id"] for e in early]
+
+        # Advance past 24h triage limit (30 days total): both classified and held escalate to Level 1 supervisor.
         clock.advance(days=30)
         added = run_escalation_check(db.conn, clock=clock)
         ids = [e["grievance_id"] for e in added]
@@ -197,8 +202,13 @@ def test_e07_missed_deadline_escalates_classified_and_skips_held_tickets(tmp_pat
         overdue_ev = [e for e in added if e["grievance_id"] == "GRV-OVERDUE"][0]
         assert overdue_ev["level"] == 1
         assert overdue_ev["role_label"] == "supervisor"
-        # N-6: held / unclassified tickets must NEVER be treated as overdue.
-        assert "GRV-HELD" not in ids
-        assert get_escalation_timeline(db.conn, "GRV-HELD") == []
+        # G6: held ticket escalates to Level 1 supervisor after triage limit, with NO dept assigned.
+        assert "GRV-HELD" in ids
+        held_ev = [e for e in added if e["grievance_id"] == "GRV-HELD"][0]
+        assert held_ev["level"] == 1
+        assert held_ev["role_label"] == "supervisor"
+        held_after = db.get_grievance("GRV-HELD")
+        assert held_after["department_id"] is None
+        assert held_after["category_id"] is None
     finally:
         db.close()
