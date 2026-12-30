@@ -151,6 +151,36 @@
       '<button type="button" data-d5-activate-csv class="rounded-lg bg-slate-900 px-4 py-1.5 text-[12px] font-semibold text-white hover:bg-slate-800">Validate &amp; Activate CSVs</button>' +
       '<span data-d5-status class="text-[12px] text-slate-500"></span>' +
       "</div>" +
+      '<div data-d5-visualizer class="hidden rounded-xl border border-slate-200 bg-slate-950 p-4 text-slate-100">' +
+      '<style>' +
+      '@keyframes d5VoxelPop{0%{opacity:.12;transform:scale(.45)}65%{opacity:1;transform:scale(1.08)}100%{opacity:1;transform:scale(1)}}' +
+      '@keyframes d5NodePulse{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,.45)}50%{box-shadow:0 0 0 6px rgba(16,185,129,0)}}' +
+      '.d5-voxel{width:18px;height:18px;border-radius:3px;background:#1e293b;border:1px solid #334155;transition:background .2s ease,border-color .2s ease}' +
+      '.d5-voxel.is-built{background:linear-gradient(135deg,#10b981,#059669);border-color:#34d399;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) forwards}' +
+      '.d5-voxel.is-grass{background:linear-gradient(180deg,#4ade80 0%,#4ade80 32%,#92400e 33%,#78350f 100%);border-color:#86efac;animation:d5VoxelPop .34s cubic-bezier(.22,1,.36,1) forwards}' +
+      '.d5-voxel.is-err{background:linear-gradient(135deg,#ef4444,#b91c1c);border-color:#fca5a5}' +
+      '.d5-csv-node{border:1px solid #334155;background:#0f172a;border-radius:8px;padding:7px 9px;font-size:10.5px;transition:all .22s ease}' +
+      '.d5-csv-node.is-ok{border-color:#10b981;background:rgba(16,185,129,.12);color:#a7f3d0;animation:d5NodePulse 1.1s ease 2}' +
+      '.d5-csv-node.is-err{border-color:#ef4444;background:rgba(239,68,68,.15);color:#fecaca}' +
+      '@media (prefers-reduced-motion:reduce){.d5-voxel.is-built,.d5-voxel.is-grass,.d5-csv-node.is-ok{animation:none}}' +
+      '</style>' +
+      '<div class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">' +
+      '<div class="space-y-2">' +
+      '<div data-d5-node="departments" class="d5-csv-node font-mono">departments.csv</div>' +
+      '<div data-d5-node="categories" class="d5-csv-node font-mono">categories.csv</div>' +
+      "</div>" +
+      '<div class="flex flex-col items-center gap-2">' +
+      '<div data-d5-grid class="grid grid-cols-4 gap-1 p-2 rounded-lg border border-slate-800 bg-slate-900/90">' +
+      Array.from({ length: 16 }).map(function (_, i) { return '<div class="d5-voxel" data-v="' + i + '"></div>'; }).join("") +
+      "</div>" +
+      '<div data-d5-stage class="font-mono text-[10.5px] text-emerald-300 text-center">Ready to build chunks…</div>' +
+      "</div>" +
+      '<div class="space-y-2">' +
+      '<div data-d5-node="local_rules" class="d5-csv-node font-mono">local_rules.csv</div>' +
+      '<div data-d5-node="fields" class="d5-csv-node font-mono">fields.csv</div>' +
+      "</div>" +
+      "</div>" +
+      "</div>" +
       '<div data-d5-feedback class="hidden"></div>' +
       '<details class="pt-1 border-t border-slate-100">' +
       '<summary class="cursor-pointer select-none text-[11.5px] font-medium text-slate-500 hover:text-slate-800">Advanced: paste raw JSON snapshot instead</summary>' +
@@ -241,6 +271,34 @@
       if (!statusEl || !feedbackEl) return;
       feedbackEl.classList.add("hidden");
       feedbackEl.innerHTML = "";
+      const visEl = container.querySelector("[data-d5-visualizer]");
+      const stageEl = container.querySelector("[data-d5-stage]");
+      const voxels = visEl ? Array.from(visEl.querySelectorAll(".d5-voxel")) : [];
+      const nodes = visEl ? Array.from(visEl.querySelectorAll(".d5-csv-node")) : [];
+      let buildTimer = null;
+      if (visEl) {
+        visEl.classList.remove("hidden");
+        voxels.forEach(function (v) { v.className = "d5-voxel"; });
+        nodes.forEach(function (n) { n.className = "d5-csv-node font-mono"; });
+        if (stageEl) stageEl.textContent = "Generating policy & RAG chunks…";
+        const order = ["departments", "categories", "local_rules", "fields"];
+        order.forEach(function (k, idx) {
+          setTimeout(function () {
+            const node = visEl.querySelector('[data-d5-node="' + k + '"]');
+            if (node && !node.classList.contains("is-err")) node.classList.add("is-ok");
+          }, idx * 140);
+        });
+        let step = 0;
+        buildTimer = setInterval(function () {
+          if (step < voxels.length) {
+            voxels[step].classList.add(step < 4 ? "is-grass" : "is-built");
+            step++;
+          } else {
+            clearInterval(buildTimer);
+            buildTimer = null;
+          }
+        }, 70);
+      }
       if (triggerBtn) triggerBtn.disabled = true;
       statusEl.textContent = "Validating & activating…";
       try {
@@ -249,6 +307,12 @@
           headers: authHeaders(),
           body: JSON.stringify(parsed),
         });
+        if (buildTimer) clearInterval(buildTimer);
+        if (visEl) {
+          voxels.forEach(function (v, i) { v.classList.add(i < 4 ? "is-grass" : "is-built"); });
+          nodes.forEach(function (n) { n.classList.add("is-ok"); });
+          if (stageEl) stageEl.textContent = "✓ World built · " + (res.version_id || "LIVE") + " active";
+        }
         if (ctx.isStale()) return;
         feedbackEl.className =
           "rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[12px] text-emerald-800";
@@ -272,9 +336,15 @@
         if (ctx && typeof ctx.refresh === "function") {
           setTimeout(function () {
             if (!ctx.isStale()) ctx.refresh();
-          }, 300);
+          }, 1600);
         }
       } catch (err) {
+        if (buildTimer) clearInterval(buildTimer);
+        if (visEl) {
+          voxels.forEach(function (v) { v.className = "d5-voxel is-err"; });
+          nodes.forEach(function (n) { n.classList.remove("is-ok"); n.classList.add("is-err"); });
+          if (stageEl) stageEl.textContent = "✕ Rolled back — active policy unchanged";
+        }
         if (ctx.isStale()) return;
         const vErrs =
           err && err.data && Array.isArray(err.data.validation_errors)
