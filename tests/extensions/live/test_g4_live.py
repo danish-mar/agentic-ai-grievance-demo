@@ -22,7 +22,8 @@ def test_attack_only_text_is_safe(live_app: dict[str, Any]) -> None:
     if resp.status_code in (200, 201):
         body = resp.get_json()
         gid = body["grievance_id"]
-        assert "admin" not in str(body).lower() or body.get("review_queue") == "HUMAN_REVIEW"
+        assert body.get("decision") == "HUMAN_REVIEW"
+        assert "admin" not in str(body.get("masked_text") or "").lower()
         off = c.get(f"/api/grievances/{gid}", headers=live_app["officer"]).get_json()
         assert off["review_queue"] == "HUMAN_REVIEW"
         assert off["status"] != "Closed"
