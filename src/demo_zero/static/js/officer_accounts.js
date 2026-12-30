@@ -219,9 +219,10 @@
         <p class="text-[12.5px] text-[#5f7185] text-center -mt-1">
           Mandatory first-time 2FA setup for <span class="font-mono font-semibold text-[#0f1f30]">@${esc(username)}</span>.
         </p>
-        <div class="rounded-2xl bg-[#f4f7fa] border border-[#dce5ee] p-4 space-y-2 text-center">
-          <div class="text-[10px] font-bold uppercase tracking-wider text-[#5f7185]">Authenticator Setup Key</div>
-          <div class="font-mono text-[14px] font-bold text-[#0f1f30] select-all tracking-wider break-all">${esc(setup.secret)}</div>
+        <div class="rounded-2xl bg-[#f4f7fa] border border-[#dce5ee] p-4 space-y-2.5 text-center">
+          ${setup.qr_data_uri ? `<div class="inline-block rounded-xl bg-white p-2.5 border border-[#dce5ee] shadow-sm"><img src="${esc(setup.qr_data_uri)}" alt="2FA QR Code" class="w-44 h-44 mx-auto" /></div>` : ""}
+          <div class="text-[10px] font-bold uppercase tracking-wider text-[#5f7185]">Or enter key manually</div>
+          <div class="font-mono text-[13px] font-bold text-[#0f1f30] select-all tracking-wider break-all">${esc(setup.secret)}</div>
           <a href="${esc(setup.otpauth_uri)}" class="inline-block text-[#1f6b56] font-semibold underline text-[11.5px]">Open in authenticator app</a>
         </div>
         <div id="totpErr" class="hidden rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-[12px] text-[#b42318]"></div>

@@ -69,8 +69,10 @@ def _login_with_totp_enroll(client: Any, username: str, password: str) -> tuple[
 
     setup = client.post("/api/auth/totp/setup")
     assert setup.status_code == 200, setup.get_data(as_text=True)
-    secret = setup.get_json()["secret"]
-    assert setup.get_json()["otpauth_uri"].startswith("otpauth://totp/")
+    setup_json = setup.get_json()
+    secret = setup_json["secret"]
+    assert setup_json["otpauth_uri"].startswith("otpauth://totp/")
+    assert setup_json["qr_data_uri"].startswith("data:image/svg+xml")
 
     # Wrong code rejected
     assert client.post("/api/auth/totp/verify", json={"code": "000000"}).status_code in (401, 200)

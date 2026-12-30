@@ -154,7 +154,17 @@ def create_auth_blueprint(
         if bool(raw.get("totp_enabled")):
             return jsonify({"error": "Authenticator is already configured for this account."}), 409
         secret, otpauth_uri = account_store.begin_totp_setup(pending)
-        return jsonify({"username": pending, "secret": secret, "otpauth_uri": otpauth_uri})
+        import segno
+
+        qr_data_uri = segno.make(otpauth_uri, error="m").svg_data_uri(scale=5, border=2, dark="#0f1f30", light="#ffffff")
+        return jsonify(
+            {
+                "username": pending,
+                "secret": secret,
+                "otpauth_uri": otpauth_uri,
+                "qr_data_uri": qr_data_uri,
+            }
+        )
 
     @bp.post("/totp/verify")
     def totp_verify():
