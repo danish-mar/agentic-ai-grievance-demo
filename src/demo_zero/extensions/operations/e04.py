@@ -453,7 +453,14 @@ class EvidenceService:
         actor: str = "HUMAN_OFFICER",
         target_status: str = "Resolved",
     ) -> ClosureGateResult:
-        _ = (actor, target_status)
+        _ = target_status
+        if actor == "CITIZEN":
+            row = self.db.conn.execute(
+                "SELECT review_queue FROM grievances WHERE grievance_id = ?",
+                (grievance_id,),
+            ).fetchone()
+            if row and str(row["review_queue"] or "").strip().upper() == "AUTO_RESOLVED":
+                return ClosureGateResult(allowed=True)
         subs = self.list_submissions(grievance_id)
         if not subs:
             mode = self._effective_mode(grievance_id)

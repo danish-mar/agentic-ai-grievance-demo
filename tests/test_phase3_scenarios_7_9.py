@@ -167,9 +167,8 @@ def test_scenario_7_close_refused_for_officer_and_citizen_with_task_or_missing_p
     with pytest.raises(ValueError) as cit_err:
         db.confirm_grievance(gid)
     assert task["task_id"] in str(cit_err.value)
-    assert "evidence" in str(cit_err.value).lower()
 
-    # Finish task -> still blocked because evidence is missing.
+    # Finish task -> officer is still blocked because evidence is missing.
     assert (
         client.patch(
             f"/api/operations/tasks/{task['task_id']}/status",
@@ -198,7 +197,7 @@ def test_scenario_7_close_refused_for_officer_and_citizen_with_task_or_missing_p
     assert "fraud" not in str(sub).lower()
 
     with pytest.raises(ValueError, match="pending human officer review"):
-        db.confirm_grievance(gid)
+        db.officer_update_status(gid, "Resolved", "Unreviewed photo")
 
     # Approve evidence -> citizen confirm succeeds cleanly!
     rev = client.post(
