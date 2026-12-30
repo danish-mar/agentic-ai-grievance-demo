@@ -295,58 +295,44 @@
     };
 
     container.innerHTML =
-      '<div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">' +
+      '<div class="rounded-lg border border-[#dce5ee] bg-[#f8fafc] px-3.5 py-2.5 space-y-2">' +
       '<div class="flex flex-wrap items-center justify-between gap-2">' +
-      '<div>' +
-      '<div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Offline Draft &amp; Safe Retry (E05)</div>' +
-      '<div class="text-[12px] text-slate-600">Saved locally in your browser so spotty internet never loses your complaint or creates duplicates.</div>' +
-      "</div>" +
-      '<span data-d6-online class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ' +
+      '<div class="flex items-center gap-2">' +
+      '<span data-d6-online class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold ' +
       (navigator.onLine
         ? "border-emerald-200 bg-emerald-50 text-emerald-700"
         : "border-amber-200 bg-amber-50 text-amber-700") +
       '">' +
-      (navigator.onLine ? "Online" : "Offline") +
+      (navigator.onLine ? "● Online" : "● Offline") +
       "</span>" +
+      '<span class="text-[12px] text-[#4b5d70]">Save a backup in your browser or retry safely without duplicates.</span>' +
       "</div>" +
-      '<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">' +
-      '<label class="block text-[11px] font-semibold text-slate-600">Draft ID' +
-      '<input data-d6-draft-id type="text" value="' +
-      esc(saved.draft_id) +
-      '" class="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[12px] text-slate-800" />' +
-      "</label>" +
-      '<label class="block text-[11px] font-semibold text-slate-600">Idempotency Key' +
-      '<input data-d6-idem type="text" value="' +
-      esc(saved.idempotency_key) +
-      '" class="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[12px] text-slate-800" />' +
-      "</label>" +
+      '<div class="flex flex-wrap items-center gap-1.5">' +
+      '<button type="button" data-d6-save class="rounded-md border border-[#cfdbe7] bg-white px-2.5 py-1 text-[11.5px] font-semibold text-[#0f1f30] hover:bg-[#eef3f7]">Save Draft</button>' +
+      '<button type="button" data-d6-retry class="rounded-md bg-[#0f1f30] px-2.5 py-1 text-[11.5px] font-semibold text-white hover:bg-[#1e344b]">Safe Retry</button>' +
+      '<button type="button" data-d6-recover class="rounded-md border border-[#cfdbe7] bg-white px-2.5 py-1 text-[11.5px] font-semibold text-[#4b5d70] hover:bg-[#eef3f7]">Recover Token</button>' +
       "</div>" +
-      '<label class="block text-[11px] font-semibold text-slate-600">Draft Complaint Text' +
-      '<textarea data-d6-text rows="2" placeholder="Write your complaint to save locally or retry when back online…" class="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[12px] text-slate-800">' +
-      esc(saved.raw_text || "") +
-      "</textarea>" +
-      "</label>" +
-      '<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">' +
-      '<input data-d6-taluka type="text" placeholder="Taluka (optional)" value="' +
-      esc(saved.taluka || "") +
-      '" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[12px] text-slate-800" />' +
-      '<input data-d6-locality type="text" placeholder="Locality (optional)" value="' +
-      esc(saved.locality || "") +
-      '" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[12px] text-slate-800" />' +
-      "</div>" +
-      '<div class="flex flex-wrap items-center gap-2">' +
-      '<button type="button" data-d6-save class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[12px] font-semibold text-slate-700 hover:bg-slate-100">Save Draft</button>' +
-      '<button type="button" data-d6-retry class="rounded-lg bg-slate-900 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-slate-800">Submit / Safe Retry</button>' +
-      '<button type="button" data-d6-recover class="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-[12px] font-semibold text-indigo-700 hover:bg-indigo-100">Recover Lost Token</button>' +
       "</div>" +
       '<div data-d6-feedback class="hidden"></div>' +
+      '<details class="text-[11px] text-[#64748b]">' +
+      '<summary class="cursor-pointer select-none hover:text-[#0f1f30]">Technical details (auto-managed)</summary>' +
+      '<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">' +
+      '<label class="block font-medium">Draft ID' +
+      '<input data-d6-draft-id type="text" value="' +
+      esc(saved.draft_id) +
+      '" class="mt-0.5 w-full rounded-md border border-[#cfdbe7] bg-white px-2 py-1 font-mono text-[11px] text-[#0f1f30]" />' +
+      "</label>" +
+      '<label class="block font-medium">Retry Key (Idempotency)' +
+      '<input data-d6-idem type="text" value="' +
+      esc(saved.idempotency_key) +
+      '" class="mt-0.5 w-full rounded-md border border-[#cfdbe7] bg-white px-2 py-1 font-mono text-[11px] text-[#0f1f30]" />' +
+      "</label>" +
+      "</div>" +
+      "</details>" +
       "</div>";
 
     const idEl = container.querySelector("[data-d6-draft-id]");
     const idemEl = container.querySelector("[data-d6-idem]");
-    const textEl = container.querySelector("[data-d6-text]");
-    const talukaEl = container.querySelector("[data-d6-taluka]");
-    const locEl = container.querySelector("[data-d6-locality]");
     const fbEl = container.querySelector("[data-d6-feedback]");
 
     function showFeedback(kind, html) {
@@ -357,20 +343,36 @@
           : kind === "warn"
             ? "border-amber-200 bg-amber-50 text-amber-800"
             : "border-red-200 bg-red-50 text-red-700";
-      fbEl.className = "rounded-lg border px-3 py-2 text-[12px] " + cls;
+      fbEl.className = "rounded-md border px-2.5 py-1.5 text-[11.5px] " + cls;
       fbEl.innerHTML = html;
       fbEl.classList.remove("hidden");
     }
 
     function readForm() {
       const current = loadLocalDraft() || {};
+      const pageRaw = document.getElementById("complaintInput");
+      const pageNorm = document.getElementById("editNorm");
+      const pageTaluka = document.getElementById("editTaluka");
+      const pageLoc = document.getElementById("editLocality");
+
+      const rawText = (
+        (pageRaw && pageRaw.value) ||
+        (pageNorm && pageNorm.value) ||
+        current.raw_text ||
+        ""
+      ).trim();
+      const normText = ((pageNorm && pageNorm.value) || rawText).trim();
+      const taluka = ((pageTaluka && pageTaluka.value) || current.taluka || "").trim();
+      const locality = ((pageLoc && pageLoc.value) || current.locality || "").trim();
+
       return {
-        draft_id: (idEl.value || "").trim() || "draft-" + randomHex(6),
-        idempotency_key: (idemEl.value || "").trim() || "idem-" + randomHex(8),
+        draft_id: (idEl && idEl.value.trim()) || current.draft_id || saved.draft_id,
+        idempotency_key: (idemEl && idemEl.value.trim()) || current.idempotency_key || saved.idempotency_key,
         recovery_nonce: current.recovery_nonce || saved.recovery_nonce || "nonce-" + randomHex(10),
-        raw_text: (textEl.value || "").trim(),
-        taluka: (talukaEl.value || "").trim(),
-        locality: (locEl.value || "").trim(),
+        raw_text: rawText,
+        normalized_english: normText,
+        taluka: taluka,
+        locality: locality,
         updated_at: new Date().toISOString(),
       };
     }
@@ -380,7 +382,7 @@
       saveBtn.addEventListener("click", async function () {
         const d = readForm();
         if (!d.raw_text) {
-          showFeedback("err", "Please enter complaint text before saving a draft.");
+          showFeedback("err", "Type your complaint in the box above first, then click Save Draft.");
           return;
         }
         saveLocalDraft(d);
@@ -393,22 +395,17 @@
               idempotency_key: d.idempotency_key,
               payload: {
                 raw_text: d.raw_text,
-                normalized_english: d.raw_text,
+                normalized_english: d.normalized_english,
                 broad_location_taluka: d.taluka,
                 broad_location_locality: d.locality,
               },
             }),
           });
           if (ctx.isStale()) return;
-          showFeedback("ok", "Draft <strong>" + esc(d.draft_id) + "</strong> saved offline &amp; synced to server.");
+          showFeedback("ok", "Draft saved safely in your browser &amp; backed up on the server.");
         } catch (_err) {
           if (ctx.isStale()) return;
-          showFeedback(
-            "warn",
-            "Saved locally in browser (<strong>" +
-              esc(d.draft_id) +
-              "</strong>). Server unreachable right now — click <strong>Submit / Safe Retry</strong> when back online."
-          );
+          showFeedback("warn", "Saved locally in your browser — click <strong>Safe Retry</strong> when back online.");
         }
       });
     }
@@ -418,7 +415,7 @@
       retryBtn.addEventListener("click", async function () {
         const d = readForm();
         if (!d.raw_text) {
-          showFeedback("err", "Please enter complaint text before submitting.");
+          showFeedback("err", "Type your complaint in the box above first.");
           return;
         }
         saveLocalDraft(d);
@@ -432,7 +429,7 @@
             },
             body: JSON.stringify({
               raw_text: d.raw_text,
-              normalized_english: d.raw_text,
+              normalized_english: d.normalized_english,
               language: "en",
               broad_location_taluka: d.taluka,
               broad_location_locality: d.locality,
@@ -452,9 +449,9 @@
               "ok",
               "Submitted ticket <strong>" +
                 esc(res.grievance_id) +
-                "</strong> (status: " +
+                "</strong> (" +
                 esc(res.status || "submitted") +
-                "). Key saved for safe recovery."
+                "). Safe retry key stored."
             );
           }
         } catch (err) {
@@ -485,11 +482,11 @@
             "ok",
             "Recovered access to <strong>" +
               esc(res.grievance_id) +
-              "</strong>. New ticket token issued (old token revoked)."
+              "</strong>. Fresh ticket token issued (old token revoked)."
           );
         } catch (err) {
           if (ctx.isStale()) return;
-          showFeedback("err", esc(err && err.message ? err.message : "Could not recover ticket access."));
+          showFeedback("err", esc(err && err.message ? err.message : "No submitted ticket found to recover yet."));
         } finally {
           recoverBtn.disabled = false;
         }
