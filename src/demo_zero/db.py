@@ -1803,7 +1803,16 @@ class GrievanceDB:
         identity_hiding_override: bool = False,
         audit_action: str | None = None,
         notification_message: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        ext_extra = dict(extra) if extra else {}
+        policy_version_val = ext_extra.get("policy_version")
+        answers_json_val = ext_extra.get("answers_json")
+        if answers_json_val is None and isinstance(ext_extra.get("answers"), dict):
+            answers_json_val = json.dumps(ext_extra["answers"])
+        missing_fields_json_val = ext_extra.get("missing_fields_json")
+        if missing_fields_json_val is None and isinstance(ext_extra.get("missing_fields"), list):
+            missing_fields_json_val = json.dumps(ext_extra["missing_fields"])
         now = self._now()
         now_iso = now.isoformat(timespec="seconds")
         is_unclassified = category is None or department is None
@@ -1871,8 +1880,9 @@ class GrievanceDB:
                     ai_summary, policy_rule_applied, retrieved_precedent_ids, incident_group_id,
                     sla_days, due_date, sla_risk_tier, sla_risk_reason, sla_alert, sensitive, identity_hiding,
                     resolution_text, resolution_actor, ai_auto_closed, langfuse_trace_url,
-                    submission_date, resolution_date, submitted_at, resolved_at, data_origin
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DEMO')
+                    submission_date, resolution_date, submitted_at, resolved_at, data_origin,
+                    policy_version, answers_json, missing_fields_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DEMO', ?, ?, ?)
                 """,
                 (
                     grievance_id,
@@ -1913,6 +1923,9 @@ class GrievanceDB:
                     None,
                     now_iso,
                     None,
+                    policy_version_val,
+                    answers_json_val,
+                    missing_fields_json_val,
                 ),
             )
 
@@ -2013,6 +2026,8 @@ class GrievanceDB:
                 "submitted_at": now_iso,
                 "due_date": due_iso,
                 "is_unclassified": is_unclassified,
+                "access_token_hash": access_token_hash,
+                **{k: v for k, v in ext_extra.items() if k not in ("grievance_id", "access_token_hash")},
             }
             self.registry.run_on_ticket_save(grievance_id, save_context, conn=self.conn)
             self.registry.run_on_ticket_event("CREATED", grievance_id, save_context, conn=self.conn)

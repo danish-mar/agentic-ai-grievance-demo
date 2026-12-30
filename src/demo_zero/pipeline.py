@@ -92,12 +92,15 @@ def process_confirmed_grievance(
     intake_channel: str,
     draft_edited: bool = False,
     extensions: ExtensionRegistry | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run System One, RAG, duplicate/SLA checks, Policy Gate, persistence, and Langfuse tracing."""
     ext = extensions or ExtensionRegistry()
+    save_extra: dict[str, Any] = dict(extra) if extra else {}
     # Screen untrusted citizen text via extension hook before any AI call; keep blocked instructions out.
     raw_check = ext.check_text(raw_text, source="CITIZEN_INPUT")
     norm_check = ext.check_text(normalized_english, source="CITIZEN_INPUT")
+    save_extra["security_results"] = [r for r in (raw_check, norm_check) if r.flagged]
     screened_raw = raw_check.sanitized_text if raw_check.sanitized_text is not None else raw_text
     screened_norm = norm_check.sanitized_text if norm_check.sanitized_text is not None else normalized_english
     input_risk_codes = tuple(sorted(set(raw_check.risk_codes) | set(norm_check.risk_codes)))
@@ -236,7 +239,19 @@ def process_confirmed_grievance(
                         effective_cat["responsible_department_id"] = pol.department_id
                     if pol.sla_days is not None:
                         effective_cat["sla_days"] = int(pol.sla_days)
+                    if pol.assignee:
+                        effective_cat["default_assignee"] = pol.assignee
                     category = effective_cat
+                    if pol.policy_version:
+                        save_extra["policy_version"] = pol.policy_version
+                    if pol.required_fields:
+                        raw_answers = save_extra.get("answers")
+                        answers_dict = raw_answers if isinstance(raw_answers, dict) else {}
+                        missing_list = [
+                            fid for fid in pol.required_fields
+                            if fid not in answers_dict or answers_dict[fid] is None or str(answers_dict[fid]).strip() == ""
+                        ]
+                        save_extra["missing_fields"] = missing_list
                     if pol.require_review:
                         forced_review_reasons.append(
                             f"POLICY_REQUIRE_REVIEW: Policy {pol.policy_version} requires human review."
@@ -347,6 +362,7 @@ def process_confirmed_grievance(
                 sensitive_override=conservative_sensitive,
                 identity_hiding_override=conservative_identity_hiding,
                 audit_action="ROUTE_MANUAL_TRIAGE",
+                extra=save_extra,
             )
             db_ms = (time.perf_counter() - t_db0) * 1000.0
             return (
@@ -547,6 +563,7 @@ def process_confirmed_grievance(
                 sensitive_override=hold_sensitive,
                 identity_hiding_override=hold_identity_hiding,
                 audit_action="ROUTE_PROTECTED_TRIAGE",
+                extra=save_extra,
             )
             db_ms = (time.perf_counter() - t_db0) * 1000.0
             return (
@@ -644,6 +661,7 @@ def process_confirmed_grievance(
             ),
             total_latency_ms=total_ai_ms,
             model_name=active_dec.model,
+            extra=save_extra,
         )
         db_ms = (time.perf_counter() - t_db0) * 1000.0
         return (

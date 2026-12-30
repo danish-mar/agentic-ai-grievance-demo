@@ -112,6 +112,7 @@ def run_pipeline(
         intake_model=intake.model,
         intake_ms=intake.latency_ms,
         intake_channel="TERMINAL_CLI" if use_intake else "TERMINAL_DIRECT",
+        extensions=db.registry,
     )
     out["intake"] = intake
     return out

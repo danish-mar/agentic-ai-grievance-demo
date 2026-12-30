@@ -281,6 +281,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         intake_ms: float,
         intake_channel: str,
         draft_edited: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         out = process_confirmed_grievance(
             db=db,
@@ -298,6 +299,8 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             intake_ms=intake_ms,
             intake_channel=intake_channel,
             draft_edited=draft_edited,
+            extensions=db.registry,
+            extra=extra,
         )
         saved = out["saved"]
         dec = out["decision"]
@@ -527,10 +530,13 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 return jsonify({"error": f"Complaint text exceeds {MAX_TEXT_CHARS} characters."}), 400
 
             try:
-                if use_intake and intake_client is not None:
-                    res = intake_client.parse(raw_text, known_localities=known_areas)
+                checked_in = db.registry.check_text(raw_text, source="CITIZEN_INPUT")
+                screened_in = checked_in.sanitized_text if checked_in.sanitized_text is not None else raw_text
+                active_intake = app.extensions.get("axiom_intake_override") or intake_client
+                if use_intake and active_intake is not None:
+                    res = active_intake.parse(screened_in, known_localities=known_areas)
                 else:
-                    res = build_direct_intake(raw_text)
+                    res = build_direct_intake(screened_in)
             except Exception as exc:
                 req_id = uuid.uuid4().hex[:8]
                 logger.warning("intake parse failed req_id=%s err_type=%s", req_id, type(exc).__name__)
@@ -589,6 +595,22 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         else:
             ai_summary = scrub_pii(raw_summary or normalized)[:300]
 
+        ext_extra: dict[str, Any] = {}
+        if isinstance(body.get("answers"), dict):
+            ext_extra["answers"] = body["answers"]
+        idem_key = (request.headers.get("Idempotency-Key") or str(body.get("idempotency_key") or "")).strip()
+        if idem_key:
+            ext_extra["idempotency_key"] = idem_key
+            ext_extra["idempotency_payload"] = {
+                "raw_text": raw_text,
+                "normalized_english": normalized,
+                "broad_location_taluka": taluka,
+                "broad_location_locality": locality,
+                "answers": body.get("answers") if isinstance(body.get("answers"), dict) else {},
+            }
+            if body.get("recovery_nonce"):
+                ext_extra["recovery_nonce"] = str(body["recovery_nonce"]).strip()
+
         try:
             out = _process_confirmed(
                 raw_text=raw_text,
@@ -601,6 +623,7 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 intake_ms=safe_intake_ms,
                 intake_channel="WEB_UI",
                 draft_edited=draft_edited,
+                extra=ext_extra or None,
             )
             return jsonify(serialize_citizen_submission(out)), 201
         except Exception as exc:
@@ -863,12 +886,18 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             }
         )
 
+    # Register all enabled extensions in deterministic order (E01..E07 + reminders), then migrate & fail-fast.
     if settings.enable_ext_01_live_policy:
         from .extensions.governance.activation import register_e01
 
         app.extensions["axiom_e01_service"] = register_e01(
             db.registry, db, decision_engine=decision_engine
         )
+
+    if settings.enable_ext_02_prompt_injection:
+        from .extensions.intelligence.injection import register_e02
+
+        register_e02(db.registry, enabled=True, conn=db.conn, clock=db.clock)
 
     if settings.enable_ext_03_dept_dependencies:
         from .extensions.operations.e03 import register_e03
@@ -879,6 +908,33 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         from .extensions.operations.e04 import register_e04
 
         app.extensions["axiom_e04_service"] = register_e04(db.registry, db)
+
+    if settings.enable_ext_05_offline_resilience:
+        from .extensions.governance.idempotency import register_e05
+        from .extensions.intelligence.reminders import register_reminders
+
+        app.extensions["axiom_e05_service"] = register_e05(db.registry, db)
+        register_reminders(db.registry, enabled=True)
+
+    if settings.enable_ext_06_recurring_hotspots:
+        from .extensions.intelligence.hotspots import register_e06
+
+        register_e06(db.registry, enabled=True)
+
+    if settings.enable_ext_07_escalation_ladder:
+        from .extensions.intelligence.escalation import register_e07
+
+        register_e07(
+            db.registry,
+            enabled=True,
+            clock=db.clock,
+            resolve_policy=db.registry.resolve_policy,
+        )
+
+    from .extensions.migrations import run_extension_migrations
+
+    run_extension_migrations(db.conn, is_postgres=(db.backend == "postgres"))
+    db.registry.validate_enabled_flags(settings.extension_flags())
 
     ext_ctx = ExtensionAppContext(
         db=db,
