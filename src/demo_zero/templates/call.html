@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>AXIOM ZERO · Live Voice Call</title>
+  <script src="/static/tailwind.js"></script>
+  <style>
+    body {
+      background:
+        radial-gradient(900px 500px at 20% 0%, rgba(31, 107, 86, 0.28), transparent 60%),
+        radial-gradient(800px 450px at 85% 100%, rgba(59, 110, 165, 0.24), transparent 60%),
+        #071019;
+      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    @keyframes orbPulse {
+      0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(31, 179, 129, 0.42), 0 0 60px rgba(31, 179, 129, 0.35); }
+      50% { transform: scale(1.06); box-shadow: 0 0 0 22px rgba(31, 179, 129, 0), 0 0 90px rgba(31, 179, 129, 0.55); }
+    }
+    .orb-idle {
+      background: radial-gradient(circle at 35% 30%, #2a5449, #0f2924 70%);
+      box-shadow: 0 0 40px rgba(31, 107, 86, 0.25);
+    }
+    .orb-live {
+      background: radial-gradient(circle at 35% 30%, #34d399, #1f6b56 60%, #0b2e24 100%);
+      animation: orbPulse 2s ease-in-out infinite;
+    }
+    .orb-muted {
+      background: radial-gradient(circle at 35% 30%, #64748b, #1e293b 70%);
+      box-shadow: none;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col justify-between">
+  <header class="px-5 pt-5 pb-3 flex items-center justify-between max-w-md w-full mx-auto">
+    <div class="flex items-center gap-2.5">
+      <div class="w-8 h-8 rounded-xl bg-white/10 border border-white/15 flex items-center justify-center">
+        <svg class="w-4 h-4 text-emerald-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l8 16H4L12 3z"/>
+        </svg>
+      </div>
+      <div class="leading-tight">
+        <div class="text-[11px] font-bold tracking-[0.2em] text-emerald-300">AXIOM ZERO</div>
+        <div class="text-[11px] text-slate-400 font-mono">{{ live_model }} · WebRTC</div>
+      </div>
+    </div>
+    <span id="callStatusPill" class="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-white/10 border border-white/15 text-slate-200">
+      {{ "Ready" if live_configured else "API key missing" }}
+    </span>
+  </header>
+
+  <main class="flex-1 flex flex-col items-center justify-center px-5 py-6 max-w-md w-full mx-auto gap-7">
+    <div class="text-center space-y-1.5">
+      <h1 class="text-[24px] font-bold tracking-[-0.02em] text-white">Voice Intake Call</h1>
+      <p id="callSubtitle" class="text-[13px] text-slate-300">
+        Speak naturally in English, Hindi, Marathi, or Minglish.
+      </p>
+      <div id="callTimer" class="font-mono text-[13px] text-emerald-300 tracking-wider pt-1">00:00</div>
+    </div>
+
+    <div class="relative flex items-center justify-center">
+      <div id="callOrb" class="orb-idle w-44 h-44 rounded-full flex items-center justify-center transition-all duration-300 border border-white/20">
+        <svg class="w-14 h-14 text-white/90" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/>
+          <path stroke-linecap="round" stroke-linejoin="round" d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8"/>
+        </svg>
+      </div>
+    </div>
+
+    <div id="callError" class="hidden w-full rounded-xl bg-red-500/15 border border-red-400/35 px-4 py-2.5 text-[12.5px] text-red-100"></div>
+
+    <div id="transcriptBox" class="w-full rounded-2xl bg-white/[0.06] border border-white/10 p-4 max-h-48 overflow-y-auto space-y-2 text-[12.5px] text-slate-200">
+      <div class="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">Live Transcript</div>
+      <div id="transcriptLog" class="space-y-1.5 text-slate-300">
+        <p class="text-slate-400 italic">Tap Call to start speaking with AXIOM ZERO…</p>
+      </div>
+    </div>
+
+    <div id="ticketBanner" class="hidden w-full rounded-2xl bg-emerald-500/15 border border-emerald-400/35 p-4 text-[12.5px] space-y-1"></div>
+  </main>
+
+  <footer class="px-5 pb-8 pt-3 max-w-md w-full mx-auto space-y-3">
+    <div class="flex items-center justify-center gap-4">
+      <button id="btnMute" type="button" disabled
+        class="w-14 h-14 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white hover:bg-white/20 disabled:opacity-40 transition active:scale-95"
+        title="Mute / Unmute">
+        <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/>
+          <path stroke-linecap="round" stroke-linejoin="round" d="M19 10v2a7 7 0 01-14 0v-2"/>
+        </svg>
+      </button>
+
+      <button id="btnCallToggle" type="button"
+        class="px-9 h-14 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[15px] shadow-lg transition active:scale-95 flex items-center gap-2.5">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"/>
+        </svg>
+        <span id="btnCallLabel">Start Call</span>
+      </button>
+    </div>
+
+    <button id="btnFileFromCall" type="button" disabled
+      class="w-full py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-slate-100 text-[12.5px] font-semibold disabled:opacity-40 transition">
+      File Grievance from Call Transcript
+    </button>
+
+    <div class="text-center text-[11px] text-slate-400">
+      Android companion voice prototype · <a href="/" class="text-emerald-300 underline">Citizen Portal</a>
+    </div>
+  </footer>
+
+  <audio id="remoteAudio" autoplay playsinline class="hidden"></audio>
+  <script src="/static/js/citizen_call.js"></script>
+</body>
+</html>

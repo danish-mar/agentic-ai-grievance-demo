@@ -1011,6 +1011,10 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
 
     register_video_blueprint(app, db=db, require_ticket_or_officer=_require_ticket_or_officer)
 
+    from .live_call import register_live_call_blueprint
+
+    register_live_call_blueprint(app, gemini_api_key=settings.gemini_api_key)
+
     return app
 
 
