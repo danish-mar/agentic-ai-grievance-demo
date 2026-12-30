@@ -43,6 +43,9 @@ def _has_csv_pack(csv_dir: Path) -> bool:
 VALID_MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64
 VALID_MOV = b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  " + b"\x00" * 64
 VALID_WEBM = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01\x42\xf2\x81\x04\x42\xf3\x81\x08\x42\x82\x84webm\x42\x87\x81\x04" + b"\x00" * 64
+VALID_JPG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00" + b"\x00" * 32
+VALID_PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 32
+VALID_WEBP = b"RIFF\x24\x00\x00\x00WEBP" + b"\x00" * 32
 
 
 def _create_ticket(client: Any) -> tuple[str, str]:
@@ -241,3 +244,35 @@ def test_video_storage_outside_static_and_traversal_safe(video_app: dict[str, An
     stored_files = list(video_dir.iterdir())
     assert len(stored_files) == 1
     assert stored_files[0].resolve().is_relative_to(video_dir.resolve())
+
+
+def test_upload_valid_photos_jpg_png_webp_and_reject_fake(video_app: dict[str, Any]) -> None:
+    client = video_app["client"]
+    gid, tok = _create_ticket(client)
+    headers = {"X-Ticket-Token": tok}
+
+    for fname, payload, mime, fmt in (
+        ("hole.jpg", VALID_JPG, "image/jpeg", "jpg"),
+        ("hole2.jpeg", VALID_JPG, "image/jpeg", "jpg"),
+        ("leak.png", VALID_PNG, "image/png", "png"),
+        ("road.webp", VALID_WEBP, "image/webp", "webp"),
+    ):
+        r = client.post(
+            f"/api/grievances/{gid}/videos",
+            data={"video": (io.BytesIO(payload), fname, mime)},
+            headers=headers,
+            content_type="multipart/form-data",
+        )
+        assert r.status_code == 201, r.get_data(as_text=True)
+        meta = r.get_json()
+        assert meta["kind"] == "photo"
+        assert meta["format"] == fmt
+        assert meta["mime_type"] == mime
+
+    bad = client.post(
+        f"/api/grievances/{gid}/videos",
+        data={"video": (io.BytesIO(b"<html>not a photo</html>"), "fake.jpg", "image/jpeg")},
+        headers=headers,
+        content_type="multipart/form-data",
+    )
+    assert bad.status_code == 400

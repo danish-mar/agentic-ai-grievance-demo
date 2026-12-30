@@ -14,15 +14,23 @@ DEFAULT_MAX_VIDEO_BYTES = 10 * 1024 * 1024  # 10 MB (matches Flask MAX_CONTENT_L
 DEFAULT_VIDEO_DIR = "video_uploads"
 
 ALLOWED_VIDEO_EXTENSIONS: frozenset[str] = frozenset({"mp4", "webm", "mov"})
+ALLOWED_PHOTO_EXTENSIONS: frozenset[str] = frozenset({"jpg", "jpeg", "png", "webp"})
+ALLOWED_MEDIA_EXTENSIONS: frozenset[str] = ALLOWED_VIDEO_EXTENSIONS | ALLOWED_PHOTO_EXTENSIONS
 FORMAT_MIME: dict[str, str] = {
     "mp4": "video/mp4",
     "webm": "video/webm",
     "mov": "video/quicktime",
+    "jpg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
 }
 ALLOWED_CLIENT_MIMES: dict[str, frozenset[str]] = {
     "mp4": frozenset({"video/mp4", "application/mp4", "application/octet-stream", ""}),
     "mov": frozenset({"video/quicktime", "video/mov", "video/x-quicktime", "application/octet-stream", ""}),
     "webm": frozenset({"video/webm", "application/octet-stream", ""}),
+    "jpg": frozenset({"image/jpeg", "image/jpg", "image/pjpeg", "application/octet-stream", ""}),
+    "png": frozenset({"image/png", "image/x-png", "application/octet-stream", ""}),
+    "webp": frozenset({"image/webp", "application/octet-stream", ""}),
 }
 _MP4_BRANDS: frozenset[bytes] = frozenset(
     {b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"M4V ", b"M4A ", b"dash", b"MSNV", b"f4v "}
@@ -89,9 +97,16 @@ def _sanitize_original_filename(raw_name: str) -> str:
 
 
 def _sniff_video_format(payload: bytes) -> str | None:
-    """Inspect container magic bytes to detect mp4, mov, or webm."""
+    """Inspect magic bytes to detect mp4, mov, webm, jpg, png, or webp."""
     if len(payload) < 12:
         return None
+    # Photos
+    if payload[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if payload[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+        return "webp"
     # ISO BMFF (MP4 / MOV): size(4) + 'ftyp'(4) + major_brand(4)
     if payload[4:8] == b"ftyp":
         major = payload[8:12]
@@ -115,36 +130,37 @@ def validate_video_upload(
 ) -> tuple[str, str, str]:
     """Return (safe_original_filename, format_ext, canonical_mime) or raise VideoValidationError."""
     if not payload:
-        raise VideoValidationError("Uploaded video file is empty.", status_code=400)
+        raise VideoValidationError("Uploaded file is empty.", status_code=400)
     if len(payload) > max_bytes:
         mb = max_bytes / (1024 * 1024)
         label = f"{mb:.0f} MB" if mb >= 1 else f"{max_bytes} bytes"
-        raise VideoValidationError(f"Video exceeds the {label} limit.", status_code=413)
+        raise VideoValidationError(f"File exceeds the {label} limit.", status_code=413)
 
     safe_name = _sanitize_original_filename(filename)
     ext = Path(safe_name).suffix.lower().lstrip(".")
-    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+    if ext not in ALLOWED_MEDIA_EXTENSIONS:
         raise VideoValidationError(
-            "Unsupported video extension. Allowed: .mp4, .webm, .mov.",
+            "Unsupported extension. Allowed: .mp4, .webm, .mov, .jpg, .jpeg, .png, .webp.",
             status_code=400,
         )
+    normalized_ext = "jpg" if ext == "jpeg" else ext
 
     detected_fmt = _sniff_video_format(payload)
     if detected_fmt is None:
         raise VideoValidationError(
-            "File content does not match a valid MP4, WebM, or MOV video header.",
+            "File content does not match a valid video (MP4/WebM/MOV) or photo (JPG/PNG/WebP) header.",
             status_code=400,
         )
-    if detected_fmt != ext:
+    if detected_fmt != normalized_ext:
         raise VideoValidationError(
-            f"File extension (.{ext}) does not match detected video format ({detected_fmt}).",
+            f"File extension (.{ext}) does not match detected format ({detected_fmt}).",
             status_code=400,
         )
 
     normalized_mime = (content_type or "").split(";", 1)[0].strip().lower()
     if normalized_mime not in ALLOWED_CLIENT_MIMES[detected_fmt]:
         raise VideoValidationError(
-            f"Unsupported MIME type '{normalized_mime}' for {detected_fmt} video.",
+            f"Unsupported MIME type '{normalized_mime}' for {detected_fmt} file.",
             status_code=400,
         )
 
@@ -177,12 +193,14 @@ def ensure_video_schema(conn: Any, is_postgres: bool) -> None:
 
 def _serialize_video_row(row: Any) -> dict[str, Any]:
     r = dict(row)
+    fmt = str(r["format"])
     return {
         "video_id": r["video_id"],
         "grievance_id": r["grievance_id"],
         "original_filename": r["original_filename"],
         "mime_type": r["mime_type"],
-        "format": r["format"],
+        "format": fmt,
+        "kind": "photo" if fmt in ("jpg", "png", "webp") else "video",
         "size_bytes": int(r["size_bytes"]),
         "sha256": r["sha256"],
         "uploaded_by": r["uploaded_by"],

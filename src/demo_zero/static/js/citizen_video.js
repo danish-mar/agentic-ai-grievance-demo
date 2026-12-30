@@ -1,8 +1,17 @@
 (function () {
   "use strict";
 
-  const ALLOWED_EXT = new Set(["mp4", "webm", "mov"]);
+  const ALLOWED_VIDEO_EXT = new Set(["mp4", "webm", "mov"]);
+  const ALLOWED_PHOTO_EXT = new Set(["jpg", "jpeg", "png", "webp"]);
+  const ALLOWED_EXT = new Set([...ALLOWED_VIDEO_EXT, ...ALLOWED_PHOTO_EXT]);
+  const ACCEPT_ATTR =
+    ".mp4,.webm,.mov,.jpg,.jpeg,.png,.webp,video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp";
   const MAX_BYTES = 10 * 1024 * 1024; // 10 MB (matches backend MAX_VIDEO_BYTES)
+  const DRAFT_KEY = "axiom_e05_draft_v1";
+
+  let queuedVideoFile = null;
+  let queuedPreviewUrl = null;
+  let autoUploadedForGid = "";
 
   function esc(val) {
     return String(val ?? "")
@@ -18,6 +27,26 @@
     if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
     if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
     return `${n} B`;
+  }
+
+  function readDraft() {
+    try {
+      const raw = localStorage.getItem(DRAFT_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function writeDraft(patch) {
+    try {
+      const current = readDraft();
+      const next = { ...current, ...patch, saved_at: new Date().toISOString() };
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(next));
+      return next;
+    } catch (_) {
+      return null;
+    }
   }
 
   function getSavedToken(gid) {
@@ -39,17 +68,216 @@
     return "";
   }
 
+  function isPhotoFile(file) {
+    if (!file) return false;
+    const ext = (file.name || "").split(".").pop().toLowerCase();
+    return ALLOWED_PHOTO_EXT.has(ext) || (file.type || "").startsWith("image/");
+  }
+
   function validateFile(file) {
-    if (!file) return "Please choose a video file first.";
+    if (!file) return "Please choose a video or photo file first.";
     const ext = (file.name || "").split(".").pop().toLowerCase();
     if (!ALLOWED_EXT.has(ext)) {
-      return "Unsupported format. Please select an MP4, WebM, or MOV video.";
+      return "Unsupported format. Allowed: MP4, WebM, MOV, JPG, PNG, or WebP.";
     }
-    if (file.size <= 0) return "The selected video file is empty.";
+    if (file.size <= 0) return "The selected file is empty.";
     if (file.size > MAX_BYTES) {
-      return `Video is too large (${formatBytes(file.size)}). Maximum allowed is 10 MB.`;
+      return `File is too large (${formatBytes(file.size)}). Maximum allowed is 10 MB.`;
     }
     return null;
+  }
+
+  function uploadVideoXHR(gid, token, file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const fd = new FormData();
+      fd.append("video", file, file.name);
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/grievances/${encodeURIComponent(gid)}/videos`);
+      xhr.setRequestHeader("X-Ticket-Token", token);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && typeof onProgress === "function") {
+          onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            resolve(JSON.parse(xhr.responseText || "{}"));
+          } catch (_) {
+            resolve({});
+          }
+        } else {
+          let msg = `Upload failed (HTTP ${xhr.status}).`;
+          try {
+            const j = JSON.parse(xhr.responseText || "{}");
+            if (j.error) msg = j.error;
+          } catch (_) {
+            // keep default error
+          }
+          reject(new Error(msg));
+        }
+      };
+      xhr.onerror = () => reject(new Error("Network error during upload. Please try again."));
+      xhr.send(fd);
+    });
+  }
+
+  function mountAutoSaveDraft() {
+    const textarea = document.getElementById("complaintInput");
+    if (!textarea || textarea.dataset.autosaveBound === "1") return;
+    textarea.dataset.autosaveBound = "1";
+
+    // Subtle draft-saved pill next to "PII Screened"
+    let badge = document.getElementById("autosaveStatusBadge");
+    if (!badge) {
+      const piiPill = textarea.closest(".civic-card")?.querySelector("span.rounded-full");
+      if (piiPill && piiPill.parentElement) {
+        const wrap = document.createElement("div");
+        wrap.className = "flex items-center gap-2 shrink-0";
+        piiPill.parentElement.insertBefore(wrap, piiPill);
+        badge = document.createElement("span");
+        badge.id = "autosaveStatusBadge";
+        badge.className =
+          "hidden inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#f4f7fa] text-[#5f7185] text-[11px] font-medium border border-[#dce5ee]";
+        wrap.appendChild(badge);
+        wrap.appendChild(piiPill);
+      }
+    }
+
+    function setBadge(label, active) {
+      if (!badge) return;
+      if (!label) {
+        badge.classList.add("hidden");
+        return;
+      }
+      badge.classList.remove("hidden");
+      badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${active ? "bg-[#1f7a5c]" : "bg-[#9db0c3]"}"></span>${esc(label)}`;
+    }
+
+    // Restore saved draft into complaint textarea if empty
+    const saved = readDraft();
+    const restoredText = saved.raw_text || saved.complaint_text || "";
+    if (!textarea.value && restoredText) {
+      textarea.value = restoredText;
+      if (typeof window.updateCharCount === "function") window.updateCharCount();
+      setBadge("Draft restored", true);
+    }
+
+    let timer = null;
+    textarea.addEventListener("input", () => {
+      setBadge("Saving…", false);
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const val = textarea.value;
+        writeDraft({ raw_text: val });
+        setBadge(val.trim() ? "Draft saved" : "", !!val.trim());
+      }, 250);
+    });
+
+    ["editTaluka", "editLocality"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (!el || el.dataset.autosaveBound === "1") return;
+      el.dataset.autosaveBound = "1";
+      el.addEventListener("input", () => {
+        writeDraft(id === "editTaluka" ? { taluka: el.value } : { locality: el.value });
+      });
+    });
+  }
+
+  function mountSubmitCardVideoPicker() {
+    const audioInput = document.getElementById("audioUpload");
+    if (!audioInput || document.getElementById("btnAddVideoInline")) return;
+    const toolbar = audioInput.parentElement;
+    if (!toolbar) return;
+
+    const divider = document.createElement("div");
+    divider.className = "h-5 w-px bg-[#dce5ee] hidden sm:block";
+
+    const btn = document.createElement("button");
+    btn.id = "btnAddVideoInline";
+    btn.type = "button";
+    btn.className =
+      "btn-tap inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white border border-[#9db0c3] hover:border-[#0f1f30] text-[13px] font-medium text-[#0f1f30]";
+    btn.innerHTML = `
+      <svg class="w-4 h-4 text-[#0f1f30]" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"/>
+      </svg>
+      <span>Attach Video / Photo</span>
+    `;
+
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.id = "videoUploadInline";
+    fileInput.accept = ACCEPT_ATTR;
+    fileInput.className = "hidden";
+
+    btn.addEventListener("click", () => fileInput.click());
+
+    toolbar.appendChild(divider);
+    toolbar.appendChild(btn);
+    toolbar.appendChild(fileInput);
+
+    // Compact preview container right below the toolbar row
+    const rowOuter = toolbar.parentElement;
+    const previewBox = document.createElement("div");
+    previewBox.id = "inlineVideoPreviewBox";
+    previewBox.className = "hidden rounded-xl bg-[#f4f7fa] border border-[#dce5ee] p-3 space-y-2";
+    rowOuter.parentElement.insertBefore(previewBox, rowOuter.nextSibling);
+
+    function clearInlineVideo() {
+      if (queuedPreviewUrl) {
+        URL.revokeObjectURL(queuedPreviewUrl);
+        queuedPreviewUrl = null;
+      }
+      queuedVideoFile = null;
+      fileInput.value = "";
+      previewBox.innerHTML = "";
+      previewBox.classList.add("hidden");
+    }
+
+    function showInlineError(msg) {
+      previewBox.classList.remove("hidden");
+      previewBox.innerHTML = `
+        <div class="flex items-center justify-between gap-2 text-[12px] text-[#b42318]">
+          <span>${esc(msg)}</span>
+          <button type="button" class="inline-video-clear font-semibold hover:underline">Dismiss</button>
+        </div>
+      `;
+      previewBox.querySelector(".inline-video-clear")?.addEventListener("click", clearInlineVideo);
+    }
+
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      const err = validateFile(file);
+      if (err) {
+        clearInlineVideo();
+        showInlineError(err);
+        return;
+      }
+      if (queuedPreviewUrl) URL.revokeObjectURL(queuedPreviewUrl);
+      queuedVideoFile = file;
+      autoUploadedForGid = "";
+      queuedPreviewUrl = URL.createObjectURL(file);
+      previewBox.classList.remove("hidden");
+      const thumbHtml = isPhotoFile(file)
+        ? `<img src="${esc(queuedPreviewUrl)}" alt="Preview" class="w-24 h-16 rounded-lg object-cover bg-white border border-[#dce5ee] shrink-0" />`
+        : `<video src="${esc(queuedPreviewUrl)}" class="w-24 h-16 rounded-lg object-cover bg-black shrink-0" muted playsinline preload="metadata"></video>`;
+      previewBox.innerHTML = `
+        <div class="flex items-center gap-3">
+          ${thumbHtml}
+          <div class="min-w-0 flex-1">
+            <div class="text-[12.5px] font-semibold text-[#0f1f30] truncate">${esc(file.name)}</div>
+            <div class="text-[11px] text-[#5f7185] tabular">${esc(formatBytes(file.size))} · Uploads automatically when you submit</div>
+          </div>
+          <button type="button" class="inline-video-remove text-[12px] text-[#b42318] font-semibold hover:underline shrink-0">Remove</button>
+        </div>
+      `;
+      previewBox.querySelector(".inline-video-remove")?.addEventListener("click", clearInlineVideo);
+    });
+
+    // Expose clear helper so post-submit auto-upload cleans up preview
+    window._axiomClearInlineVideo = clearInlineVideo;
   }
 
   function buildWidget(container, gid, token) {
@@ -67,16 +295,16 @@
     card.innerHTML = `
       <div class="flex items-center justify-between gap-2">
         <div>
-          <div class="text-[11px] font-semibold uppercase tracking-wider text-[#5f7185]">Video Evidence</div>
-          <p class="text-[12px] text-[#4b5d70]">Attach a short clip (.mp4, .webm, or .mov · max 10 MB) for <span class="font-mono font-semibold text-[#0f1f30]">${esc(gid)}</span>.</p>
+          <div class="text-[11px] font-semibold uppercase tracking-wider text-[#5f7185]">Video &amp; Photo Evidence</div>
+          <p class="text-[12px] text-[#4b5d70]">Attach a video (.mp4, .webm, .mov) or photo (.jpg, .png, .webp · max 10 MB) for <span class="font-mono font-semibold text-[#0f1f30]">${esc(gid)}</span>.</p>
         </div>
         <span class="text-[11px] font-mono text-[#7a8da1] video-count"></span>
       </div>
       <div class="flex flex-col sm:flex-row sm:items-center gap-2.5">
-        <input type="file" accept=".mp4,.webm,.mov,video/mp4,video/webm,video/quicktime"
+        <input type="file" accept="${ACCEPT_ATTR}"
           class="video-file-input block w-full text-[12px] text-[#33465a] file:mr-3 file:py-1.5 file:px-3 file:rounded-full file:border-0 file:text-[12px] file:font-semibold file:bg-[#0f1f30] file:text-white hover:file:bg-[#1a334e] cursor-pointer" />
         <button type="button" class="video-upload-btn btn-tap shrink-0 px-4 py-1.5 rounded-full bg-[#1f6b56] hover:bg-[#195947] text-white text-[12px] font-semibold disabled:opacity-50" disabled>
-          Upload Video
+          Upload Media
         </button>
       </div>
       <div class="video-preview-wrap hidden rounded-lg border border-[#dce5ee] bg-white p-2 space-y-1.5">
@@ -84,7 +312,7 @@
           <span class="video-preview-name font-medium text-[#0f1f30] truncate"></span>
           <span class="video-preview-size tabular shrink-0 ml-2"></span>
         </div>
-        <video class="video-preview-el w-full max-h-48 rounded bg-black" controls muted playsinline preload="metadata"></video>
+        <div class="video-preview-slot"></div>
       </div>
       <div class="video-progress-wrap hidden space-y-1">
         <div class="flex justify-between text-[11px] text-[#5f7185] tabular">
@@ -106,7 +334,7 @@
     const previewWrap = card.querySelector(".video-preview-wrap");
     const previewName = card.querySelector(".video-preview-name");
     const previewSize = card.querySelector(".video-preview-size");
-    const previewEl = card.querySelector(".video-preview-el");
+    const previewSlot = card.querySelector(".video-preview-slot");
     const progressWrap = card.querySelector(".video-progress-wrap");
     const progressBar = card.querySelector(".video-progress-bar");
     const progressPct = card.querySelector(".video-progress-pct");
@@ -134,8 +362,7 @@
         URL.revokeObjectURL(previewUrl);
         previewUrl = null;
       }
-      previewEl.removeAttribute("src");
-      previewEl.load();
+      if (previewSlot) previewSlot.innerHTML = "";
       previewWrap.classList.add("hidden");
     }
 
@@ -151,6 +378,10 @@
         listEl.innerHTML = items
           .map((v) => {
             const src = `${v.url}?token=${encodeURIComponent(token)}`;
+            const isPhoto = v.kind === "photo" || (v.mime_type || "").startsWith("image/");
+            const mediaHtml = isPhoto
+              ? `<img src="${esc(src)}" alt="${esc(v.original_filename)}" class="w-full max-h-60 object-contain rounded bg-white border border-[#dce5ee]" />`
+              : `<video src="${esc(src)}" class="w-full max-h-48 rounded bg-black" controls playsinline preload="metadata"></video>`;
             return `
               <div class="rounded-lg bg-white border border-[#dce5ee] p-2.5 space-y-2">
                 <div class="flex items-center justify-between gap-2 text-[11.5px]">
@@ -160,7 +391,7 @@
                     <button type="button" data-vid="${esc(v.video_id)}" class="video-del-btn text-[#b42318] hover:underline font-semibold">Remove</button>
                   </div>
                 </div>
-                <video src="${esc(src)}" class="w-full max-h-48 rounded bg-black" controls playsinline preload="metadata"></video>
+                ${mediaHtml}
               </div>
             `;
           })
@@ -187,6 +418,35 @@
       }
     }
 
+    async function doUpload(file) {
+      const err = validateFile(file);
+      if (err) {
+        showFeedback(err, true);
+        return;
+      }
+      clearFeedback();
+      uploadBtn.disabled = true;
+      progressWrap.classList.remove("hidden");
+      progressBar.style.width = "0%";
+      progressPct.textContent = "0%";
+      try {
+        await uploadVideoXHR(gid, token, file, (pct) => {
+          progressBar.style.width = `${pct}%`;
+          progressPct.textContent = `${pct}%`;
+        });
+        progressWrap.classList.add("hidden");
+        showFeedback("Video uploaded and linked to your ticket.", false);
+        selectedFile = null;
+        fileInput.value = "";
+        clearPreview();
+        loadList();
+      } catch (uploadErr) {
+        progressWrap.classList.add("hidden");
+        showFeedback(uploadErr.message || "Upload failed.", true);
+        uploadBtn.disabled = false;
+      }
+    }
+
     fileInput.addEventListener("change", () => {
       clearFeedback();
       clearPreview();
@@ -203,69 +463,29 @@
       previewName.textContent = file.name;
       previewSize.textContent = formatBytes(file.size);
       previewUrl = URL.createObjectURL(file);
-      previewEl.src = previewUrl;
+      if (previewSlot) {
+        previewSlot.innerHTML = isPhotoFile(file)
+          ? `<img src="${esc(previewUrl)}" alt="Preview" class="w-full max-h-48 object-contain rounded bg-white" />`
+          : `<video src="${esc(previewUrl)}" class="w-full max-h-48 rounded bg-black" controls muted playsinline preload="metadata"></video>`;
+      }
       previewWrap.classList.remove("hidden");
     });
 
     uploadBtn.addEventListener("click", () => {
-      if (!selectedFile) return;
-      const err = validateFile(selectedFile);
-      if (err) {
-        showFeedback(err, true);
-        return;
-      }
-      clearFeedback();
-      uploadBtn.disabled = true;
-      progressWrap.classList.remove("hidden");
-      progressBar.style.width = "0%";
-      progressPct.textContent = "0%";
-
-      const fd = new FormData();
-      fd.append("video", selectedFile, selectedFile.name);
-
-      const xhr = new XMLHttpRequest();
-      xhr.open("POST", `/api/grievances/${encodeURIComponent(gid)}/videos`);
-      xhr.setRequestHeader("X-Ticket-Token", token);
-
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable) {
-          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
-          progressBar.style.width = `${pct}%`;
-          progressPct.textContent = `${pct}%`;
-        }
-      };
-
-      xhr.onload = () => {
-        progressWrap.classList.add("hidden");
-        if (xhr.status >= 200 && xhr.status < 300) {
-          showFeedback("Video uploaded and linked to your ticket.", false);
-          selectedFile = null;
-          fileInput.value = "";
-          clearPreview();
-          loadList();
-        } else {
-          let msg = `Upload failed (HTTP ${xhr.status}).`;
-          try {
-            const j = JSON.parse(xhr.responseText || "{}");
-            if (j.error) msg = j.error;
-          } catch (_) {
-            // keep default error
-          }
-          showFeedback(msg, true);
-          uploadBtn.disabled = false;
-        }
-      };
-
-      xhr.onerror = () => {
-        progressWrap.classList.add("hidden");
-        showFeedback("Network error during upload. Please try again.", true);
-        uploadBtn.disabled = false;
-      };
-
-      xhr.send(fd);
+      if (selectedFile) doUpload(selectedFile);
     });
 
     loadList();
+
+    // Auto-upload any video that was attached on the Submit Complaint card
+    if (queuedVideoFile && autoUploadedForGid !== gid) {
+      const fileToSend = queuedVideoFile;
+      autoUploadedForGid = gid;
+      if (typeof window._axiomClearInlineVideo === "function") {
+        window._axiomClearInlineVideo();
+      }
+      doUpload(fileToSend);
+    }
   }
 
   function syncResultSection() {
@@ -288,8 +508,11 @@
   }
 
   function boot() {
+    mountAutoSaveDraft();
+    mountSubmitCardVideoPicker();
     syncResultSection();
     syncTrackSection();
+
     const resIdEl = document.getElementById("resTicketId");
     if (resIdEl) {
       new MutationObserver(() => syncResultSection()).observe(resIdEl, {
