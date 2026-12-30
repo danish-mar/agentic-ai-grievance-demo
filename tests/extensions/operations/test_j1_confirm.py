@@ -10,6 +10,7 @@ from demo_zero.config import REQUIRED_CSVS, Settings
 from demo_zero.db import GrievanceDB
 from demo_zero.decision import CandidateScore, DecisionResult
 from demo_zero.embeddings import EmbeddingProvider
+from demo_zero.extensions.contracts import PolicyResolution
 from demo_zero.web import create_app
 
 OFFICER_TOKEN = "test-officer-tok"
@@ -188,6 +189,13 @@ def test_unfinished_task_gives_409(tmp_path: Path) -> None:
 def test_officer_ticket_needs_evidence(tmp_path: Path) -> None:
     """T3: human-reviewed ticket without evidence returns 409 on citizen confirm."""
     app, client, gid, token, _ = _create_app_and_ticket(tmp_path, sensitive=True)
+    app.extensions["axiom_ext_ctx"].registry.resolve_policy = lambda cid, taluka="": PolicyResolution(
+        category_id=cid,
+        taluka=taluka,
+        policy_version="V4",
+        evidence_mode="before_after",
+        evidence_required=True,
+    )
     db = app.extensions["axiom_ext_ctx"].db
 
     off = client.patch(

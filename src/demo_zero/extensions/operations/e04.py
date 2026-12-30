@@ -193,16 +193,21 @@ class EvidenceService:
     def _now_iso(self) -> str:
         return self.db.clock.now().isoformat(timespec="seconds")
 
-    def _effective_mode(self, grievance_id: str) -> str:
+    def _effective_policy(self, grievance_id: str) -> tuple[bool, str]:
         row = self.db.conn.execute(
             "SELECT category_id, broad_location_taluka FROM grievances WHERE grievance_id = ?",
             (grievance_id,),
         ).fetchone()
         if not row or not row["category_id"]:
-            return "officer_note"
+            return False, "officer_note"
         pol = self.registry.resolve_policy(str(row["category_id"]), str(row["broad_location_taluka"] or ""))
         mode = str(pol.evidence_mode or "officer_note").strip().lower()
-        return mode if mode in {"before_after", "officer_note"} else "officer_note"
+        mode = mode if mode in {"before_after", "officer_note"} else "officer_note"
+        return bool(getattr(pol, "evidence_required", False)), mode
+
+    def _effective_mode(self, grievance_id: str) -> str:
+        _, mode = self._effective_policy(grievance_id)
+        return mode
 
     def list_submissions(self, grievance_id: str) -> list[dict[str, Any]]:
         rows = self.db.conn.execute(
@@ -268,7 +273,13 @@ class EvidenceService:
         if not g_row:
             raise EvidenceValidationError(f"Unknown grievance_id: {grievance_id}")
 
-        mode = (evidence_mode or self._effective_mode(grievance_id)).strip().lower()
+        ev_required, policy_mode = self._effective_policy(grievance_id)
+        requested_mode = evidence_mode.strip().lower() if evidence_mode else None
+        if ev_required and requested_mode and requested_mode != policy_mode:
+            raise EvidenceValidationError(
+                f"Active policy requires evidence_mode={policy_mode!r}; cannot substitute {requested_mode!r}."
+            )
+        mode = policy_mode if ev_required else (requested_mode or policy_mode)
         if mode not in {"before_after", "officer_note"}:
             raise EvidenceValidationError(f"Invalid evidence_mode: {mode!r}")
 
@@ -344,6 +355,7 @@ class EvidenceService:
 
         now_iso = self._now_iso()
         submission_id = f"EVD-{grievance_id}-{secrets.token_hex(3).upper()}"
+        initial_review_status = "APPROVED" if mode == "officer_note" else "PENDING_REVIEW"
         try:
             conn.execute(
                 """
@@ -353,7 +365,7 @@ class EvidenceService:
                     after_sha256, after_phash, after_filename, after_size_bytes, after_exif_json,
                     assessment, reasons_json, review_status, reviewed_by, review_note, reviewed_at,
                     submitted_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', NULL, NULL, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
                 """,
                 (
                     submission_id,
@@ -372,6 +384,7 @@ class EvidenceService:
                     json.dumps(after_meta["exif"]) if after_meta else None,
                     assessment,
                     json.dumps(reasons),
+                    initial_review_status,
                     officer_id,
                     now_iso,
                 ),
@@ -461,9 +474,11 @@ class EvidenceService:
             ).fetchone()
             if row and str(row["review_queue"] or "").strip().upper() == "AUTO_RESOLVED":
                 return ClosureGateResult(allowed=True)
-        subs = self.list_submissions(grievance_id)
+        ev_required, mode = self._effective_policy(grievance_id)
+        if not ev_required:
+            return ClosureGateResult(allowed=True)
+        subs = [s for s in self.list_submissions(grievance_id) if str(s.get("evidence_mode") or "").lower() == mode]
         if not subs:
-            mode = self._effective_mode(grievance_id)
             needed = "2 paired photos (before_after)" if mode == "before_after" else "a work note (officer_note)"
             return ClosureGateResult(
                 allowed=False,
@@ -472,6 +487,14 @@ class EvidenceService:
             )
         latest = subs[-1]
         status = str(latest["review_status"]).upper()
+        if mode == "officer_note":
+            if status == "REJECTED":
+                return ClosureGateResult(
+                    allowed=False,
+                    reasons=(f"Latest evidence {latest['submission_id']} was REJECTED by officer.",),
+                    requires_evidence=True,
+                )
+            return ClosureGateResult(allowed=True)
         if status == "APPROVED":
             return ClosureGateResult(allowed=True)
         if status == "REJECTED":
