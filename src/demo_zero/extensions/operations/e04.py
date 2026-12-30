@@ -529,6 +529,10 @@ class EvidenceService:
         sub = self.get_submission(submission_id)
         if not sub:
             raise EvidenceValidationError(f"Unknown submission_id: {submission_id}")
+        uploader = str(sub.get("submitted_by") or "").strip().lower()
+        reviewer = officer_id.strip().lower()
+        if uploader and uploader == reviewer:
+            raise PermissionError("Another officer must review this evidence submission.")
 
         now_iso = self._now_iso()
         clean_note = note.strip() or None

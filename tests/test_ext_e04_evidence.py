@@ -26,6 +26,8 @@ def _enable_evidence_policy(app, mode: str) -> None:
 
 OFFICER_TOKEN = "test-officer-tok"
 OFFICER_HEADERS = {"X-Officer-Token": OFFICER_TOKEN}
+REVIEWER_TOKEN = "test-reviewer-tok"
+REVIEWER_HEADERS = {"X-Officer-Token": REVIEWER_TOKEN}
 
 
 def _resolve_csv_dir() -> Path:
@@ -80,7 +82,7 @@ def _settings(tmp_path: Path, *, e04: bool = True) -> Settings:
         embedding_model="local",
         voice_stt_model="",
         officer_api_token=OFFICER_TOKEN,
-        officer_tokens={"duty_officer": OFFICER_TOKEN},
+        officer_tokens={"duty_officer": OFFICER_TOKEN, "reviewer_officer": REVIEWER_TOKEN},
         confidence_threshold=0.80,
         top2_sensitive_floor=0.15,
         rag_sim_floor=0.35,
@@ -180,7 +182,7 @@ def test_e04_good_pair_missing_exif_is_uncertain_never_fraud_and_gates_closure(t
     # Officer approves -> closure allowed!
     rev = client.post(
         f"/api/operations/evidence/{sub['submission_id']}/review",
-        headers=OFFICER_HEADERS,
+        headers=REVIEWER_HEADERS,
         json={"decision": "APPROVED", "note": "Verified on field call."},
     )
     assert rev.status_code == 200
@@ -290,7 +292,7 @@ def test_e04_officer_note_and_rejected_review_gate(tmp_path: Path) -> None:
 
     rej = client.post(
         f"/api/operations/evidence/{sub['submission_id']}/review",
-        headers=OFFICER_HEADERS,
+        headers=REVIEWER_HEADERS,
         json={"decision": "REJECTED", "note": "Need clearer details."},
     )
     assert rej.status_code == 200

@@ -325,6 +325,7 @@ class TaskService:
         notes: str = "",
         officer_id: str = "duty_officer",
         unfreeze: bool = False,
+        senior_officers: tuple[str, ...] | set[str] | None = None,
     ) -> dict[str, Any]:
         conn = self.db.conn
         target = new_status.strip().upper()
@@ -333,10 +334,20 @@ class TaskService:
         task = self.get_task(task_id, conn=conn)
         if not task:
             raise TaskValidationError(f"Unknown task_id: {task_id}")
-        if task["status"] == "FROZEN" and not unfreeze and target != "FROZEN":
-            raise TaskValidationError(
-                f"Task {task_id} is FROZEN due to transfer loop; senior officer must unfreeze it first."
-            )
+        if task["status"] == "FROZEN" and target != "FROZEN":
+            if not unfreeze:
+                raise TaskValidationError(
+                    f"Task {task_id} is FROZEN due to transfer loop; senior officer must unfreeze it first."
+                )
+            seniors = {str(n).strip().lower() for n in (senior_officers or ()) if str(n).strip()}
+            if not seniors:
+                raise PermissionError(
+                    "Unfreezing requires SENIOR_OFFICERS to be configured."
+                )
+            if officer_id.strip().lower() not in seniors:
+                raise PermissionError(
+                    f"Only a senior officer in SENIOR_OFFICERS may unfreeze task {task_id}."
+                )
 
         grievance_id = task["grievance_id"]
         siblings = self.list_tasks(grievance_id, conn=conn)

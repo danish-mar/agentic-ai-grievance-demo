@@ -15,6 +15,8 @@ from demo_zero.web import create_app
 
 OFFICER_TOKEN = "test-officer-tok"
 OFFICER_HEADERS = {"X-Officer-Token": OFFICER_TOKEN}
+REVIEWER_TOKEN = "test-reviewer-tok"
+REVIEWER_HEADERS = {"X-Officer-Token": REVIEWER_TOKEN}
 
 
 def _resolve_csv_dir() -> Path:
@@ -76,7 +78,7 @@ def _settings(tmp_path: Path) -> Settings:
         embedding_model="local",
         voice_stt_model="",
         officer_api_token=OFFICER_TOKEN,
-        officer_tokens={"priya": OFFICER_TOKEN},
+        officer_tokens={"priya": OFFICER_TOKEN, "arjun": REVIEWER_TOKEN},
         confidence_threshold=0.80,
         top2_sensitive_floor=0.15,
         rag_sim_floor=0.35,
@@ -235,7 +237,7 @@ def test_officer_ticket_with_evidence_closes(tmp_path: Path) -> None:
     sub_id = ev.get_json()["submission_id"]
     rev = client.post(
         f"/api/operations/evidence/{sub_id}/review",
-        headers=OFFICER_HEADERS,
+        headers=REVIEWER_HEADERS,
         json={"decision": "APPROVED", "note": "Verified."},
     )
     assert rev.status_code == 200

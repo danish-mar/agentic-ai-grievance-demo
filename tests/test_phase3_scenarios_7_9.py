@@ -18,6 +18,8 @@ from demo_zero.web import create_app
 
 OFFICER_TOKEN = "test-officer-tok"
 OFFICER_HEADERS = {"X-Officer-Token": OFFICER_TOKEN}
+REVIEWER_TOKEN = "test-reviewer-tok"
+REVIEWER_HEADERS = {"X-Officer-Token": REVIEWER_TOKEN}
 
 
 def _resolve_csv_dir() -> Path:
@@ -72,7 +74,7 @@ def _all_flags_settings(tmp_path: Path) -> Settings:
         embedding_model="local",
         voice_stt_model="",
         officer_api_token=OFFICER_TOKEN,
-        officer_tokens={"duty_officer": OFFICER_TOKEN},
+        officer_tokens={"duty_officer": OFFICER_TOKEN, "reviewer_officer": REVIEWER_TOKEN},
         confidence_threshold=0.80,
         top2_sensitive_floor=0.15,
         rag_sim_floor=0.35,
@@ -235,7 +237,7 @@ def test_scenario_7_close_refused_for_officer_and_citizen_with_task_or_missing_p
     # Approve evidence -> citizen confirm succeeds cleanly!
     rev = client.post(
         f"/api/operations/evidence/{sub['submission_id']}/review",
-        headers=OFFICER_HEADERS,
+        headers=REVIEWER_HEADERS,
         json={"decision": "APPROVED", "note": "Field repair confirmed."},
     )
     assert rev.status_code == 200
@@ -274,7 +276,7 @@ def test_scenario_8_policy_change_preserves_finished_tasks_and_evidence(tmp_path
     assert (
         client.post(
             f"/api/operations/evidence/{ev['submission_id']}/review",
-            headers=OFFICER_HEADERS,
+            headers=REVIEWER_HEADERS,
             json={"decision": "APPROVED", "note": "Approved before policy change."},
         ).status_code
         == 200
