@@ -322,35 +322,77 @@
     setTimeout(() => content.querySelector("#totpCode")?.focus(), 40);
   }
 
-  function ensureBar() {
-    let bar = document.getElementById("axiomAccountBar");
-    if (bar) return bar;
-    bar = document.createElement("div");
-    bar.id = "axiomAccountBar";
-    bar.className = "fixed bottom-4 right-4 z-40 flex items-center gap-2";
-    document.body.appendChild(bar);
-    return bar;
-  }
-
   function renderBar() {
-    const bar = ensureBar();
+    // Remove old floating pill if present
+    const oldBar = document.getElementById("axiomAccountBar");
+    if (oldBar) oldBar.remove();
+
+    // Replace the sidebar's bottom "Officer access" card with Logout (+ Admin Settings strictly for ADMIN)
+    const legacyBtn = document.querySelector("button[onclick='openOfficerModal()']");
+    if (!legacyBtn || !legacyBtn.parentElement) return;
+    const footer = legacyBtn.parentElement;
+    legacyBtn.style.display = "none";
+
+    let slot = document.getElementById("axiomSidebarAuthSlot");
+    if (!slot) {
+      slot = document.createElement("div");
+      slot.id = "axiomSidebarAuthSlot";
+      slot.className = "space-y-1.5";
+      footer.insertBefore(slot, legacyBtn);
+    }
+
     if (!currentAccount || !currentAccount.authenticated) {
-      bar.innerHTML = "";
+      slot.innerHTML = "";
       return;
     }
+
     const isAdmin = currentAccount.role === "ADMIN";
-    bar.innerHTML = `
-      <div class="flex items-center gap-2 rounded-full bg-white/95 backdrop-blur border border-[#dce5ee] shadow-lg pl-3.5 pr-2 py-1.5 text-[12px]">
-        <span class="w-2 h-2 rounded-full bg-[#1f7a5c]"></span>
-        <span class="font-semibold text-[#0f1f30]">${esc(currentAccount.display_name || currentAccount.officer_id)}</span>
-        ${currentAccount.role ? roleBadge(currentAccount.role) : ""}
-        ${isAdmin ? `<button id="btnManageOfficers" type="button" class="px-2.5 py-1 rounded-full bg-[#1f6b56] hover:bg-[#195947] text-white text-[11px] font-semibold">Manage Officers</button>` : ""}
-        <button id="btnAccountLogout" type="button" class="px-2.5 py-1 rounded-full border border-[#cfdbe7] hover:bg-slate-50 text-[#33465a] text-[11px] font-semibold">Sign Out</button>
-      </div>`;
+    const lvlLabel =
+      currentAccount.role === "OFFICER"
+        ? "Officer · L0"
+        : currentAccount.role === "SUPERVISOR"
+          ? "Supervisor · L1"
+          : currentAccount.role === "SENIOR_OFFICER"
+            ? "Senior Officer · L2"
+            : currentAccount.role === "ADMIN"
+              ? "Admin"
+              : "Officer";
+
+    slot.innerHTML = `
+      ${
+        isAdmin
+          ? `<button id="btnSidebarAdminSettings" type="button"
+              class="axiom-press w-full text-left px-3 py-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 flex items-center gap-2.5 text-[12.5px] font-medium text-slate-100">
+              <svg class="w-4 h-4 text-emerald-400 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/>
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>
+              </svg>
+              <span>Admin Settings</span>
+            </button>`
+          : ""
+      }
+      <button id="btnSidebarLogout" type="button"
+        class="axiom-press w-full text-left px-3 py-2.5 rounded-lg bg-white/5 hover:bg-red-500/15 border border-white/10 hover:border-red-400/40 flex items-center justify-between gap-2 group">
+        <div class="min-w-0 leading-tight">
+          <div class="text-[12px] font-semibold text-white truncate">${esc(currentAccount.display_name || currentAccount.officer_id)}</div>
+          <div class="text-[11px] flex items-center gap-1.5 text-slate-300">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+            <span>${esc(lvlLabel)}</span>
+          </div>
+        </div>
+        <span class="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-300 group-hover:text-red-300 shrink-0">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a2 2 0 01-2 2H6a2 2 0 01-2-2V7a2 2 0 012-2h5a2 2 0 012 2v1"/>
+          </svg>
+          <span>Sign out</span>
+        </span>
+      </button>
+    `;
+
     if (isAdmin) {
-      bar.querySelector("#btnManageOfficers").addEventListener("click", openAdminModal);
+      slot.querySelector("#btnSidebarAdminSettings").addEventListener("click", openAdminModal);
     }
-    bar.querySelector("#btnAccountLogout").addEventListener("click", async () => {
+    slot.querySelector("#btnSidebarLogout").addEventListener("click", async () => {
       await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
       currentAccount = null;
       renderBar();
@@ -427,8 +469,8 @@
 
   async function openAdminModal() {
     const body = openModal(
-      "Officer Accounts",
-      "Create accounts, assign hierarchy roles, and manage two-factor access.",
+      "Admin Settings",
+      "Manage officer accounts, hierarchy roles, and two-factor authentication.",
       `
         <div id="admMsg" class="hidden mx-6 mt-4 rounded-xl px-3.5 py-2.5 text-[12.5px]"></div>
         <form id="admCreateForm" class="px-6 py-5 bg-[#f7f9fb] border-b border-[#edf1f5] space-y-3.5">
@@ -470,6 +512,15 @@
             <span id="admCount" class="text-[11.5px] text-[#7a8da1] tabular"></span>
           </div>
           <div id="admList" class="divide-y divide-[#edf1f5]">Loading accounts…</div>
+        </div>
+        <div class="px-6 py-4 bg-[#f7f9fb] border-t border-[#edf1f5] space-y-2.5">
+          <div class="text-[12px] font-semibold text-[#33465a]">Access hierarchy</div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+            <div class="rounded-lg bg-white border border-[#e5ecf3] px-2.5 py-2"><div class="font-semibold text-[#1f6b56]">Officer · L0</div><div class="text-[#5f7185] mt-0.5">Queue &amp; resolve</div></div>
+            <div class="rounded-lg bg-white border border-[#e5ecf3] px-2.5 py-2"><div class="font-semibold text-amber-800">Supervisor · L1</div><div class="text-[#5f7185] mt-0.5">Reassign &amp; disputes</div></div>
+            <div class="rounded-lg bg-white border border-[#e5ecf3] px-2.5 py-2"><div class="font-semibold text-indigo-800">Senior · L2</div><div class="text-[#5f7185] mt-0.5">Sensitive &amp; policy</div></div>
+            <div class="rounded-lg bg-white border border-[#e5ecf3] px-2.5 py-2"><div class="font-semibold text-[#0f1f30]">Admin</div><div class="text-[#5f7185] mt-0.5">Full account control</div></div>
+          </div>
         </div>
       `
     );
