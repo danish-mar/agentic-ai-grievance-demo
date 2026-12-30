@@ -363,7 +363,8 @@ class PolicyActivationService:
             # 4. Re-evaluate open tickets (never touch Resolved/Closed; keep held tickets held)
             open_rows = self.db.conn.execute(
                 "SELECT grievance_id, category_id, department_id, assignee, sla_days, due_date, "
-                "review_queue, broad_location_taluka, submission_date, submitted_at, answers_json "
+                "review_queue, broad_location_taluka, submission_date, submitted_at, answers_json, "
+                "missing_fields_json "
                 "FROM grievances WHERE status NOT IN (?, ?)",
                 _TERMINAL_STATUSES,
             ).fetchall()
@@ -381,8 +382,9 @@ class PolicyActivationService:
                 sub_date = str(row[8]) if row[8] is not None else None
                 sub_at = str(row[9]) if row[9] is not None else None
                 answers_raw = str(row[10]) if row[10] is not None else None
+                old_gaps_raw = str(row[11]) if row[11] is not None else "[]"
 
-                if not cid:
+                if not cid or (old_queue == "HUMAN_REVIEW" and old_dept is None):
                     held_preserved += 1
                     self.db.conn.execute(
                         "UPDATE grievances SET policy_version = ? WHERE grievance_id = ?",
@@ -425,11 +427,16 @@ class PolicyActivationService:
                     ),
                 )
 
+                try:
+                    old_gaps_norm = json.dumps(sorted(set(json.loads(old_gaps_raw))))
+                except Exception:
+                    old_gaps_norm = old_gaps_raw
                 changed = (
                     pol.department_id != old_dept
                     or pol.sla_days != old_sla
                     or new_due != old_due
                     or new_queue != old_queue
+                    or gaps_json != old_gaps_norm
                 )
                 if changed:
                     open_updated += 1
