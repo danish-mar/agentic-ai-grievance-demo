@@ -884,5 +884,10 @@
   <script src="/static/extensions/intelligence.js"></script>
   <script src="/static/extensions/governance.js"></script>
   <script src="/static/extensions/operations.js"></script>
+  <script>
+    if (window.AxiomExt && typeof window.AxiomExt.renderSlot === "function") {
+      window.AxiomExt.renderSlot("citizen-form", {});
+    }
+  </script>
 </body>
 </html>
