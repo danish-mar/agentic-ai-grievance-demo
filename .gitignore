@@ -13,6 +13,7 @@ wheels/
 .env
 *.db
 *.sqlite
+evidence_uploads/
 .serena/
 .pytest_cache/
 .codegraph/

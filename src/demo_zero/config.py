@@ -10,6 +10,7 @@ DEMO_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = DEMO_ROOT.parent
 DEFAULT_CSV_DIR = REPO_ROOT / "docs" / "mock_csvs"
 DEFAULT_DB_PATH = DEMO_ROOT / "demo_zero.db"
+DEFAULT_EVIDENCE_DIR = DEMO_ROOT / "evidence_uploads"
 
 load_dotenv(DEMO_ROOT / ".env")
 
@@ -126,6 +127,7 @@ class Settings:
     enable_ext_05_offline_resilience: bool = False
     enable_ext_06_recurring_hotspots: bool = False
     enable_ext_07_escalation_ladder: bool = False
+    evidence_dir: Path = DEFAULT_EVIDENCE_DIR
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -200,6 +202,7 @@ class Settings:
             enable_ext_05_offline_resilience=_parse_bool_env("ENABLE_EXT_05_OFFLINE_RESILIENCE", False),
             enable_ext_06_recurring_hotspots=_parse_bool_env("ENABLE_EXT_06_RECURRING_HOTSPOTS", False),
             enable_ext_07_escalation_ladder=_parse_bool_env("ENABLE_EXT_07_ESCALATION_LADDER", False),
+            evidence_dir=Path(os.getenv("EVIDENCE_DIR", str(DEFAULT_EVIDENCE_DIR))),
         )
 
     def extension_flags(self) -> dict[str, bool]:
