@@ -243,4 +243,261 @@
   Ext.register("governance", "E01", {
     "module-governance": renderPolicyPanel,
   });
+
+  // ---------------------------------------------------------------------------
+  // D6 (E05): Citizen offline drafts, idempotent retry & lost-token recovery
+  // ---------------------------------------------------------------------------
+  const STORAGE_KEY = "axiom_e05_draft_v1";
+
+  function randomHex(bytes) {
+    const arr = new Uint8Array(bytes || 12);
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      window.crypto.getRandomValues(arr);
+    } else {
+      for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(arr)
+      .map(function (b) {
+        return b.toString(16).padStart(2, "0");
+      })
+      .join("");
+  }
+
+  function loadLocalDraft() {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function saveLocalDraft(obj) {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(obj));
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function renderOfflineDraftPanel(container, ctx) {
+    const saved = loadLocalDraft() || {
+      draft_id: "draft-" + randomHex(6),
+      idempotency_key: "idem-" + randomHex(8),
+      recovery_nonce: "nonce-" + randomHex(10),
+      raw_text: "",
+      taluka: "",
+      locality: "",
+      updated_at: "",
+    };
+
+    container.innerHTML =
+      '<div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">' +
+      '<div class="flex flex-wrap items-center justify-between gap-2">' +
+      '<div>' +
+      '<div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Offline Draft &amp; Safe Retry (E05)</div>' +
+      '<div class="text-[12px] text-slate-600">Saved locally in your browser so spotty internet never loses your complaint or creates duplicates.</div>' +
+      "</div>" +
+      '<span data-d6-online class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ' +
+      (navigator.onLine
+        ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+        : "border-amber-200 bg-amber-50 text-amber-700") +
+      '">' +
+      (navigator.onLine ? "Online" : "Offline") +
+      "</span>" +
+      "</div>" +
+      '<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">' +
+      '<label class="block text-[11px] font-semibold text-slate-600">Draft ID' +
+      '<input data-d6-draft-id type="text" value="' +
+      esc(saved.draft_id) +
+      '" class="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[12px] text-slate-800" />' +
+      "</label>" +
+      '<label class="block text-[11px] font-semibold text-slate-600">Idempotency Key' +
+      '<input data-d6-idem type="text" value="' +
+      esc(saved.idempotency_key) +
+      '" class="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[12px] text-slate-800" />' +
+      "</label>" +
+      "</div>" +
+      '<label class="block text-[11px] font-semibold text-slate-600">Draft Complaint Text' +
+      '<textarea data-d6-text rows="2" placeholder="Write your complaint to save locally or retry when back online…" class="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[12px] text-slate-800">' +
+      esc(saved.raw_text || "") +
+      "</textarea>" +
+      "</label>" +
+      '<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">' +
+      '<input data-d6-taluka type="text" placeholder="Taluka (optional)" value="' +
+      esc(saved.taluka || "") +
+      '" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[12px] text-slate-800" />' +
+      '<input data-d6-locality type="text" placeholder="Locality (optional)" value="' +
+      esc(saved.locality || "") +
+      '" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[12px] text-slate-800" />' +
+      "</div>" +
+      '<div class="flex flex-wrap items-center gap-2">' +
+      '<button type="button" data-d6-save class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[12px] font-semibold text-slate-700 hover:bg-slate-100">Save Draft</button>' +
+      '<button type="button" data-d6-retry class="rounded-lg bg-slate-900 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-slate-800">Submit / Safe Retry</button>' +
+      '<button type="button" data-d6-recover class="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-[12px] font-semibold text-indigo-700 hover:bg-indigo-100">Recover Lost Token</button>' +
+      "</div>" +
+      '<div data-d6-feedback class="hidden"></div>' +
+      "</div>";
+
+    const idEl = container.querySelector("[data-d6-draft-id]");
+    const idemEl = container.querySelector("[data-d6-idem]");
+    const textEl = container.querySelector("[data-d6-text]");
+    const talukaEl = container.querySelector("[data-d6-taluka]");
+    const locEl = container.querySelector("[data-d6-locality]");
+    const fbEl = container.querySelector("[data-d6-feedback]");
+
+    function showFeedback(kind, html) {
+      if (!fbEl) return;
+      const cls =
+        kind === "ok"
+          ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+          : kind === "warn"
+            ? "border-amber-200 bg-amber-50 text-amber-800"
+            : "border-red-200 bg-red-50 text-red-700";
+      fbEl.className = "rounded-lg border px-3 py-2 text-[12px] " + cls;
+      fbEl.innerHTML = html;
+      fbEl.classList.remove("hidden");
+    }
+
+    function readForm() {
+      const current = loadLocalDraft() || {};
+      return {
+        draft_id: (idEl.value || "").trim() || "draft-" + randomHex(6),
+        idempotency_key: (idemEl.value || "").trim() || "idem-" + randomHex(8),
+        recovery_nonce: current.recovery_nonce || saved.recovery_nonce || "nonce-" + randomHex(10),
+        raw_text: (textEl.value || "").trim(),
+        taluka: (talukaEl.value || "").trim(),
+        locality: (locEl.value || "").trim(),
+        updated_at: new Date().toISOString(),
+      };
+    }
+
+    const saveBtn = container.querySelector("[data-d6-save]");
+    if (saveBtn) {
+      saveBtn.addEventListener("click", async function () {
+        const d = readForm();
+        if (!d.raw_text) {
+          showFeedback("err", "Please enter complaint text before saving a draft.");
+          return;
+        }
+        saveLocalDraft(d);
+        try {
+          await Ext.api("/api/governance/drafts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              draft_id: d.draft_id,
+              idempotency_key: d.idempotency_key,
+              payload: {
+                raw_text: d.raw_text,
+                normalized_english: d.raw_text,
+                broad_location_taluka: d.taluka,
+                broad_location_locality: d.locality,
+              },
+            }),
+          });
+          if (ctx.isStale()) return;
+          showFeedback("ok", "Draft <strong>" + esc(d.draft_id) + "</strong> saved offline &amp; synced to server.");
+        } catch (_err) {
+          if (ctx.isStale()) return;
+          showFeedback(
+            "warn",
+            "Saved locally in browser (<strong>" +
+              esc(d.draft_id) +
+              "</strong>). Server unreachable right now — click <strong>Submit / Safe Retry</strong> when back online."
+          );
+        }
+      });
+    }
+
+    const retryBtn = container.querySelector("[data-d6-retry]");
+    if (retryBtn) {
+      retryBtn.addEventListener("click", async function () {
+        const d = readForm();
+        if (!d.raw_text) {
+          showFeedback("err", "Please enter complaint text before submitting.");
+          return;
+        }
+        saveLocalDraft(d);
+        retryBtn.disabled = true;
+        try {
+          const res = await Ext.api("/api/grievances", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Idempotency-Key": d.idempotency_key,
+            },
+            body: JSON.stringify({
+              raw_text: d.raw_text,
+              normalized_english: d.raw_text,
+              language: "en",
+              broad_location_taluka: d.taluka,
+              broad_location_locality: d.locality,
+              recovery_nonce: d.recovery_nonce,
+            }),
+          });
+          if (ctx.isStale()) return;
+          if (res.replayed) {
+            showFeedback(
+              "ok",
+              "Already submitted — returned existing ticket <strong>" +
+                esc(res.grievance_id) +
+                "</strong> (no duplicate created)."
+            );
+          } else {
+            showFeedback(
+              "ok",
+              "Submitted ticket <strong>" +
+                esc(res.grievance_id) +
+                "</strong> (status: " +
+                esc(res.status || "submitted") +
+                "). Key saved for safe recovery."
+            );
+          }
+        } catch (err) {
+          if (ctx.isStale()) return;
+          showFeedback("err", esc(err && err.message ? err.message : String(err)));
+        } finally {
+          retryBtn.disabled = false;
+        }
+      });
+    }
+
+    const recoverBtn = container.querySelector("[data-d6-recover]");
+    if (recoverBtn) {
+      recoverBtn.addEventListener("click", async function () {
+        const d = readForm();
+        recoverBtn.disabled = true;
+        try {
+          const res = await Ext.api("/api/governance/recover", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              idempotency_key: d.idempotency_key,
+              recovery_nonce: d.recovery_nonce,
+            }),
+          });
+          if (ctx.isStale()) return;
+          showFeedback(
+            "ok",
+            "Recovered access to <strong>" +
+              esc(res.grievance_id) +
+              "</strong>. New ticket token issued (old token revoked)."
+          );
+        } catch (err) {
+          if (ctx.isStale()) return;
+          showFeedback("err", esc(err && err.message ? err.message : "Could not recover ticket access."));
+        } finally {
+          recoverBtn.disabled = false;
+        }
+      });
+    }
+  }
+
+  Ext.register("governance", "E05", {
+    "citizen-form": renderOfflineDraftPanel,
+  });
 })();
