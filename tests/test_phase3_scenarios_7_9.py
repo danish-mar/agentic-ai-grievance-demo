@@ -139,8 +139,46 @@ def _boot_all_flags(tmp_path: Path):
 
 def test_scenario_7_close_refused_for_officer_and_citizen_with_task_or_missing_photo(tmp_path: Path) -> None:
     """Scenario #7: unfinished required task or missing/unreviewed photo blocks BOTH officer & citizen."""
-    app, client, gid, _, dept = _boot_all_flags(tmp_path)
+    app, client, gid, cat, dept = _boot_all_flags(tmp_path)
     db = app.extensions["axiom_ext_ctx"].db
+    svc = app.extensions["axiom_e01_service"]
+    v4_snap = validate_policy_rows(
+        version_id="V4",
+        departments=[
+            {
+                "department_id": dept["department_id"],
+                "department_name": dept["department_name"],
+                "service_scope": dept.get("service_scope") or "Civic",
+                "jurisdiction_type": dept.get("jurisdiction_type") or "District-wide",
+                "jurisdiction_mapping": dept.get("jurisdiction_mapping") or "All",
+                "contact_email_demo": dept.get("contact_email_demo") or "demo@example.invalid",
+                "contact_channel": dept.get("contact_channel") or "Mock",
+                "mock_webhook_id": dept.get("mock_webhook_id") or "MOCK-WH",
+                "is_real_contact": "False",
+                "notes": "Scenario 7 V4",
+            }
+        ],
+        categories=[
+            {
+                "category_id": cat["category_id"],
+                "category": cat["category"],
+                "subcategory": cat["subcategory"],
+                "responsible_department_id": dept["department_id"],
+                "default_assignee": cat.get("default_assignee") or "Duty Officer",
+                "sla_days": "3",
+                "sensitive": "False",
+                "identity_hiding": "False",
+                "auto_resolution_allowed": "True",
+                "required_fields": "",
+                "evidence_mode": "before_after",
+                "escalation_hours": "12|6",
+            }
+        ],
+        local_rules=[],
+        fields=[],
+    )
+    assert v4_snap.is_valid, [e.format() for e in v4_snap.errors]
+    svc.activate_snapshot(v4_snap, source_label="scenario-7", officer_id="duty_officer")
 
     task = client.post(
         f"/api/operations/grievances/{gid}/tasks",

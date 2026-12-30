@@ -10,8 +10,19 @@ from demo_zero.config import REQUIRED_CSVS, Settings
 from demo_zero.db import GrievanceDB
 from demo_zero.decision import CandidateScore, DecisionResult
 from demo_zero.embeddings import EmbeddingProvider
+from demo_zero.extensions.contracts import PolicyResolution
 from demo_zero.extensions.operations.e04 import MAX_PHOTO_BYTES
 from demo_zero.web import create_app
+
+
+def _enable_evidence_policy(app, mode: str) -> None:
+    app.extensions["axiom_ext_ctx"].registry.resolve_policy = lambda cid, taluka="": PolicyResolution(
+        category_id=cid,
+        taluka=taluka,
+        policy_version="V4",
+        evidence_mode=mode,
+        evidence_required=True,
+    )
 
 OFFICER_TOKEN = "test-officer-tok"
 OFFICER_HEADERS = {"X-Officer-Token": OFFICER_TOKEN}
@@ -137,6 +148,7 @@ def test_e04_disabled_and_auth_guards(tmp_path: Path) -> None:
 
 def test_e04_good_pair_missing_exif_is_uncertain_never_fraud_and_gates_closure(tmp_path: Path) -> None:
     app, client, gid = _create_app_and_ticket(tmp_path, e04=True)
+    _enable_evidence_policy(app, "before_after")
     db = app.extensions["axiom_ext_ctx"].db
 
     # Missing evidence blocks closure.
@@ -257,6 +269,7 @@ def test_e04_rejects_oversized_and_invalid_files(tmp_path: Path) -> None:
 
 def test_e04_officer_note_and_rejected_review_gate(tmp_path: Path) -> None:
     app, client, gid = _create_app_and_ticket(tmp_path, e04=True)
+    _enable_evidence_policy(app, "officer_note")
     db = app.extensions["axiom_ext_ctx"].db
 
     empty_note = client.post(
