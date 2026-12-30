@@ -77,6 +77,110 @@
     }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 99px; }
+    #ext-officer-ticket-slot > [data-ext-part] {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }
+    #ext-officer-ticket-slot input[type="file"]::file-selector-button {
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #0f172a;
+      border-radius: 8px;
+      padding: 5px 12px;
+      margin-right: 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 140ms ease, transform 100ms ease-out;
+    }
+    #ext-officer-ticket-slot input[type="file"]::file-selector-button:hover {
+      background: #eef2f7;
+    }
+    /* Apple-style fluid S-curve transitions (critically damped, composite-only) */
+    .grievance-page-overlay {
+      background: rgba(15, 23, 42, 0.22);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      opacity: 0;
+      transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .grievance-page-overlay.is-open {
+      opacity: 1;
+    }
+    .grievance-page-sheet {
+      transform: translate3d(0, 18px, 0) scale(0.985);
+      opacity: 0;
+      transition:
+        transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 260ms cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: transform, opacity;
+    }
+    .grievance-page-overlay.is-open .grievance-page-sheet {
+      transform: translate3d(0, 0, 0) scale(1);
+      opacity: 1;
+    }
+    .grievance-chrome {
+      background: rgba(255, 255, 255, 0.86);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+    }
+    .grievance-page-sheet button:active {
+      transform: scale(0.97);
+      transition: transform 90ms ease-out;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .grievance-page-overlay,
+      .grievance-page-sheet,
+      .grievance-page-sheet button:active,
+      .spark-line,
+      .spark-area,
+      .spark-dot,
+      .age-bar-fill {
+        transition: none !important;
+        animation: none !important;
+        transform: none !important;
+      }
+    }
+    @keyframes sparkDraw {
+      from { stroke-dashoffset: 320; opacity: 0.4; }
+      to { stroke-dashoffset: 0; opacity: 1; }
+    }
+    @keyframes sparkFade {
+      from { opacity: 0; }
+      to { opacity: 1; }
+    }
+    @keyframes dotPop {
+      0% { transform: scale(0); opacity: 0; }
+      70% { transform: scale(1.25); opacity: 1; }
+      100% { transform: scale(1); opacity: 1; }
+    }
+    .spark-line {
+      stroke-dasharray: 180;
+      animation: sparkDraw 720ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .spark-area {
+      animation: sparkFade 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .spark-dot {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: dotPop 420ms cubic-bezier(0.22, 1, 0.36, 1) 460ms both;
+    }
+    .age-bar-fill {
+      transition: width 640ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .kpi-spark-wrap {
+      position: relative;
+      width: 96px;
+      height: 44px;
+      flex-shrink: 0;
+    }
+    .ops-card:hover .spark-dot {
+      filter: drop-shadow(0 0 4px rgba(31, 122, 92, 0.45));
+    }
   </style>
 </head>
 <body class="min-h-screen flex">
@@ -218,62 +322,74 @@
           </div>
         </div>
 
-        <!-- 4 KPI Cards -->
+        <!-- 4 KPI Cards (full-width readable trend charts) -->
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div class="ops-card p-4 flex items-end justify-between gap-2">
-            <div class="space-y-1.5">
-              <div class="flex items-center gap-2 text-[12px] font-medium text-slate-500">
-                <span class="w-7 h-7 rounded-lg bg-[#e8f0f9] text-[#3b6ea5] flex items-center justify-center">
-                  <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M7 3h8l4 4v14H7V3z"/></svg>
-                </span>
-                Total grievances
+          <div class="ops-card p-4 pb-3 flex flex-col gap-3">
+            <div class="flex items-start justify-between gap-2">
+              <div class="space-y-1">
+                <div class="flex items-center gap-2 text-[12px] font-medium text-slate-500">
+                  <span class="w-7 h-7 rounded-lg bg-[#e8f0f9] text-[#3b6ea5] flex items-center justify-center shrink-0">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M7 3h8l4 4v14H7V3z"/></svg>
+                  </span>
+                  Total grievances
+                </div>
+                <div id="kpiTotal" class="text-[28px] leading-tight font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
+                <div id="kpiTotalSub" class="text-[11px] text-slate-400 tabular">—</div>
               </div>
-              <div id="kpiTotal" class="text-[26px] font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
-              <div id="kpiTotalSub" class="text-[11px] text-slate-400 tabular">—</div>
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-[#3b6ea5] bg-[#e8f0f9] px-2 py-0.5 rounded-full">Trend</span>
             </div>
-            <svg id="sparkTotal" class="w-20 h-10 shrink-0" viewBox="0 0 80 40" preserveAspectRatio="none"></svg>
+            <svg id="sparkTotal" class="w-full h-14 block" viewBox="0 0 220 56" preserveAspectRatio="none"></svg>
           </div>
 
-          <div class="ops-card p-4 flex items-end justify-between gap-2">
-            <div class="space-y-1.5">
-              <div class="flex items-center gap-2 text-[12px] font-medium text-slate-500">
-                <span class="w-7 h-7 rounded-lg bg-[#e6f4ee] text-[#1f7a5c] flex items-center justify-center">
-                  <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
-                </span>
-                Incident groups
+          <div class="ops-card p-4 pb-3 flex flex-col gap-3">
+            <div class="flex items-start justify-between gap-2">
+              <div class="space-y-1">
+                <div class="flex items-center gap-2 text-[12px] font-medium text-slate-500">
+                  <span class="w-7 h-7 rounded-lg bg-[#e6f4ee] text-[#1f7a5c] flex items-center justify-center shrink-0">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
+                  </span>
+                  Incident groups
+                </div>
+                <div id="kpiGroups" class="text-[28px] leading-tight font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
+                <div id="kpiGroupsSub" class="text-[11px] text-slate-400 tabular">—</div>
               </div>
-              <div id="kpiGroups" class="text-[26px] font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
-              <div id="kpiGroupsSub" class="text-[11px] text-slate-400 tabular">—</div>
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-[#1f7a5c] bg-[#e6f4ee] px-2 py-0.5 rounded-full">Clusters</span>
             </div>
-            <svg id="sparkGroups" class="w-20 h-10 shrink-0" viewBox="0 0 80 40" preserveAspectRatio="none"></svg>
+            <svg id="sparkGroups" class="w-full h-14 block" viewBox="0 0 220 56" preserveAspectRatio="none"></svg>
           </div>
 
-          <div class="ops-card p-4 flex items-end justify-between gap-2">
-            <div class="space-y-1.5">
-              <div class="flex items-center gap-2 text-[12px] font-medium text-slate-500">
-                <span class="w-7 h-7 rounded-lg bg-[#e8f0f9] text-[#3b6ea5] flex items-center justify-center">
-                  <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2m-6 9l2 2 4-4"/></svg>
-                </span>
-                Work orders
+          <div class="ops-card p-4 pb-3 flex flex-col gap-3">
+            <div class="flex items-start justify-between gap-2">
+              <div class="space-y-1">
+                <div class="flex items-center gap-2 text-[12px] font-medium text-slate-500">
+                  <span class="w-7 h-7 rounded-lg bg-[#e8f0f9] text-[#3b6ea5] flex items-center justify-center shrink-0">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2m-6 9l2 2 4-4"/></svg>
+                  </span>
+                  Work orders
+                </div>
+                <div id="kpiWorkOrders" class="text-[28px] leading-tight font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
+                <div class="text-[11px] text-slate-400">Mock webhook dispatches</div>
               </div>
-              <div id="kpiWorkOrders" class="text-[26px] font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
-              <div class="text-[11px] text-slate-400">Mock webhook dispatches</div>
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-[#3b6ea5] bg-[#e8f0f9] px-2 py-0.5 rounded-full">Dispatch</span>
             </div>
-            <svg id="sparkWorkOrders" class="w-20 h-10 shrink-0" viewBox="0 0 80 40" preserveAspectRatio="none"></svg>
+            <svg id="sparkWorkOrders" class="w-full h-14 block" viewBox="0 0 220 56" preserveAspectRatio="none"></svg>
           </div>
 
-          <div class="ops-card p-4 flex items-end justify-between gap-2">
-            <div class="space-y-1.5">
-              <div class="flex items-center gap-2 text-[12px] font-medium text-slate-500">
-                <span class="w-7 h-7 rounded-lg bg-[#e6f4ee] text-[#1f7a5c] flex items-center justify-center">
-                  <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 9-7 9s-7-4-7-9V7l7-4z"/></svg>
-                </span>
-                Audit events
+          <div class="ops-card p-4 pb-3 flex flex-col gap-3">
+            <div class="flex items-start justify-between gap-2">
+              <div class="space-y-1">
+                <div class="flex items-center gap-2 text-[12px] font-medium text-slate-500">
+                  <span class="w-7 h-7 rounded-lg bg-[#e6f4ee] text-[#1f7a5c] flex items-center justify-center shrink-0">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 9-7 9s-7-4-7-9V7l7-4z"/></svg>
+                  </span>
+                  Audit events
+                </div>
+                <div id="kpiAudits" class="text-[28px] leading-tight font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
+                <div class="text-[11px] text-slate-400">Dual-actor immutable log</div>
               </div>
-              <div id="kpiAudits" class="text-[26px] font-bold tracking-[-0.02em] tabular text-slate-900">—</div>
-              <div class="text-[11px] text-slate-400">Dual-actor immutable log</div>
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-[#1f7a5c] bg-[#e6f4ee] px-2 py-0.5 rounded-full">Audit</span>
             </div>
-            <svg id="sparkAudits" class="w-20 h-10 shrink-0" viewBox="0 0 80 40" preserveAspectRatio="none"></svg>
+            <svg id="sparkAudits" class="w-full h-14 block" viewBox="0 0 220 56" preserveAspectRatio="none"></svg>
           </div>
         </div>
 
@@ -562,22 +678,28 @@
     </div>
   </div>
 
-  <!-- Ticket Detail Slide-Over Drawer -->
-  <div id="ticketDrawer" class="hidden fixed inset-0 z-40 drawer-backdrop flex justify-end" onclick="if(event.target===this) closeDrawer()">
-    <div class="bg-white w-full max-w-lg h-full shadow-2xl border-l border-slate-200 flex flex-col">
-      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-        <div>
-          <h3 id="drId" class="font-mono text-[15px] font-bold text-slate-900">—</h3>
-          <p id="drSub" class="text-[12px] text-slate-500">—</p>
+  <!-- Dedicated Grievance Detail View (full-width, Apple-style S-curve sheet) -->
+  <div id="ticketDrawer" class="hidden grievance-page-overlay fixed inset-0 z-40 flex flex-col p-0 sm:p-4 lg:p-6" onclick="if(event.target===this) closeDrawer()">
+    <div class="grievance-page-sheet mx-auto w-full max-w-6xl flex-1 min-h-0 bg-[#f8fafc] sm:rounded-2xl shadow-2xl border border-slate-200/80 flex flex-col overflow-hidden">
+      <div class="grievance-chrome sticky top-0 z-10 px-5 sm:px-7 py-3.5 border-b border-slate-200/80 flex items-center justify-between gap-4">
+        <div class="flex items-center gap-3.5 min-w-0">
+          <button onclick="closeDrawer()" class="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-semibold text-slate-700 hover:bg-slate-50 shadow-sm shrink-0">
+            ← Back to Queue
+          </button>
+          <div class="min-w-0">
+            <h3 id="drId" class="font-mono text-[16px] font-bold tracking-tight text-slate-900 truncate">—</h3>
+            <p id="drSub" class="text-[12px] text-slate-500 truncate">—</p>
+          </div>
         </div>
-        <button onclick="closeDrawer()" class="text-slate-400 hover:text-slate-700 text-xl leading-none px-1">×</button>
+        <button onclick="closeDrawer()" aria-label="Close" class="h-8 w-8 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 text-xl leading-none shrink-0">×</button>
       </div>
-      <!-- Ticket details and extension parts scroll together, so long parts never squeeze out the complaint. -->
-      <div id="drScroll" class="flex-1 min-h-0 overflow-y-auto">
-        <div id="drBody" class="p-5 space-y-4 text-[13px]"></div>
-        <div id="ext-officer-ticket-slot" data-ext-slot="officer-ticket" class="hidden border-t border-slate-200 px-5 py-3 space-y-3 bg-white"></div>
+      <div id="drScroll" class="flex-1 min-h-0 overflow-y-auto px-5 sm:px-7 py-6">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div id="drBody" class="lg:col-span-7 bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 space-y-5 text-[13px]"></div>
+          <div id="ext-officer-ticket-slot" data-ext-slot="officer-ticket" class="hidden lg:col-span-5 space-y-4"></div>
+        </div>
       </div>
-      <div id="drActions" class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2"></div>
+      <div id="drActions" class="grievance-chrome sticky bottom-0 z-10 px-5 sm:px-7 py-3.5 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-3"></div>
     </div>
   </div>
 
@@ -686,15 +808,45 @@
     }
 
     function sparklineSVG(values, stroke, fill) {
-      const arr = (values && values.length > 1) ? values : [0, ...(values || [0])];
-      const max = Math.max(...arr, 1);
-      const pts = arr.map((v, i) => {
-        const x = (i / (arr.length - 1)) * 80;
-        const y = 36 - (v / max) * 28;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      }).join(' ');
-      const area = `0,40 ${pts} 80,40`;
-      return `<polygon points="${area}" fill="${fill}" opacity="0.25" /><polyline points="${pts}" fill="none" stroke="${stroke}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />`;
+      const raw = (values && values.length > 1) ? values.map(Number) : [0, ...((values || [0]).map(Number))];
+      const w = 220, h = 56, padX = 6, padTop = 8, padBot = 12;
+      const min = Math.min(...raw);
+      const max = Math.max(...raw, min + 1);
+      const range = Math.max(max - min, 1);
+      const pts = raw.map((v, i) => ({
+        x: padX + (i / (raw.length - 1)) * (w - padX * 2),
+        y: padTop + (1 - (v - min) / range) * (h - padTop - padBot),
+        v,
+      }));
+      let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p0 = pts[i], p1 = pts[i + 1];
+        const cx = ((p0.x + p1.x) / 2).toFixed(1);
+        d += ` C ${cx} ${p0.y.toFixed(1)}, ${cx} ${p1.y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
+      }
+      const last = pts[pts.length - 1];
+      const first = pts[0];
+      const baselineY = h - padBot + 2;
+      const midY = (padTop + baselineY) / 2;
+      const areaD = `${d} L ${last.x.toFixed(1)} ${baselineY} L ${first.x.toFixed(1)} ${baselineY} Z`;
+      const gid = 'sg_' + Math.random().toString(36).slice(2, 8);
+      return `
+        <defs>
+          <linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${fill}" stop-opacity="0.34" />
+            <stop offset="100%" stop-color="${fill}" stop-opacity="0.02" />
+          </linearGradient>
+        </defs>
+        <line x1="${padX}" y1="${padTop}" x2="${w - padX}" y2="${padTop}" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3 3" />
+        <line x1="${padX}" y1="${midY.toFixed(1)}" x2="${w - padX}" y2="${midY.toFixed(1)}" stroke="#eef2f7" stroke-width="0.7" stroke-dasharray="3 3" />
+        <line x1="${padX}" y1="${baselineY}" x2="${w - padX}" y2="${baselineY}" stroke="#cbd5e1" stroke-width="0.8" />
+        <path class="spark-area" d="${areaD}" fill="url(#${gid})" />
+        <path class="spark-line" d="${d}" fill="none" stroke="${stroke}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="stroke-dasharray:320" />
+        ${pts.map((p, idx) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${idx === pts.length - 1 ? 3.2 : 1.6}" fill="${idx === pts.length - 1 ? stroke : '#ffffff'}" stroke="${stroke}" stroke-width="${idx === pts.length - 1 ? 1.5 : 1.1}" opacity="${idx === pts.length - 1 ? 1 : 0.75}"><title>${p.v}</title></circle>`).join('')}
+        <text x="${padX}" y="${h - 1}" font-size="8.5" fill="#94a3b8" font-family="ui-monospace, monospace">min ${min}</text>
+        <text x="${w / 2}" y="${h - 1}" text-anchor="middle" font-size="8.5" fill="#94a3b8" font-family="ui-monospace, monospace">max ${max}</text>
+        <text x="${w - padX}" y="${h - 1}" text-anchor="end" font-size="8.5" fill="${stroke}" font-weight="600" font-family="ui-monospace, monospace">now ${last.v}</text>
+      `;
     }
 
     function priorityBadge(p) {
@@ -721,17 +873,28 @@
 
     function renderAgeBands(containerId, bands) {
       const max = Math.max(...bands.map(b => b.count), 1);
-      const colors = ['#1f7a5c', '#3b6ea5', '#d97706', '#b42318'];
-      document.getElementById(containerId).innerHTML = bands.map((b, i) => {
-        const pct = Math.round((b.count / max) * 100);
-        return `<div class="flex items-center gap-3 text-[12px]">
-          <span class="w-20 text-slate-600 shrink-0">${esc(b.label)}</span>
-          <div class="flex-1 h-2.5 rounded bg-slate-100 overflow-hidden">
-            <div class="h-full rounded" style="width:${pct}%; background:${colors[i] || '#3b6ea5'}"></div>
+      const grads = [
+        'linear-gradient(90deg, #10b981, #059669)',
+        'linear-gradient(90deg, #60a5fa, #2563eb)',
+        'linear-gradient(90deg, #fbbf24, #d97706)',
+        'linear-gradient(90deg, #f87171, #dc2626)',
+      ];
+      const box = document.getElementById(containerId);
+      box.innerHTML = bands.map((b, i) => {
+        const pct = Math.max(b.count > 0 ? 4 : 0, Math.round((b.count / max) * 100));
+        return `<div class="group flex items-center gap-3 text-[12px]">
+          <span class="w-20 text-slate-600 font-medium shrink-0">${esc(b.label)}</span>
+          <div class="flex-1 h-2.5 rounded-full bg-slate-100 overflow-hidden">
+            <div class="age-bar-fill h-full rounded-full" data-pct="${pct}" style="width:0%; background:${grads[i] || grads[1]}"></div>
           </div>
-          <span class="w-10 text-right font-mono tabular text-slate-700 font-medium">${b.count}</span>
+          <span class="w-10 text-right font-mono tabular text-slate-800 font-semibold">${b.count}</span>
         </div>`;
       }).join('');
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        box.querySelectorAll('.age-bar-fill').forEach(el => {
+          el.style.width = (el.dataset.pct || '0') + '%';
+        });
+      }));
     }
 
     async function loadSummary() {
@@ -1170,7 +1333,13 @@
             </div>`}
         <div class="flex flex-wrap items-center justify-end gap-1.5 w-full">${actionBtns}</div>
       `;
-      document.getElementById('ticketDrawer').classList.remove('hidden');
+      const drawerEl = document.getElementById('ticketDrawer');
+      if (window._drawerCloseTimer) {
+        clearTimeout(window._drawerCloseTimer);
+        window._drawerCloseTimer = null;
+      }
+      drawerEl.classList.remove('hidden');
+      requestAnimationFrame(() => requestAnimationFrame(() => drawerEl.classList.add('is-open')));
       if (window.AxiomExt) {
         window.AxiomExt.renderSlot('officer-ticket', {
           ticketId: t.grievance_id,
@@ -1180,7 +1349,15 @@
       }
     }
 
-    function closeDrawer() { document.getElementById('ticketDrawer').classList.add('hidden'); }
+    function closeDrawer() {
+      const drawerEl = document.getElementById('ticketDrawer');
+      drawerEl.classList.remove('is-open');
+      if (window._drawerCloseTimer) clearTimeout(window._drawerCloseTimer);
+      window._drawerCloseTimer = setTimeout(() => {
+        if (!drawerEl.classList.contains('is-open')) drawerEl.classList.add('hidden');
+        window._drawerCloseTimer = null;
+      }, 280);
+    }
 
     async function drawerCompleteTriage(id) {
       const sel = document.getElementById('drCatSel');

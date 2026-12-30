@@ -125,19 +125,119 @@
       "</tbody>" +
       "</table>" +
       "</div>" +
-      '<div class="rounded-xl border border-slate-200 bg-white p-4 space-y-3">' +
-      '<div>' +
-      '<div class="text-[13px] font-semibold text-slate-900">Validate &amp; Activate Policy Snapshot (Zero Restart)</div>' +
-      '<div class="text-[12px] text-slate-500">Paste a JSON snapshot with <code>version_id</code>, <code>departments</code>, <code>categories</code>, <code>local_rules</code>, and <code>fields</code>. Invalid snapshots are rejected without modifying the active policy.</div>' +
+      '<div class="rounded-xl border border-slate-200 bg-white p-4 space-y-4">' +
+      '<div class="flex flex-wrap items-center justify-between gap-2">' +
+      "<div>" +
+      '<div class="text-[13px] font-semibold text-slate-900">Live Policy &amp; RAG World Builder (Zero Restart)</div>' +
+      '<div class="text-[12px] text-slate-500">Drop or click each of the 4 CSV nodes around the RAG core to charge its pipe, then activate the new policy world.</div>' +
       "</div>" +
-      '<textarea data-d5-json rows="6" placeholder=\'{"version_id":"V4","departments":[...],"categories":[...],"local_rules":[...],"fields":[...]}\' class="w-full rounded-lg border border-slate-300 bg-slate-50 p-2.5 font-mono text-[12px] text-slate-800 focus:border-slate-500 focus:bg-white focus:outline-none"></textarea>' +
-      '<div class="flex flex-wrap items-center gap-2">' +
-      '<button type="button" data-d5-activate class="rounded-lg bg-slate-900 px-3.5 py-1.5 text-[12px] font-semibold text-white hover:bg-slate-800">' +
-      "Validate &amp; Activate" +
-      "</button>" +
-      '<span data-d5-status class="text-[12px] text-slate-500"></span>' +
+      '<label class="flex items-center gap-2 text-[11.5px] font-semibold text-slate-700">Version' +
+      '<input data-d5-version type="text" placeholder="V4" class="w-28 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 font-mono text-[12px] text-slate-800 focus:border-emerald-500 focus:bg-white focus:outline-none" />' +
+      "</label>" +
+      "</div>" +
+      '<style>' +
+      '@keyframes d5PipeFlow{to{stroke-dashoffset:-24}}' +
+      '@keyframes d5Rise{0%{transform:translateY(0) scale(.6);opacity:0}30%{opacity:.7}100%{transform:translateY(-22px) scale(1.05);opacity:0}}' +
+      '.d5-stage{position:relative;border-radius:18px;background:linear-gradient(180deg,#f5f5f7 0%,#eceef2 100%);border:1px solid rgba(15,23,42,.08);padding:24px;overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,.85)}' +
+      '.d5-pipe{fill:none;stroke:#cbd5e1;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round;transition:stroke .35s ease}' +
+      '.d5-pipe.is-ready{stroke:#059669;stroke-dasharray:6 6;animation:d5PipeFlow .9s linear infinite}' +
+      '.d5-pipe.is-done{stroke:#10b981;stroke-dasharray:none;animation:none}' +
+      '.d5-pipe.is-err{stroke:#dc2626;stroke-dasharray:none;animation:none}' +
+      '.d5-drop-card{position:relative;z-index:2;border:1.5px dashed #cbd5e1;background:rgba(255,255,255,.78);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-radius:14px;padding:12px 14px;cursor:pointer;transition:all .24s cubic-bezier(.22,1,.36,1);user-select:none;box-shadow:0 2px 10px rgba(15,23,42,.04)}' +
+      '.d5-drop-card:hover,.d5-drop-card.is-drag{border-color:#059669;background:rgba(255,255,255,.96);transform:translateY(-2px);box-shadow:0 8px 22px rgba(15,23,42,.08)}' +
+      '.d5-drop-card.is-ready{border-style:solid;border-color:rgba(5,150,105,.55);background:rgba(255,255,255,.96);box-shadow:0 4px 16px rgba(16,185,129,.14),0 1px 2px rgba(15,23,42,.04)}' +
+      '.d5-drop-card.is-err{border-style:solid;border-color:rgba(220,38,38,.6);background:rgba(254,242,242,.92)}' +
+      '.d5-brew-core{position:relative;z-index:2;width:100%;max-width:360px;margin:0 auto;border:1px solid rgba(15,23,42,.1);background:rgba(255,255,255,.9);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-radius:18px;padding:18px 22px;overflow:hidden;box-shadow:0 10px 30px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.95);transition:border-color .28s ease,box-shadow .28s ease}' +
+      '.d5-brew-core.is-armed{border-color:rgba(5,150,105,.55);box-shadow:0 12px 34px rgba(16,185,129,.18),inset 0 1px 0 rgba(255,255,255,.95)}' +
+      '.d5-brew-core.is-err{border-color:rgba(220,38,38,.55);box-shadow:0 12px 34px rgba(220,38,38,.16)}' +
+      '.d5-liquid{position:absolute;inset:auto 0 0 0;height:0%;background:linear-gradient(180deg,rgba(52,211,153,.18) 0%,rgba(16,185,129,.3) 100%);transition:height 540ms cubic-bezier(.22,1,.36,1);pointer-events:none}' +
+      '.d5-liquid.is-err{background:linear-gradient(180deg,rgba(248,113,113,.16) 0%,rgba(220,38,38,.26) 100%)}' +
+      '.d5-bubbles{position:absolute;inset:0;pointer-events:none;opacity:0;transition:opacity .25s ease}' +
+      '.d5-brew-core.is-brewing .d5-bubbles{opacity:1}' +
+      '.d5-bubble{position:absolute;bottom:8px;width:5px;height:5px;border-radius:99px;background:#10b981;animation:d5Rise 1.15s ease-in infinite}' +
+      '.d5-prog-fill{height:100%;width:0%;border-radius:99px;background:linear-gradient(90deg,#1f7a5c,#10b981);transition:width 380ms cubic-bezier(.22,1,.36,1)}' +
+      '.d5-term{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.6;background:rgba(255,255,255,.82);backdrop-filter:blur(12px);border:1px solid rgba(15,23,42,.08);border-radius:12px;padding:10px 14px;max-height:148px;overflow-y:auto;color:#334155;box-shadow:0 1px 3px rgba(15,23,42,.04)}' +
+      '@media (prefers-reduced-motion:reduce){.d5-pipe.is-ready,.d5-bubble{animation:none !important}.d5-prog-fill,.d5-liquid,.d5-drop-card{transition:none !important}}' +
+      '</style>' +
+      '<div data-d5-visualizer class="d5-stage space-y-4">' +
+      '<div class="relative">' +
+      '<svg data-d5-pipes-svg class="hidden sm:block absolute inset-0 w-full h-full pointer-events-none" style="z-index:1;overflow:visible">' +
+      '<path data-d5-pipe="departments" class="d5-pipe" d="" />' +
+      '<path data-d5-pipe="categories" class="d5-pipe" d="" />' +
+      '<path data-d5-pipe="local_rules" class="d5-pipe" d="" />' +
+      '<path data-d5-pipe="fields" class="d5-pipe" d="" />' +
+      "</svg>" +
+      '<div class="relative z-[2] grid grid-cols-2 gap-6 max-w-2xl mx-auto">' +
+      '<label data-d5-card="departments" class="d5-drop-card block text-slate-800">' +
+      '<input data-d5-csv="departments" type="file" accept=".csv,text/csv" class="hidden" />' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="text-[12px] font-semibold tracking-tight truncate">departments.csv</span><span data-d5-badge="departments" class="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">Drop</span></div>' +
+      '<div data-d5-meta="departments" class="mt-0.5 text-[11px] text-slate-500 truncate">Click or drop CSV</div>' +
+      "</label>" +
+      '<label data-d5-card="categories" class="d5-drop-card block text-slate-800">' +
+      '<input data-d5-csv="categories" type="file" accept=".csv,text/csv" class="hidden" />' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="text-[12px] font-semibold tracking-tight truncate">categories.csv</span><span data-d5-badge="categories" class="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">Drop</span></div>' +
+      '<div data-d5-meta="categories" class="mt-0.5 text-[11px] text-slate-500 truncate">Click or drop CSV</div>' +
+      "</label>" +
+      "</div>" +
+      '<div class="h-10 hidden sm:block"></div>' +
+      '<div data-d5-core class="d5-brew-core text-center">' +
+      '<div data-d5-liquid class="d5-liquid"></div>' +
+      '<div class="d5-bubbles">' +
+      '<span class="d5-bubble" style="left:18%;animation-delay:0s"></span>' +
+      '<span class="d5-bubble" style="left:36%;animation-delay:.35s"></span>' +
+      '<span class="d5-bubble" style="left:54%;animation-delay:.18s"></span>' +
+      '<span class="d5-bubble" style="left:71%;animation-delay:.52s"></span>' +
+      '<span class="d5-bubble" style="left:85%;animation-delay:.28s"></span>' +
+      "</div>" +
+      '<div class="relative z-[2] space-y-1">' +
+      '<div class="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#1f7a5c]">RAG · Policy Core</div>' +
+      '<div data-d5-stage class="text-[13.5px] font-semibold tracking-tight text-slate-900">Waiting for 4 CSV pipes (0/4)</div>' +
+      '<div class="text-[11px] text-slate-500">Drop 4 files · validate atomically · activate live</div>' +
+      "</div>" +
+      "</div>" +
+      '<div class="h-10 hidden sm:block"></div>' +
+      '<div class="relative z-[2] grid grid-cols-2 gap-6 max-w-2xl mx-auto">' +
+      '<label data-d5-card="local_rules" class="d5-drop-card block text-slate-800">' +
+      '<input data-d5-csv="local_rules" type="file" accept=".csv,text/csv" class="hidden" />' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="text-[12px] font-semibold tracking-tight truncate">local_rules.csv</span><span data-d5-badge="local_rules" class="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">Drop</span></div>' +
+      '<div data-d5-meta="local_rules" class="mt-0.5 text-[11px] text-slate-500 truncate">Click or drop CSV</div>' +
+      "</label>" +
+      '<label data-d5-card="fields" class="d5-drop-card block text-slate-800">' +
+      '<input data-d5-csv="fields" type="file" accept=".csv,text/csv" class="hidden" />' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="text-[12px] font-semibold tracking-tight truncate">fields.csv</span><span data-d5-badge="fields" class="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">Drop</span></div>' +
+      '<div data-d5-meta="fields" class="mt-0.5 text-[11px] text-slate-500 truncate">Click or drop CSV</div>' +
+      "</label>" +
+      "</div>" +
+      "</div>" +
+      '<div class="space-y-1.5 pt-1">' +
+      '<div class="flex items-center justify-between text-[11.5px]">' +
+      '<span data-d5-status class="font-medium text-slate-600">Ready — drop 4 CSVs to arm the policy core</span>' +
+      '<span data-d5-pct class="font-mono font-semibold text-[#1f7a5c] tabular">0%</span>' +
+      "</div>" +
+      '<div class="h-2 w-full rounded-full bg-slate-200/80 overflow-hidden"><div data-d5-prog class="d5-prog-fill"></div></div>' +
+      "</div>" +
+      '<div data-d5-term class="d5-term">' +
+      '<div class="flex items-center gap-1.5 mb-1.5 pb-1.5 border-b border-slate-100">' +
+      '<span class="w-2.5 h-2.5 rounded-full bg-[#ff5f57]"></span>' +
+      '<span class="w-2.5 h-2.5 rounded-full bg-[#febc2e]"></span>' +
+      '<span class="w-2.5 h-2.5 rounded-full bg-[#28c840]"></span>' +
+      '<span class="ml-2 text-[10px] font-medium text-slate-400">RAG Activity</span>' +
+      "</div>" +
+      '<div class="text-slate-400">Ready for policy snapshot CSVs…</div>' +
+      "</div>" +
+      '<div class="flex flex-wrap items-center justify-between gap-2">' +
+      '<button type="button" data-d5-activate-csv class="rounded-full bg-[#1f7a5c] px-5 py-2 text-[12.5px] font-semibold text-white shadow-sm hover:bg-[#19664c] active:scale-[0.97] transition disabled:opacity-50 disabled:cursor-not-allowed">Build &amp; Activate</button>' +
+      '<span class="text-[11px] text-slate-500">Invalid packs roll back automatically — active policy stays live.</span>' +
+      "</div>" +
       "</div>" +
       '<div data-d5-feedback class="hidden"></div>' +
+      '<details class="pt-1 border-t border-slate-100">' +
+      '<summary class="cursor-pointer select-none text-[11.5px] font-medium text-slate-500 hover:text-slate-800">Advanced: paste raw JSON snapshot instead</summary>' +
+      '<div class="mt-2.5 space-y-2">' +
+      '<textarea data-d5-json rows="5" placeholder=\'{"version_id":"V4","departments":[...],"categories":[...],"local_rules":[...],"fields":[...]}\' class="w-full rounded-lg border border-slate-300 bg-slate-50 p-2.5 font-mono text-[12px] text-slate-800 focus:border-slate-500 focus:bg-white focus:outline-none"></textarea>' +
+      '<button type="button" data-d5-activate class="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-[12px] font-semibold text-slate-700 hover:bg-slate-50">Activate JSON</button>' +
+      "</div>" +
+      "</details>" +
       "</div>" +
       "</div>";
 
@@ -149,15 +249,332 @@
     }
 
     const activateBtn = container.querySelector("[data-d5-activate]");
+    const activateCsvBtn = container.querySelector("[data-d5-activate-csv]");
+    const versionInput = container.querySelector("[data-d5-version]");
     const jsonBox = container.querySelector("[data-d5-json]");
     const statusEl = container.querySelector("[data-d5-status]");
     const feedbackEl = container.querySelector("[data-d5-feedback]");
+
+    function parseCsvWithBom(rawText) {
+      const text = String(rawText || "").replace(/^\uFEFF/, "");
+      const rows = [];
+      let row = [];
+      let field = "";
+      let inQuotes = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        const next = text[i + 1];
+        if (inQuotes) {
+          if (ch === '"' && next === '"') {
+            field += '"';
+            i++;
+          } else if (ch === '"') {
+            inQuotes = false;
+          } else {
+            field += ch;
+          }
+        } else {
+          if (ch === '"') {
+            inQuotes = true;
+          } else if (ch === ",") {
+            row.push(field);
+            field = "";
+          } else if (ch === "\r" && next === "\n") {
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = "";
+            i++;
+          } else if (ch === "\n" || ch === "\r") {
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = "";
+          } else {
+            field += ch;
+          }
+        }
+      }
+      if (field.length || row.length) {
+        row.push(field);
+        rows.push(row);
+      }
+      if (!rows.length) return [];
+      const headers = rows[0].map(function (h) {
+        return String(h || "").trim();
+      });
+      const out = [];
+      for (let r = 1; r < rows.length; r++) {
+        const vals = rows[r];
+        if (!vals.some(function (v) { return String(v || "").trim() !== ""; })) continue;
+        const obj = {};
+        headers.forEach(function (h, idx) {
+          if (h) obj[h] = vals[idx] !== undefined ? String(vals[idx]).trim() : "";
+        });
+        out.push(obj);
+      }
+      return out;
+    }
+
+    const WORLD_MAP = [
+      "t-sky", "t-sky", "t-leaf", "t-leaf", "t-sky", "t-sky",
+      "t-sky", "t-leaf", "t-leaf", "t-leaf", "t-leaf", "t-sky",
+      "t-sky", "t-sky", "t-wood", "t-wood", "t-sky", "t-sky",
+      "t-grass", "t-grass", "t-grass", "t-grass", "t-grass", "t-grass",
+      "t-stone", "t-ore", "t-stone", "t-stone", "t-ore", "t-stone",
+      "t-stone", "t-stone", "t-ore", "t-stone", "t-stone", "t-stone",
+    ];
+    const visEl = container.querySelector("[data-d5-visualizer]");
+    const coreEl = container.querySelector("[data-d5-core]");
+    const stageEl = container.querySelector("[data-d5-stage]");
+    const progEl = container.querySelector("[data-d5-prog]");
+    const pctEl = container.querySelector("[data-d5-pct]");
+    const termEl = container.querySelector("[data-d5-term]");
+    const loadedFiles = {};
+
+    function termLog(msg, tone) {
+      if (!termEl) return;
+      const ts = new Date().toTimeString().slice(0, 8);
+      const cls =
+        tone === "ok"
+          ? "text-[#1f7a5c] font-medium"
+          : tone === "err"
+            ? "text-red-600 font-medium"
+            : tone === "warn"
+              ? "text-amber-700 font-medium"
+              : "text-slate-600";
+      const line = document.createElement("div");
+      line.className = cls;
+      line.textContent = "[" + ts + "] " + msg;
+      termEl.appendChild(line);
+      termEl.scrollTop = termEl.scrollHeight;
+    }
+
+    function setProgress(pct, label) {
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      if (progEl) progEl.style.width = clamped + "%";
+      if (pctEl) pctEl.textContent = clamped + "%";
+      if (label && statusEl) statusEl.textContent = label;
+    }
+
+    const csvKeys = ["departments", "categories", "local_rules", "fields"];
+
+    function layoutPipes() {
+      const svgEl = container.querySelector("[data-d5-pipes-svg]");
+      if (!svgEl || !coreEl) return;
+      const svgRect = svgEl.getBoundingClientRect();
+      if (!svgRect.width || !svgRect.height) return;
+      const coreRect = coreEl.getBoundingClientRect();
+      const coreTop = coreRect.top - svgRect.top;
+      const coreBottom = coreRect.bottom - svgRect.top;
+      const coreLeft = coreRect.left - svgRect.left;
+      const coreWidth = coreRect.width;
+      const cfg = {
+        departments: { edge: "top", slot: 0.3 },
+        categories: { edge: "top", slot: 0.7 },
+        local_rules: { edge: "bottom", slot: 0.3 },
+        fields: { edge: "bottom", slot: 0.7 },
+      };
+      csvKeys.forEach(function (k) {
+        const card = container.querySelector('[data-d5-card="' + k + '"]');
+        const pipe = container.querySelector('[data-d5-pipe="' + k + '"]');
+        if (!card || !pipe) return;
+        const r = card.getBoundingClientRect();
+        const c = cfg[k];
+        const x1 = r.left + r.width / 2 - svgRect.left;
+        const y1 = (c.edge === "top" ? r.bottom : r.top) - svgRect.top;
+        const x2 = coreLeft + coreWidth * c.slot;
+        const y2 = c.edge === "top" ? coreTop : coreBottom;
+        const midY = (y1 + y2) / 2;
+        pipe.setAttribute(
+          "d",
+          "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
+          " L " + x1.toFixed(1) + " " + midY.toFixed(1) +
+          " L " + x2.toFixed(1) + " " + midY.toFixed(1) +
+          " L " + x2.toFixed(1) + " " + y2.toFixed(1)
+        );
+      });
+    }
+    requestAnimationFrame(function () { requestAnimationFrame(layoutPipes); });
+    window.addEventListener("resize", layoutPipes);
+
+    async function handleFileSelected(key, file) {
+      if (!file) return;
+      const card = container.querySelector('[data-d5-card="' + key + '"]');
+      const pipe = container.querySelector('[data-d5-pipe="' + key + '"]');
+      const badge = container.querySelector('[data-d5-badge="' + key + '"]');
+      const meta = container.querySelector('[data-d5-meta="' + key + '"]');
+      try {
+        const text = await file.text();
+        const rows = parseCsvWithBom(text);
+        loadedFiles[key] = { name: file.name, rows: rows };
+        if (card) { card.classList.remove("is-err"); card.classList.add("is-ready"); }
+        if (pipe) { pipe.classList.remove("is-err", "is-done"); pipe.classList.add("is-ready"); }
+        if (badge) { badge.textContent = rows.length + " ROWS"; badge.className = "text-[9.5px] font-semibold text-[#1f7a5c] shrink-0"; }
+        if (meta) meta.textContent = file.name;
+        termLog("loaded " + key + " <- " + file.name + " (" + rows.length + " rows)", "ok");
+      } catch (err) {
+        if (card) { card.classList.remove("is-ready"); card.classList.add("is-err"); }
+        if (pipe) { pipe.classList.remove("is-ready", "is-done"); pipe.classList.add("is-err"); }
+        if (badge) { badge.textContent = "ERR"; badge.className = "text-[9.5px] font-semibold text-red-600 shrink-0"; }
+        termLog("failed reading " + key + ": " + (err && err.message ? err.message : String(err)), "err");
+      }
+      const readyCount = csvKeys.filter(function (k) { return Boolean(loadedFiles[k]); }).length;
+      setProgress(readyCount * 15, readyCount === 4 ? "All 4 pipes charged — ready to build RAG world!" : "Loaded " + readyCount + "/4 CSV pipes…");
+      if (stageEl) stageEl.textContent = readyCount === 4 ? "All 4 pipes ready · click Build" : "Waiting for 4 CSV pipes (" + readyCount + "/4)";
+      if (coreEl) coreEl.classList.toggle("is-armed", readyCount === 4);
+      layoutPipes();
+    }
+
+    csvKeys.forEach(function (k) {
+      const inp = container.querySelector('[data-d5-csv="' + k + '"]');
+      const card = container.querySelector('[data-d5-card="' + k + '"]');
+      if (inp) {
+        inp.addEventListener("change", function () {
+          const f = inp.files && inp.files[0];
+          if (f) handleFileSelected(k, f);
+        });
+      }
+      if (card) {
+        card.addEventListener("dragover", function (e) { e.preventDefault(); card.classList.add("is-drag"); });
+        card.addEventListener("dragleave", function () { card.classList.remove("is-drag"); });
+        card.addEventListener("drop", function (e) {
+          e.preventDefault();
+          card.classList.remove("is-drag");
+          const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+          if (f) handleFileSelected(k, f);
+        });
+      }
+    });
+
+    async function submitSnapshot(parsed, triggerBtn) {
+      if (!statusEl || !feedbackEl) return;
+      feedbackEl.classList.add("hidden");
+      feedbackEl.innerHTML = "";
+      const liquidEl = container.querySelector("[data-d5-liquid]");
+      if (liquidEl) { liquidEl.classList.remove("is-err"); liquidEl.style.height = "38%"; }
+      if (coreEl) { coreEl.classList.remove("is-err"); coreEl.classList.add("is-brewing", "is-armed"); }
+      setProgress(65, "Validating schema, foreign keys & safety guards…");
+      termLog("$ POST /api/governance/policies/activate (" + (parsed.version_id || "?") + ")", "info");
+      if (stageEl) stageEl.textContent = "Brewing & validating 4 CSVs…";
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        const res = await Ext.api("/api/governance/policies/activate", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify(parsed),
+        });
+        setProgress(88, "All 4 verified! Finalizing live policy core…");
+        if (liquidEl) liquidEl.style.height = "78%";
+        termLog("validation OK · sealing policy core & reloading classifier…", "ok");
+        csvKeys.forEach(function (k) {
+          const pipe = container.querySelector('[data-d5-pipe="' + k + '"]');
+          if (pipe) { pipe.classList.remove("is-ready", "is-err"); pipe.classList.add("is-done"); }
+        });
+        await new Promise(function (resolve) { setTimeout(resolve, 420); });
+        if (liquidEl) liquidEl.style.height = "100%";
+        if (coreEl) coreEl.classList.remove("is-brewing");
+        setProgress(100, "Policy core ready · " + (res.version_id || "LIVE") + " is active!");
+        if (stageEl) stageEl.textContent = "✓ Live · " + (res.version_id || "ACTIVE");
+        termLog(
+          "LIVE: " + res.version_id + " (" + (res.departments_upserted ?? 0) + " depts, " +
+          (res.categories_upserted ?? 0) + " cats, " + (res.open_tickets_reevaluated ?? 0) + " open checked, " +
+          (res.held_tickets_preserved ?? 0) + " held preserved)",
+          "ok"
+        );
+        if (ctx.isStale()) return;
+        feedbackEl.className =
+          "rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[12px] text-emerald-800";
+        feedbackEl.innerHTML =
+          "<strong>Activated " +
+          esc(res.version_id) +
+          "</strong> — " +
+          esc(res.departments_upserted ?? 0) +
+          " depts, " +
+          esc(res.categories_upserted ?? 0) +
+          " categories, " +
+          esc(res.open_tickets_reevaluated ?? 0) +
+          " open checked (" +
+          esc(res.open_tickets_updated ?? 0) +
+          " updated, " +
+          esc(res.held_tickets_preserved ?? 0) +
+          " held preserved)." +
+          (res.reloaded_categories ? " Classifier reloaded live." : "");
+        feedbackEl.classList.remove("hidden");
+        if (ctx && typeof ctx.refresh === "function") {
+          setTimeout(function () {
+            if (!ctx.isStale()) ctx.refresh();
+          }, 2200);
+        }
+      } catch (err) {
+        if (liquidEl) { liquidEl.classList.add("is-err"); liquidEl.style.height = "100%"; }
+        if (coreEl) { coreEl.classList.remove("is-brewing", "is-armed"); coreEl.classList.add("is-err"); }
+        csvKeys.forEach(function (k) {
+          const pipe = container.querySelector('[data-d5-pipe="' + k + '"]');
+          if (pipe) { pipe.classList.remove("is-ready", "is-done"); pipe.classList.add("is-err"); }
+        });
+        setProgress(100, "Rollback complete — active policy unchanged.");
+        if (stageEl) stageEl.textContent = "✕ Rejected · rolled back";
+        termLog("REJECTED: " + (err && err.message ? err.message : String(err)), "err");
+        const vErrs =
+          err && err.data && Array.isArray(err.data.validation_errors)
+            ? err.data.validation_errors
+            : [];
+        vErrs.forEach(function (item) { termLog("  -> " + item, "err"); });
+        if (ctx.isStale()) return;
+        let html =
+          "<strong>Rejected:</strong> " +
+          esc(err && err.message ? err.message : String(err));
+        if (vErrs.length) {
+          html +=
+            '<ul class="mt-1.5 list-disc pl-5 space-y-0.5">' +
+            vErrs
+              .map(function (item) {
+                return "<li>" + esc(item) + "</li>";
+              })
+              .join("") +
+            "</ul>";
+        }
+        feedbackEl.className =
+          "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
+        feedbackEl.innerHTML = html;
+        feedbackEl.classList.remove("hidden");
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    }
+
+    if (activateCsvBtn && statusEl && feedbackEl) {
+      activateCsvBtn.addEventListener("click", async function () {
+        const versionId = ((versionInput && versionInput.value) || "").trim();
+        if (!versionId) {
+          feedbackEl.className =
+            "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
+          feedbackEl.innerHTML = "Please enter a Policy Version ID (e.g. V2, V3, V4).";
+          feedbackEl.classList.remove("hidden");
+          termLog("missing version_id — enter V2, V3, or V4 above", "warn");
+          return;
+        }
+        const payload = { version_id: versionId, source_label: "csv-upload" };
+        for (const k of csvKeys) {
+          if (!loadedFiles[k]) {
+            feedbackEl.className =
+              "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
+            feedbackEl.innerHTML = "Please drop or select all 4 CSV files (missing <code>" + esc(k) + "</code>).";
+            feedbackEl.classList.remove("hidden");
+            termLog("waiting on missing pipe: " + k, "warn");
+            return;
+          }
+          payload[k] = loadedFiles[k].rows;
+        }
+        await submitSnapshot(payload, activateCsvBtn);
+      });
+    }
 
     if (activateBtn && jsonBox && statusEl && feedbackEl) {
       activateBtn.addEventListener("click", async function () {
         feedbackEl.classList.add("hidden");
         feedbackEl.innerHTML = "";
-
         let parsed = null;
         try {
           parsed = JSON.parse(jsonBox.value || "");
@@ -175,67 +592,7 @@
           feedbackEl.classList.remove("hidden");
           return;
         }
-
-        activateBtn.disabled = true;
-        statusEl.textContent = "Validating & activating…";
-        try {
-          const res = await Ext.api("/api/governance/policies/activate", {
-            method: "POST",
-            headers: authHeaders(),
-            body: JSON.stringify(parsed),
-          });
-          if (ctx.isStale()) return;
-          feedbackEl.className =
-            "rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[12px] text-emerald-800";
-          feedbackEl.innerHTML =
-            "<strong>Activated " +
-            esc(res.version_id) +
-            "</strong> — " +
-            esc(res.departments_upserted ?? 0) +
-            " depts, " +
-            esc(res.categories_upserted ?? 0) +
-            " categories, " +
-            esc(res.open_tickets_reevaluated ?? 0) +
-            " open checked (" +
-            esc(res.open_tickets_updated ?? 0) +
-            " updated, " +
-            esc(res.held_tickets_preserved ?? 0) +
-            " held preserved)." +
-            (res.reloaded_categories ? " Classifier reloaded live." : "");
-          feedbackEl.classList.remove("hidden");
-          statusEl.textContent = "Done.";
-          if (ctx && typeof ctx.refresh === "function") {
-            setTimeout(function () {
-              if (!ctx.isStale()) ctx.refresh();
-            }, 300);
-          }
-        } catch (err) {
-          if (ctx.isStale()) return;
-          const vErrs =
-            err && err.data && Array.isArray(err.data.validation_errors)
-              ? err.data.validation_errors
-              : [];
-          let html =
-            "<strong>Rejected:</strong> " +
-            esc(err && err.message ? err.message : String(err));
-          if (vErrs.length) {
-            html +=
-              '<ul class="mt-1.5 list-disc pl-5 space-y-0.5">' +
-              vErrs
-                .map(function (item) {
-                  return "<li>" + esc(item) + "</li>";
-                })
-                .join("") +
-              "</ul>";
-          }
-          feedbackEl.className =
-            "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
-          feedbackEl.innerHTML = html;
-          feedbackEl.classList.remove("hidden");
-          statusEl.textContent = "Active policy unchanged.";
-        } finally {
-          activateBtn.disabled = false;
-        }
+        await submitSnapshot(parsed, activateBtn);
       });
     }
   }
