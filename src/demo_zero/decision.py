@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -119,20 +120,36 @@ class GeminiDecisionEngine:
             api_key=settings.gemini_api_key,
             http_options={"api_version": "v1beta", "timeout": 15_000},
         )
-        self.categories = categories
-        self.cat_map = {c["category_id"]: c for c in categories}
+        self.categories = list(categories)
+        self.cat_map = {c["category_id"]: c for c in self.categories}
         # Concise subcategory labels keep all 30 options within Laya's option-head token budget.
         self.missing_info_threshold = settings.missing_info_threshold
+        self._reload_lock = threading.Lock()
         self.questions = build_decision_questions(
-            {c["category_id"]: c["subcategory"] for c in categories}
+            {c["category_id"]: c["subcategory"] for c in self.categories}
         )
 
+    def reload_categories(self, categories: list[dict[str, Any]]) -> None:
+        """Atomically refresh the active category list, lookup map, and question schema."""
+        new_categories = list(categories)
+        new_cat_map = {c["category_id"]: c for c in new_categories}
+        new_questions = build_decision_questions(
+            {c["category_id"]: c["subcategory"] for c in new_categories}
+        )
+        with self._reload_lock:
+            self.categories = new_categories
+            self.cat_map = new_cat_map
+            self.questions = new_questions
+
     def evaluate(self, complaint_input: str) -> DecisionResult:
+        with self._reload_lock:
+            questions = self.questions
+            cat_map = self.cat_map
         t0 = time.perf_counter()
         result = self.client.decisions.create(
             model=self.MODEL_NAME,
             input=complaint_input,
-            questions=self.questions,
+            questions=questions,
         )
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -155,7 +172,7 @@ class GeminiDecisionEngine:
         return DecisionResult(
             category_id=str(cat_ans.choice),
             confidence=float(cat_ans.confidence),
-            top2_candidates=_build_top2(probs, self.cat_map),
+            top2_candidates=_build_top2(probs, cat_map),
             all_probabilities=probs,
             urgency=str(urg_ans.choice),
             urgency_confidence=float(urg_ans.confidence),
@@ -177,14 +194,14 @@ class LayaDecisionEngine:
     MODEL_NAME = "laya"
 
     def __init__(self, settings: Settings, categories: list[dict[str, Any]]) -> None:
-        self.categories = categories
-        self.cat_map = {c["category_id"]: c for c in categories}
+        self.categories = list(categories)
+        self.cat_map = {c["category_id"]: c for c in self.categories}
         # Concise subcategory labels keep all 30 options within Laya's option-head token budget.
         self.missing_info_threshold = settings.missing_info_threshold
+        self._reload_lock = threading.Lock()
         self.questions = build_decision_questions(
-            {c["category_id"]: c["subcategory"] for c in categories}
+            {c["category_id"]: c["subcategory"] for c in self.categories}
         )
-        self.missing_info_threshold = settings.missing_info_threshold
         self.force_model = settings.laya_model
         self.serve_url = settings.laya_serve_url
         self.api_key = settings.laya_api_key
@@ -240,14 +257,26 @@ class LayaDecisionEngine:
         except (urllib.error.URLError, TimeoutError, OSError):
             return False
 
+    def reload_categories(self, categories: list[dict[str, Any]]) -> None:
+        """Atomically refresh the active category list, lookup map, and question schema."""
+        new_categories = list(categories)
+        new_cat_map = {c["category_id"]: c for c in new_categories}
+        new_questions = build_decision_questions(
+            {c["category_id"]: c["subcategory"] for c in new_categories}
+        )
+        with self._reload_lock:
+            self.categories = new_categories
+            self.cat_map = new_cat_map
+            self.questions = new_questions
+
     def preload(self, names: list[str] | None = None) -> None:
         if self.router is not None:
             self.router.preload(names)
 
-    def _predict_http(self, complaint_input: str) -> dict[str, Any]:
+    def _predict_http(self, complaint_input: str, questions: dict[str, Any] | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "state": complaint_input,
-            "questions": self.questions,
+            "questions": questions if questions is not None else self.questions,
             "max_len": 1024,
             "head_max_len": 512,
         }
@@ -266,14 +295,17 @@ class LayaDecisionEngine:
             return json.loads(resp.read().decode("utf-8"))
 
     def evaluate(self, complaint_input: str) -> DecisionResult:
+        with self._reload_lock:
+            questions = self.questions
+            cat_map = self.cat_map
         t0 = time.perf_counter()
         if self.serve_url:
-            res = self._predict_http(complaint_input)
+            res = self._predict_http(complaint_input, questions=questions)
         else:
             assert self.router is not None
             res = self.router.predict(
                 complaint_input,
-                self.questions,
+                questions,
                 model=self.force_model,
                 max_len=1024,
                 head_max_len=512,
@@ -312,7 +344,7 @@ class LayaDecisionEngine:
         return DecisionResult(
             category_id=str(cat_ans["choice"]),
             confidence=float(cat_conf),
-            top2_candidates=_build_top2(probs, self.cat_map),
+            top2_candidates=_build_top2(probs, cat_map),
             all_probabilities=probs,
             urgency=str(urg_ans["choice"]),
             urgency_confidence=float(urg_conf),
