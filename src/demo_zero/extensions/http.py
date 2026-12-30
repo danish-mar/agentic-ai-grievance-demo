@@ -149,7 +149,10 @@ def _register_e03_routes(bp: Blueprint) -> None:
                     notes=str(body.get("notes") or ""),
                     officer_id=officer_id,
                     unfreeze=bool(body.get("unfreeze", False)),
+                    senior_officers=ctx.settings.senior_officers,
                 )
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         except TaskValidationError as exc:
             return jsonify({"error": str(exc)}), 409
         return jsonify(task)
@@ -293,6 +296,8 @@ def _register_e04_routes(bp: Blueprint) -> None:
                     officer_id=officer_id,
                     note=str(body.get("note") or ""),
                 )
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         except EvidenceValidationError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(sub)

@@ -89,10 +89,10 @@ def test_photo_ticket_closes_after_approval(live_app: dict[str, Any]) -> None:
     )
     assert blocked.status_code == 400
 
-    # Approve -> closes cleanly.
+    # Second officer approves -> closes cleanly.
     rev = client.post(
         f"/api/operations/evidence/{sub_id}/review",
-        headers=officer,
+        headers={"X-Officer-Token": "arjun-token"},
         json={"decision": "APPROVED", "note": "Verified."},
     )
     assert rev.status_code == 200

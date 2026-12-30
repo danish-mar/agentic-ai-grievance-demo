@@ -58,6 +58,18 @@ def parse_officer_tokens(raw_tokens: str, fallback_token: str = "") -> dict[str,
     return out
 
 
+def parse_senior_officers(raw: str) -> tuple[str, ...]:
+    """Parse SENIOR_OFFICERS comma-separated officer names (lowercased, deduplicated)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in (raw or "").split(","):
+        name = part.strip().lower()
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+    return tuple(out)
+
+
 def _parse_bool_env(name: str, default: bool = True) -> bool:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -128,6 +140,7 @@ class Settings:
     enable_ext_06_recurring_hotspots: bool = False
     enable_ext_07_escalation_ladder: bool = False
     evidence_dir: Path = DEFAULT_EVIDENCE_DIR
+    senior_officers: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -203,6 +216,7 @@ class Settings:
             enable_ext_06_recurring_hotspots=_parse_bool_env("ENABLE_EXT_06_RECURRING_HOTSPOTS", False),
             enable_ext_07_escalation_ladder=_parse_bool_env("ENABLE_EXT_07_ESCALATION_LADDER", False),
             evidence_dir=Path(os.getenv("EVIDENCE_DIR", str(DEFAULT_EVIDENCE_DIR))),
+            senior_officers=parse_senior_officers(os.getenv("SENIOR_OFFICERS", "")),
         )
 
     def extension_flags(self) -> dict[str, bool]:
