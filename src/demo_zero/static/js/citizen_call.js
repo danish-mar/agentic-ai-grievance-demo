@@ -112,7 +112,12 @@
         },
       });
 
-      pc = new RTCPeerConnection();
+      pc = new RTCPeerConnection({
+        iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun1.l.google.com:19302" },
+        ],
+      });
       localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
 
       pc.ontrack = (ev) => {
@@ -129,6 +134,21 @@
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
+      // Wait for ICE gathering to finish (capped at 2s) so server gets reachable candidates
+      if (pc.iceGatheringState !== "complete") {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 2000);
+          const check = () => {
+            if (!pc || pc.iceGatheringState === "complete") {
+              clearTimeout(timer);
+              resolve();
+            }
+          };
+          pc.addEventListener("icegatheringstatechange", check);
+        });
+      }
+      const offerSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
+
       const sep = sess.webrtcUrl.includes("?") ? "&" : "?";
       const sdpUrl = `${sess.webrtcUrl}${sep}auth_token=${encodeURIComponent(sess.authToken)}`;
       const sdpRes = await fetch(sdpUrl, {
@@ -137,7 +157,7 @@
           "Content-Type": "application/json",
           Accept: "application/json",
         },
-        body: JSON.stringify({ offer_sdp: offer.sdp }),
+        body: JSON.stringify({ offer_sdp: offerSdp }),
       });
       if (!sdpRes.ok) {
         const errText = await sdpRes.text().catch(() => "");
