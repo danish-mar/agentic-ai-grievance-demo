@@ -673,15 +673,15 @@
     async function loadForTicket(gid) {
       if (!gid || !/^GRV-\d+$/i.test(gid) || gid === lastLoadedGid) return;
       lastLoadedGid = gid;
-      const rightCol = drBody.parentElement?.querySelector(".lg\\:col-span-5") || drBody.parentElement;
-      if (!rightCol) return;
+      const host = document.getElementById("drCitizenMedia");
+      if (!host) return;
 
       let card = document.getElementById("axiomConsoleCitizenMedia");
       if (!card) {
         card = document.createElement("div");
         card.id = "axiomConsoleCitizenMedia";
         card.className = "bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 space-y-3 text-[12.5px]";
-        rightCol.appendChild(card);
+        host.appendChild(card);
       }
       card.innerHTML = `
         <div class="flex items-center justify-between">
@@ -694,7 +694,10 @@
         const res = await fetch(`/api/grievances/${encodeURIComponent(gid)}/videos`, {
           credentials: "same-origin",
         });
+        // Another ticket was opened meanwhile: never show this ticket's media on it.
+        if (gid !== lastLoadedGid) return;
         if (!res.ok) {
+          lastLoadedGid = "";
           card.innerHTML = `
             <div class="text-[11px] font-bold uppercase tracking-wider text-slate-600">Citizen Media</div>
             <p class="text-[12px] text-slate-500">Sign in to view citizen attachments.</p>
@@ -702,6 +705,7 @@
           return;
         }
         const data = await res.json();
+        if (gid !== lastLoadedGid) return;
         const items = data.items || [];
         if (!items.length) {
           card.innerHTML = `
@@ -741,6 +745,8 @@
           </div>
         `;
       } catch (_) {
+        if (gid !== lastLoadedGid) return;
+        lastLoadedGid = "";
         card.innerHTML = `
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-600">Citizen Media</div>
           <p class="text-[12px] text-red-600">Could not load citizen attachments.</p>

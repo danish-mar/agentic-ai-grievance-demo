@@ -696,7 +696,11 @@
       <div id="drScroll" class="flex-1 min-h-0 overflow-y-auto px-5 sm:px-7 py-6">
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div id="drBody" class="lg:col-span-7 bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 space-y-5 text-[13px]"></div>
-          <div id="ext-officer-ticket-slot" data-ext-slot="officer-ticket" class="hidden lg:col-span-5 space-y-4"></div>
+          <div class="lg:col-span-5 space-y-4">
+            <!-- Kept outside the extension slot: the extension loader clears and hides that slot on every render. -->
+            <div id="drCitizenMedia"></div>
+            <div id="ext-officer-ticket-slot" data-ext-slot="officer-ticket" class="hidden space-y-4"></div>
+          </div>
         </div>
       </div>
       <div id="drActions" class="grievance-chrome sticky bottom-0 z-10 px-5 sm:px-7 py-3.5 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-3"></div>
