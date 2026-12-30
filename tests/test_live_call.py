@@ -72,6 +72,7 @@ def test_create_live_duplex_session_uses_v1beta_store_false_and_ephemeral_token(
     assert calls[0][1]["store"] is False
     tools = calls[0][1].get("tools") or []
     assert any(t.get("type") == "function" and t.get("name") == "file_grievance" for t in tools)
+    assert any(t.get("type") == "function" and t.get("name") == "check_ticket_status" for t in tools)
     assert calls[1][0] == f"{GEMINI_LIVE_BASE_URL}/interactions/int_abc123/auth_tokens"
 
 
@@ -125,3 +126,17 @@ def test_call_session_endpoint_never_leaks_api_key(
     assert secret_key not in raw
     assert r.get_json()["authToken"] == "auth_tokens/short_lived_tok"
     assert r.get_json()["model"] == "gemini-live-1"
+
+
+def test_call_ringtone_endpoint_and_vaani_prompt(tmp_path: Path) -> None:
+    from demo_zero.live_call import CIVIC_CALL_SYSTEM_INSTRUCTION
+
+    assert "Vaani" in CIVIC_CALL_SYSTEM_INSTRUCTION
+    assert "112" in CIVIC_CALL_SYSTEM_INSTRUCTION
+    assert "14416" in CIVIC_CALL_SYSTEM_INSTRUCTION
+
+    client = _make_client(tmp_path)
+    rt = client.get("/api/call/ringtone")
+    assert rt.status_code == 200
+    assert rt.mimetype == "audio/mpeg"
+    assert len(rt.data) > 100_000
