@@ -242,8 +242,14 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                     return officer_id
             return None
         sess_officer = str(session.get("officer_id") or "").strip()
-        if sess_officer and sess_officer in officer_tokens:
-            return sess_officer
+        if sess_officer:
+            if sess_officer in officer_tokens:
+                return sess_officer
+            store = app.extensions.get("axiom_account_store")
+            if store is not None and session.get("officer_role"):
+                acct = store.get_public(sess_officer)
+                if acct is not None and acct.get("active"):
+                    return sess_officer
         return None
 
     def _is_officer() -> bool:
@@ -976,12 +982,23 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         authenticated_officer=_authenticated_officer,
         require_ticket_or_officer=_require_ticket_or_officer,
     )
-    from .auth import create_auth_blueprint
+    from .accounts import AccountStore
+    from .auth import create_admin_officers_blueprint, create_auth_blueprint
 
+    account_store = AccountStore(db)
+    account_store.bootstrap_admin_from_env()
+    app.extensions["axiom_account_store"] = account_store
     app.register_blueprint(
         create_auth_blueprint(
             officer_tokens=officer_tokens,
             senior_officers=settings.senior_officers,
+            authenticated_officer=_authenticated_officer,
+            account_store=account_store,
+        )
+    )
+    app.register_blueprint(
+        create_admin_officers_blueprint(
+            account_store=account_store,
             authenticated_officer=_authenticated_officer,
         )
     )
