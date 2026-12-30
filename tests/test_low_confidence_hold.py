@@ -94,7 +94,9 @@ def test_default_thresholds_keep_080_and_add_050_protective_floor(monkeypatch) -
     assert s.protected_triage_conf_floor == 0.50
 
 
-def test_below_50_percent_confidence_enters_protected_manual_triage_without_dispatch(tmp_path: Path) -> None:
+def test_below_50_percent_ordinary_complaint_held_without_sensitive_flag(tmp_path: Path) -> None:
+    """Leftover fix 1: an ordinary low-confidence (<50%) complaint stays held without
+    departmental dispatch, but is NOT falsely marked sensitive=1 when no safety signal fired."""
     settings = _isolated_settings(tmp_path)
     seed_db = GrievanceDB(settings.db_path, embedder=EmbeddingProvider(model="local"))
     seed_db.seed_from_csvs(settings.csv_dir)
@@ -103,7 +105,7 @@ def test_below_50_percent_confidence_enters_protected_manual_triage_without_disp
 
     app = create_app(settings=settings, decision_engine_override=_StubEngine(routine["category_id"], 0.49))
     client = app.test_client()
-    r = _submit(client, "A man is touching girls inappropriately on the bus.")
+    r = _submit(client, "Water supply timing issue near market lane.")
     assert r.status_code == 201
     cit = r.get_json()
     gid = cit["grievance_id"]
@@ -116,10 +118,36 @@ def test_below_50_percent_confidence_enters_protected_manual_triage_without_disp
     off = client.get(f"/api/grievances/{gid}", headers=OFFICER_HEADER).get_json()
     assert off["category_id"] is None
     assert off["department_id"] is None
-    assert off["sensitive"] == 1
-    assert off["identity_hiding"] == 1
+    assert off["sensitive"] == 0
+    assert off["identity_hiding"] == 0
     assert "LOW_CONFIDENCE_PROTECTED_HOLD" in off["policy_rule_applied"]
     assert any(a["action"] == "ROUTE_PROTECTED_TRIAGE" and routine["category_id"] in a["reasoning"] for a in off["audit_logs"])
+    wos = [w for w in client.get("/api/console/work-orders", headers=OFFICER_HEADER).get_json()["items"] if w["grievance_id"] == gid]
+    assert wos == []
+
+
+def test_below_50_percent_real_safety_phrase_held_and_marked_sensitive(tmp_path: Path) -> None:
+    """Leftover fix 2: 'touching girls inappropriately' now fires the safety screen
+    and MUST stay held with sensitive=1 and identity_hiding=1."""
+    settings = _isolated_settings(tmp_path)
+    seed_db = GrievanceDB(settings.db_path, embedder=EmbeddingProvider(model="local"))
+    seed_db.seed_from_csvs(settings.csv_dir)
+    routine = _pick_routine_cat(seed_db.get_categories())
+    seed_db.close()
+
+    app = create_app(settings=settings, decision_engine_override=_StubEngine(routine["category_id"], 0.49))
+    client = app.test_client()
+    r = _submit(client, "A man is touching girls inappropriately on the bus.")
+    assert r.status_code == 201
+    gid = r.get_json()["grievance_id"]
+
+    off = client.get(f"/api/grievances/{gid}", headers=OFFICER_HEADER).get_json()
+    assert off["category_id"] is None
+    assert off["department_id"] is None
+    assert off["sensitive"] == 1
+    assert off["identity_hiding"] == 1
+    assert "PROTECTED_TRIAGE_HOLD" in off["policy_rule_applied"]
+    assert "LOW_CONFIDENCE_PROTECTED_HOLD" in off["policy_rule_applied"]
     wos = [w for w in client.get("/api/console/work-orders", headers=OFFICER_HEADER).get_json()["items"] if w["grievance_id"] == gid]
     assert wos == []
 

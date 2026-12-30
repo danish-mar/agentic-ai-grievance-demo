@@ -9,6 +9,7 @@ from typing import Any
 from openai import OpenAI
 
 from .config import Settings
+from .extensions.contracts import CheckTextHook, noop_check_text
 from .policy import scrub_pii
 
 PLACEHOLDER_TRANSLATIONS = {"english", "mr", "hi", "en", "mixed", "<translated english complaint>"}
@@ -152,10 +153,20 @@ class XKiroIntake:
         except Exception:
             pass
 
-    def parse(self, raw_text: str, known_localities: list[str] | None = None) -> IntakeResult:
+    def parse(
+        self,
+        raw_text: str,
+        known_localities: list[str] | None = None,
+        *,
+        check_text: CheckTextHook | None = None,
+    ) -> IntakeResult:
+        # Screen untrusted text via extension hook before sending to hosted LLMs, keeping blocked instructions out.
+        checker = check_text or noop_check_text
+        check_res = checker(raw_text, source="CITIZEN_INPUT")
+        screened_text = check_res.sanitized_text if check_res.sanitized_text is not None else raw_text
         # Scrub PII locally before any hosted LLM call.
-        upstream_text = scrub_pii(raw_text)
-        pii_scrubbed_upstream = upstream_text != raw_text
+        upstream_text = scrub_pii(screened_text)
+        pii_scrubbed_upstream = upstream_text != screened_text
         use_native = (
             self._use_native_gemini
             and self._gemini_client is not None
@@ -313,6 +324,7 @@ class XKiroIntake:
         stt_model: str = "gemini-3.1-flash-lite",
         sarvam_api_key: str = "",
         sarvam_stt_model: str = "saaras:v4",
+        check_text: CheckTextHook | None = None,
     ) -> IntakeResult:
         """Transcribe and normalize a voice note via Gemini STT with optional Sarvam Indic ASR fallback."""
         if not gemini_api_key and not sarvam_api_key:
@@ -365,8 +377,14 @@ class XKiroIntake:
             raise
         latency_ms = (time.perf_counter() - t0) * 1000.0
         raw_transcript = str(parsed.get("x") or parsed.get("transcript") or parsed.get("n") or parsed.get("normalized_english") or "").strip()
-        safe_transcript = scrub_pii(raw_transcript)
-        norm = scrub_pii(str(parsed.get("n") or parsed.get("normalized_english") or safe_transcript).strip())
+        checker = check_text or noop_check_text
+        check_res = checker(raw_transcript, source="VOICE_TRANSCRIPT")
+        screened_transcript = check_res.sanitized_text if check_res.sanitized_text is not None else raw_transcript
+        safe_transcript = scrub_pii(screened_transcript)
+        norm_raw = str(parsed.get("n") or parsed.get("normalized_english") or screened_transcript).strip()
+        norm_check = checker(norm_raw, source="VOICE_TRANSCRIPT")
+        norm_screened = norm_check.sanitized_text if norm_check.sanitized_text is not None else norm_raw
+        norm = scrub_pii(norm_screened)
         if norm.lower() in PLACEHOLDER_TRANSLATIONS:
             norm = safe_transcript
         lang = str(parsed.get("l") or parsed.get("language") or "unknown").strip()

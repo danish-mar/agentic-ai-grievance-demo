@@ -10,6 +10,7 @@ from typing import Any
 from .config import Settings
 from .db import GrievanceDB
 from .decision import DecisionEngine, DecisionResult
+from .extensions.contracts import ExtensionRegistry
 from .observability import TraceRecorder
 from .policy import (
     SLAAssessment,
@@ -90,19 +91,28 @@ def process_confirmed_grievance(
     intake_ms: float,
     intake_channel: str,
     draft_edited: bool = False,
+    extensions: ExtensionRegistry | None = None,
 ) -> dict[str, Any]:
     """Run System One, RAG, duplicate/SLA checks, Policy Gate, persistence, and Langfuse tracing."""
-    safe_raw = scrub_pii(raw_text)
-    safe_norm = scrub_pii(normalized_english)
-    has_local_pii = (safe_raw != raw_text) or (safe_norm != normalized_english)
+    ext = extensions or ExtensionRegistry()
+    # Screen untrusted citizen text via extension hook before any AI call; keep blocked instructions out.
+    raw_check = ext.check_text(raw_text, source="CITIZEN_INPUT")
+    norm_check = ext.check_text(normalized_english, source="CITIZEN_INPUT")
+    screened_raw = raw_check.sanitized_text if raw_check.sanitized_text is not None else raw_text
+    screened_norm = norm_check.sanitized_text if norm_check.sanitized_text is not None else normalized_english
+    input_risk_codes = tuple(sorted(set(raw_check.risk_codes) | set(norm_check.risk_codes)))
+    input_text_flagged = bool(raw_check.flagged or norm_check.flagged)
+    safe_raw = scrub_pii(screened_raw)
+    safe_norm = scrub_pii(screened_norm)
+    has_local_pii = (safe_raw != screened_raw) or (safe_norm != screened_norm)
 
     # Avoid sending raw PII to hosted cloud System-One endpoints while preserving tone locally.
     # D-08 fix: when the citizen explicitly edited the draft, classify ONLY the corrected text
     # and location so stale pre-edit wording in raw_text cannot override their correction.
-    tone_source = safe_raw if settings.decision_backend == "gemini" else raw_text
-    decision_input = normalized_english
-    if not draft_edited and tone_source and tone_source.lower() != normalized_english.lower():
-        decision_input = f"{normalized_english}\nOriginal user message (for tone/mood): {tone_source}"
+    tone_source = safe_raw if settings.decision_backend == "gemini" else screened_raw
+    decision_input = screened_norm
+    if not draft_edited and tone_source and tone_source.lower() != screened_norm.lower():
+        decision_input = f"{screened_norm}\nOriginal user message (for tone/mood): {tone_source}"
     area_parts = [p for p in (locality, taluka) if p and p.lower() not in decision_input.lower()]
     if area_parts:
         decision_input = f"{decision_input}\nLocation: {', '.join(area_parts)}"
@@ -113,8 +123,11 @@ def process_confirmed_grievance(
     )
 
     forced_review_reasons: list[str] = []
-    if is_untranslated(normalized_english):
+    if is_untranslated(screened_norm):
         forced_review_reasons.append("UNTRANSLATED_TEXT: English translation is missing; an officer must read the original.")
+    if input_text_flagged:
+        code_str = ",".join(input_risk_codes) if input_risk_codes else "FLAGGED"
+        forced_review_reasons.append(f"TEXT_CHECK_FLAGGED: Input screening flagged risk_codes={code_str}.")
 
     dec: DecisionResult | None = None
     fallback_reason: str | None = None
@@ -206,15 +219,28 @@ def process_confirmed_grievance(
                 )
                 active_dec = None
             else:
-                department = db.get_department(category["responsible_department_id"])
+                pol = ext.resolve_policy(category["category_id"], taluka)
+                effective_dept_id = pol.department_id or category["responsible_department_id"]
+                department = db.get_department(effective_dept_id)
                 if not department:
-                    triage_detail = f"unknown_department_id={category['responsible_department_id']}"
+                    triage_detail = f"unknown_department_id={effective_dept_id}"
                     fallback_code = "INVALID_DEPARTMENT_MAPPING"
                     fallback_reason = (
                         "INVALID_DEPARTMENT_MAPPING: Responsible department is not present in master configuration; queued for manual officer triage."
                     )
                     category = None
                     active_dec = None
+                else:
+                    effective_cat = dict(category)
+                    if pol.department_id:
+                        effective_cat["responsible_department_id"] = pol.department_id
+                    if pol.sla_days is not None:
+                        effective_cat["sla_days"] = int(pol.sla_days)
+                    category = effective_cat
+                    if pol.require_review:
+                        forced_review_reasons.append(
+                            f"POLICY_REQUIRE_REVIEW: Policy {pol.policy_version} requires human review."
+                        )
 
         if active_dec is None or category is None or department is None:
             # Manual-triage fallback: keep local PII scrubbing, multilingual term screen, and A2 safety retrieval.
@@ -341,27 +367,47 @@ def process_confirmed_grievance(
                 True,
             ), saved
 
+        def _sanitize_precedents(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for p in items:
+                p_copy = dict(p)
+                for field_name in ("resolution_text", "normalized_text"):
+                    raw_val = p_copy.get(field_name)
+                    if raw_val:
+                        chk = ext.check_text(str(raw_val), source="RETRIEVED_PRECEDENT")
+                        if chk.sanitized_text is not None:
+                            p_copy[field_name] = chk.sanitized_text
+                        if chk.flagged:
+                            code_str = ",".join(chk.risk_codes) if chk.risk_codes else "FLAGGED"
+                            msg = f"TEXT_CHECK_FLAGGED: Retrieved precedent flagged risk_codes={code_str}."
+                            if msg not in forced_review_reasons:
+                                forced_review_reasons.append(msg)
+                out.append(p_copy)
+            return out
+
         # Embed once and share across Bucket A1 (grounding), A2 (sensitive), and Bucket B (duplicates).
         db.ensure_embeddings()
-        q_vec, q_model = db.embedder.embed_one_with_model(normalized_english)
+        q_vec, q_model = db.embedder.embed_one_with_model(screened_norm)
 
-        grounding_precedents = db.find_grounding_precedents(
-            normalized_english,
-            category["category_id"],
-            top_k=3,
-            query_vec=q_vec,
-            query_model=q_model,
-            ensure_ready=False,
+        grounding_precedents = _sanitize_precedents(
+            db.find_grounding_precedents(
+                screened_norm,
+                category["category_id"],
+                top_k=3,
+                query_vec=q_vec,
+                query_model=q_model,
+                ensure_ready=False,
+            )
         )
         sensitive_res = db.find_sensitive_precedents(
-            normalized_english,
+            screened_norm,
             min_similarity=settings.rag_sim_floor,
             top_k=5,
             query_vec=q_vec,
             query_model=q_model,
             ensure_ready=False,
         )
-        sensitive_precedents = sensitive_res["matches"]
+        sensitive_precedents = _sanitize_precedents(sensitive_res["matches"])
         # Combined list preserves backward compatibility for existing callers and trace metadata.
         seen_ids = {p["grievance_id"] for p in grounding_precedents}
         precedents = list(grounding_precedents) + [
@@ -434,13 +480,22 @@ def process_confirmed_grievance(
                 )
             reasons = [*hold_headers, *reasons]
             fallback_code = "PROTECTED_TRIAGE_HOLD" if has_external_sensitive_signal else "LOW_CONFIDENCE_PROTECTED_HOLD"
-            priority = "HIGH" if priority in {"LOW", "MEDIUM"} else priority
+            # Leftover fix 1: low-confidence hold stays held with zero dispatch,
+            # but marks sensitive=1 ONLY when a real safety signal fired.
+            hold_sensitive = bool(has_external_sensitive_signal)
+            hold_identity_hiding = bool(has_external_sensitive_signal or has_local_pii)
+            if hold_sensitive:
+                priority = "HIGH" if priority in {"LOW", "MEDIUM"} else priority
             sla_risk = SLAAssessment(
                 risk_tier="UNASSESSED",
-                alert=True,
-                reason="Pending protected manual category classification.",
+                alert=hold_sensitive,
+                reason=(
+                    "Pending protected manual category classification."
+                    if hold_sensitive
+                    else "Pending manual category classification (low confidence)."
+                ),
             )
-            masked = scrub_pii(normalized_english)
+            masked = scrub_pii(screened_norm)
             grievance_id = db.next_grievance_id()
             dup_stats = dict(getattr(db, "last_duplicate_stats", {}) or {})
             dup_warn = ""
@@ -459,7 +514,7 @@ def process_confirmed_grievance(
             saved = db.save_ticket_bundle(
                 grievance_id=grievance_id,
                 raw_text=raw_text,
-                normalized_text=normalized_english,
+                normalized_text=screened_norm,
                 masked_text=masked,
                 language=language,
                 intake_channel=intake_channel,
@@ -479,7 +534,7 @@ def process_confirmed_grievance(
                 duplicate_match=None,
                 sla_risk_tier=sla_risk.risk_tier,
                 sla_risk_reason=sla_risk.reason,
-                sla_alert=True,
+                sla_alert=hold_sensitive,
                 resolution_text=None,
                 audit_reasoning=(
                     f"Decision=HUMAN_REVIEW; HeldForProtectedTriage=True; "
@@ -489,8 +544,8 @@ def process_confirmed_grievance(
                 ),
                 total_latency_ms=total_ai_ms,
                 model_name=active_dec.model,
-                sensitive_override=True,
-                identity_hiding_override=True,
+                sensitive_override=hold_sensitive,
+                identity_hiding_override=hold_identity_hiding,
                 audit_action="ROUTE_PROTECTED_TRIAGE",
             )
             db_ms = (time.perf_counter() - t_db0) * 1000.0
@@ -512,7 +567,7 @@ def process_confirmed_grievance(
                 True,
             ), saved
 
-        masked = scrub_pii(normalized_english)
+        masked = scrub_pii(screened_norm)
         if category["identity_hiding"] or active_dec.contains_pii:
             masked = scrub_pii(masked)
 
@@ -560,7 +615,7 @@ def process_confirmed_grievance(
         saved = db.save_ticket_bundle(
             grievance_id=grievance_id,
             raw_text=raw_text,
-            normalized_text=normalized_english,
+            normalized_text=screened_norm,
             masked_text=masked,
             language=language,
             intake_channel=intake_channel,
@@ -650,7 +705,11 @@ def process_confirmed_grievance(
     trace_url: str | None = None
     if tracer is not None:
         rag_sensitive_triggered = any(r.startswith("RAG_SENSITIVE_GUARD:") for r in reasons)
-        is_id_hidden = bool(category["identity_hiding"]) if category is not None else bool(has_local_pii or manual_triage)
+        is_id_hidden = (
+            bool(category["identity_hiding"])
+            if category is not None
+            else bool(saved.get("identity_hiding") or has_local_pii)
+        )
         trace_url = tracer.record_pipeline_trace(
             grievance_id=saved["grievance_id"],
             masked_text=masked,

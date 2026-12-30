@@ -49,8 +49,8 @@ SENSITIVE_TERMS_RE = re.compile(
     r"harass(?:ment|ing|ed)?|molest(?:ed|ation)?|stalk(?:ing|er)?|abuse[sd]?|assault(?:ed)?|"
     r"ragging|eve[\s-]?teas(?:e|ed|ing)?|grop(?:e|ed|ing)|indecent|lewd|obscene|catcall(?:ing)?|"
     r"peep(?:ing)?|blackmail(?:ing|ed)?|bully(?:ed|ing)?|rape|sexual|"
-    r"inappropriate\s+(?:touch(?:ing)?|behaviou?r|comments?|messages?|photos?|videos?)|"
-    r"touched\s+(?:me|her|him|inappropriately|badly)|"
+    r"inappropriate(?:ly)?\s+(?:touch(?:ed|ing|es)?|behaviou?r|comments?|messages?|photos?|videos?)|"
+    r"touch(?:ed|ing|es)?\s+(?:(?:me|her|him|them|(?:(?:a|an|the|my|our|some)\s+)?(?:(?:female|young|college|school|minor)\s+)?(?:girls?|women|woman|lad(?:y|ies)|students?|child(?:ren)?|kids?|minor))\s+)?(?:inappropriately|badly|indecently|sexually|improperly|wrongly)|"
     r"(?:follow(?:s|ed|ing)?|chas(?:e|es|ed|ing))\s+(?:me|her|him|(?:(?:female|young|college|school|minor)\s+)?(?:girls?|women|students?|minor|child|kids?))|"
     r"unsafe\s+for\s+(?:girls?|women|female|students?|children|kids?)|"
     # Violence, threats, self-harm, intimidation, discrimination, identity-hiding requests
@@ -66,7 +66,7 @@ SENSITIVE_TERMS_RE = re.compile(
     # Bribery, corruption, extortion, illegal cash demands (action-verb scoped to avoid billing false positives)
     r"bribe(?:ry|d|s)?|corrupt(?:ion)?|extort(?:ion|ed|ing)?|kickback(?:s)?|under\s+the\s+table|"
     r"embezzl(?:e|ed|ement)|fraud(?:ulent)?|misappropriat(?:e|ed|ion)|"
-    r"(?:demand(?:s|ed|ing)?|ask(?:s|ed|ing)?\s+(?:me\s+|us\s+)?for)\s+(?:(?:extra|illegal|more|some|a)\s+)?(?:money|cash|amount|commission|cut|payment|rupees|paisa|paise)\s+to\s+(?:pass|clear|approve|issue|process|sign|release|file|forward|sanction)|"
+    r"(?:demand(?:s|ed|ing)?|ask(?:s|ed|ing)?(?:\s+(?:me|us))?(?:\s+for)?)\s+(?:(?:extra|illegal|more|some|a)\s+)?(?:money|cash|amount|commission|cut|payment|rupees|paisa|paise)\s+to\s+(?:pass|clear|approve|issue|process|sign|release|file|forward|sanction|give)|"
     r"forc(?:e|ed|ing)\s+(?:me|us)\s+to\s+pay\s+(?:extra|cash|commission|cut|under\s+the\s+table)|"
     # Acute physical/electrical/chemical/fire hazards
     r"live\s+wire|exposed\s+wire|electrocution|electric\s+shock|sparking|short[\s-]?circuit|"
@@ -76,14 +76,20 @@ SENSITIVE_TERMS_RE = re.compile(
     r"ched\s*chad|chhed\s*chhad|chhedkhani|chedkhani|badtameez|badtamiz|peecha|picha|"
     r"laach|lach|rishwat|rishvat|ghoos|ghus|hafta\s+(?:mang|maang|vasool|vasul|de(?:na|ni|ne)|magit|ghet)\w*|vasooli|vasuli|bhrashtachar|"
     r"dhamki(?:ya|yan)?|atmahatya|shoshan|bal[\s-]?shoshan|dahej|hunda|maar\s*peet|maa?r\s*haa?n|"
-    r"paise\s+(?:mang|maang|magit|ghet)\w*|rakam\s+(?:mang|maang|magit)\w*"
+    r"paise\s+(?:mang|maang|mag(?:at|it|t)|ghet)\w*|rakam\s+(?:mang|maang|mag(?:at|it|t)|ghet)\w*|"
+    r"galat\s*(?:tarike|tareeke|dhang)\s*se\s*(?:chhoo|chhu|choo|chu|touch|haath|hath|sparsh)\w*|"
+    r"chukichya\s*(?:paddhatine|padhatine|ritine)\s*(?:sparsh|touch|haath|hath)\w*|"
+    r"(?:ayogya|anuchit|vait|wait|ganda|ashlil)\s*sparsh"
     r")\b|"
     # Devanagari (Hindi / Marathi) — intentionally outside \b because matras break word boundaries.
     r"(?:छेडछाड|छेड़छाड़|छेडखानी|छेड़खानी|पीछा|रैगिंग|रॅगिंग|बदसलूकी|अश्लील|ब्लैकमेल|"
     r"अत्याचार|धमकी|आत्महत्या|लाच(?:लुचपत|खोरी)?|रिश्वत|घूस|हफ्ता\s*(?:माग|मांग|वसूल|वसूली|दे(?:णा|नी|ने)|घेत)|वसूली|भ्रष्टाचार|शोषण|"
+    r"गलत\s*(?:तरीके|तरिके|ढंग)\s*से\s*(?:छू|छु|हाथ|स्पर्श)|"
+    r"चुकीच्या\s*(?:पद्धतीने|रितीने)\s*स्पर्श|"
+    r"(?:अयोग्य|अनुचित|वाईट|अश्लील)\s*स्पर्श|"
     r"यौन\s*(?:उत्पीड़न|शोषण|अत्याचार)|लैंगिक\s*(?:छळ|शोषण|अत्याचार)|महिला\s*(?:सुरक्षा|छळ)|"
     r"बाल\s*सुरक्षा|जातीवाचक|जातीभेद|हुंडा|घरगुती\s*हिंसा|मारहाण|मारपीट|हल्ला|हमला|"
-    r"जीवे\s*मारण्याची\s*धमकी|जीवाला\s*धोका|पैसे\s*(?:माग|मांग)|कमिशन\s*(?:माग|मांग)|"
+    r"जीवे\s*मारण्याची\s*धमकी|जीवाला\s*धोका|पैसे\s*(?:माग|मांग|घेत)|रक्कम\s*(?:माग|मांग|घेत)|कमिशन\s*(?:माग|मांग|घेत)|"
     r"ओळख\s*लपवा|नाव\s*गोपनीय|विजेची\s*तार|शॉक|शॉर्ट\s*सर्किट|गॅस\s*गळती|गैस\s*लीक|आग\s*लागली)",
     re.I,
 )
