@@ -129,20 +129,25 @@
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      const sdpRes = await fetch(sess.webrtcUrl, {
+      const sep = sess.webrtcUrl.includes("?") ? "&" : "?";
+      const sdpUrl = `${sess.webrtcUrl}${sep}auth_token=${encodeURIComponent(sess.authToken)}`;
+      const sdpRes = await fetch(sdpUrl, {
         method: "POST",
         headers: {
-          "Content-Type": "application/sdp",
-          Authorization: `Bearer ${sess.authToken}`,
-          "x-goog-api-key": sess.authToken,
+          "Content-Type": "application/json",
+          Accept: "application/json",
         },
-        body: offer.sdp,
+        body: JSON.stringify({ offer_sdp: offer.sdp }),
       });
       if (!sdpRes.ok) {
         const errText = await sdpRes.text().catch(() => "");
-        throw new Error(`WebRTC negotiation failed (HTTP ${sdpRes.status}): ${errText.slice(0, 180)}`);
+        throw new Error(`WebRTC negotiation failed (HTTP ${sdpRes.status}): ${errText.slice(0, 220)}`);
       }
-      const answerSdp = await sdpRes.text();
+      const sdpJson = await sdpRes.json();
+      const answerSdp = sdpJson && sdpJson.answer_sdp;
+      if (!answerSdp) {
+        throw new Error("WebRTC negotiation response did not include answer_sdp.");
+      }
       await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
 
       isLive = true;
