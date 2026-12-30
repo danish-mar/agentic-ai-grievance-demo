@@ -14,6 +14,7 @@ from ..contracts import (
     CheckTextHook,
     Clock,
     ExtensionRegistry,
+    HookResult,
     SystemClock,
     TextCheckResult,
     noop_check_text,
@@ -353,10 +354,33 @@ def register_e02(
     conn: Any = None,
     clock: Clock | None = None,
 ) -> None:
-    """Register E02 prompt-injection defense into an ExtensionRegistry when enabled."""
+    """Register E02 prompt-injection defense into an ExtensionRegistry when enabled.
+
+    ``check_text`` NEVER writes to the database directly. Flagged results are
+    persisted atomically inside the caller's ticket transaction via ``on_ticket_save``
+    so rolled-back ticket saves leave zero orphan ``security_events`` rows.
+    """
     if not enabled:
         return
     if conn is not None:
         register_e02_migrations()
-    registry.check_text = build_e02_text_checker(conn=conn, clock=clock or registry.clock, enabled=True)
-    registry.mark_registered("E02")
+    active_clock = clock or registry.clock
+    default_conn = conn
+    # Screen purely in memory; DB writes happen strictly inside on_ticket_save.
+    registry.check_text = build_e02_text_checker(conn=None, clock=active_clock, enabled=True)
+
+    def _on_save(grievance_id: str, ticket: dict[str, Any], conn: Any = None) -> HookResult:
+        results = ticket.get("security_results") or []
+        if not results:
+            return HookResult(ok=True, handled=False)
+        target_conn = conn if conn is not None else default_conn
+        if target_conn is None:
+            return HookResult(ok=True, handled=False)
+        actions: list[str] = []
+        for res in results:
+            if getattr(res, "flagged", False):
+                log_security_event(target_conn, res, grievance_id=grievance_id, clock=active_clock)
+                actions.append("SECURITY_EVENT_RECORDED")
+        return HookResult(ok=True, handled=bool(actions), actions=tuple(actions))
+
+    registry.register_on_ticket_save(_on_save, ext_code="E02")

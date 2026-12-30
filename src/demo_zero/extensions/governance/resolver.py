@@ -86,7 +86,8 @@ def resolve_policy_from_snapshot(
         # Local False NEVER removes master protections.
         require_review = master_review or local_review
 
-    ev_mode = (cat.get("evidence_mode", "") or "officer_note").strip().lower()
+    raw_ev_mode = (cat.get("evidence_mode", "") or "").strip().lower()
+    ev_mode = raw_ev_mode or "officer_note"
     esc_hours = parse_escalation_hours(cat.get("escalation_hours", "")) or (24, 12)
     req_fields = _split_required_fields(cat.get("required_fields", ""))
 
@@ -100,6 +101,7 @@ def resolve_policy_from_snapshot(
         require_review=require_review,
         required_fields=req_fields,
         evidence_mode=ev_mode,
+        evidence_required=bool(raw_ev_mode),
         escalation_hours=esc_hours,
         matched_local_rule=matched,
     )

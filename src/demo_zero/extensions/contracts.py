@@ -35,6 +35,7 @@ class PolicyResolution:
     require_review: bool = False
     required_fields: tuple[str, ...] = ()
     evidence_mode: str = "officer_note"
+    evidence_required: bool = False
     escalation_hours: tuple[int, int] = (24, 12)
     matched_local_rule: bool = False
 
