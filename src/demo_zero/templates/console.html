@@ -693,7 +693,7 @@
         </div>
         <button onclick="closeDrawer()" aria-label="Close" class="h-8 w-8 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 text-xl leading-none shrink-0">×</button>
       </div>
-      <div class="flex-1 overflow-y-auto px-5 sm:px-7 py-6">
+      <div id="drScroll" class="flex-1 min-h-0 overflow-y-auto px-5 sm:px-7 py-6">
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div id="drBody" class="lg:col-span-7 bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 space-y-5 text-[13px]"></div>
           <div id="ext-officer-ticket-slot" data-ext-slot="officer-ticket" class="hidden lg:col-span-5 space-y-4"></div>
@@ -1276,6 +1276,7 @@
       if (!res.ok) { alert('Unable to load ticket details.'); return; }
       const t = await res.json();
       const isUnclassified = !t.category_id || !t.department_id;
+      if (document.getElementById('drId').textContent !== t.grievance_id) document.getElementById('drScroll').scrollTop = 0;
       document.getElementById('drId').textContent = t.grievance_id;
       document.getElementById('drSub').textContent = isUnclassified
         ? 'Pending manual classification → Unassigned'

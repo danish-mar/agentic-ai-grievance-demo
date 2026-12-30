@@ -36,12 +36,13 @@
       }
     } else {
       const txt = await res.text();
-      data = txt ? { message: txt } : null;
+      // Never show a server error page to people; the plain message below is used instead.
+      data = txt && res.ok ? { message: txt } : null;
     }
     if (!res.ok) {
       const msg =
         (data && (data.error || data.message)) ||
-        "Request failed (HTTP " + res.status + ")";
+        "Something went wrong (HTTP " + res.status + "). Please try again.";
       const err = new Error(msg);
       err.status = res.status;
       err.data = data;

@@ -16,11 +16,26 @@
     OFFICER_NOTE_PROVIDED: "Officer work note recorded.",
   };
 
+  const NEEDED_LABELS = {
+    none: "This ticket can be closed without evidence. You can still add some.",
+    officer_note: "To close this ticket you need: a work note.",
+    before_after: "To close this ticket you need: two photos (before and after), approved by another officer.",
+  };
+
+  const REVIEW_LABELS = {
+    PENDING_REVIEW: "waiting for review",
+    APPROVED: "approved",
+    REJECTED: "rejected",
+  };
+
   function humanReason(code) {
     const raw = String(code || "");
     if (REASON_LABELS[raw]) return REASON_LABELS[raw];
     if (raw.startsWith("REUSED_EXACT_PHOTO:")) {
       return "Exact photo copy reused from another ticket (" + raw.split(":").slice(1).join(" · ") + ").";
+    }
+    if (raw.startsWith("RESUBMITTED_AFTER_PHOTO:")) {
+      return "This after photo was already sent on this ticket and not accepted.";
     }
     if (raw.startsWith("SIMILAR_TO_OTHER_TICKET:")) {
       return "Visually similar photo found on another ticket (" + raw.split(":").slice(1).join(" · ") + ").";
@@ -163,8 +178,27 @@
                   "</div>"
                 : "";
 
+            const others = tasks.filter(function (o) { return o.task_id !== t.task_id; });
+            const waitsRow =
+              transferRow && others.length
+                ? '<details class="mt-1.5 text-[11px] text-slate-700" data-waits-for="' + esc(t.task_id) + '">' +
+                  '<summary class="cursor-pointer text-slate-600">Change what it waits for</summary>' +
+                  '<div class="mt-1 space-y-1">' +
+                  others
+                    .map(function (o) {
+                      return (
+                        '<label class="flex items-center gap-1.5"><input type="checkbox" value="' + esc(o.task_id) + '"' +
+                        (deps.indexOf(o.task_id) >= 0 ? " checked" : "") + "> " + esc(o.title) + "</label>"
+                      );
+                    })
+                    .join("") +
+                  '<button data-task-action="deps" data-task-id="' + esc(t.task_id) + '" ' +
+                  'class="px-2 py-0.5 rounded border border-slate-300 bg-white text-[11px] hover:bg-slate-50">Save</button>' +
+                  "</div></details>"
+                : "";
+
             return (
-              '<div class="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 space-y-1">' +
+              '<div class="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 space-y-1" data-task-card="' + esc(t.task_id) + '">' +
               '<div class="flex items-center justify-between gap-2">' +
               '<div class="font-medium text-[12px] text-slate-900">' + esc(t.title) +
               ' <span class="font-mono text-[10px] text-slate-500">(' + esc(t.department_id) + ")</span></div>" +
@@ -172,7 +206,7 @@
               esc(t.status) + "</span></div>" +
               waitingHtml + frozenHtml +
               (btns.length ? '<div class="flex flex-wrap gap-1.5 mt-1.5">' + btns.join("") + "</div>" : "") +
-              transferRow +
+              transferRow + waitsRow +
               "</div>"
             );
           })
@@ -216,6 +250,7 @@
       if (!errBox) return;
       errBox.textContent = String(msg || "Action failed.");
       errBox.classList.remove("hidden");
+      errBox.scrollIntoView({ block: "nearest" });
     }
 
     el.querySelectorAll("[data-task-action]").forEach(function (btn) {
@@ -247,6 +282,15 @@
               method: "PATCH",
               headers: Object.assign({ "Content-Type": "application/json" }, ctx.headers()),
               body: JSON.stringify({ status: "OPEN", unfreeze: true }),
+            });
+          } else if (action === "deps") {
+            const waits = Array.prototype.slice
+              .call(el.querySelectorAll('[data-waits-for="' + tid + '"] input:checked'))
+              .map(function (cb) { return cb.value; });
+            await api("/api/operations/tasks/" + encodeURIComponent(tid) + "/dependencies", {
+              method: "PUT",
+              headers: Object.assign({ "Content-Type": "application/json" }, ctx.headers()),
+              body: JSON.stringify({ depends_on: waits }),
             });
           } else if (action === "transfer") {
             const toDept = el.querySelector('[data-transfer-dept="' + tid + '"]').value;
@@ -292,6 +336,8 @@
     if (ctx.isStale && ctx.isStale()) return;
 
     const items = (payload && payload.items) || [];
+    const needed = (payload && payload.needed) || "none";
+    const viewer = String((payload && payload.viewer) || "").toLowerCase();
     const cardsHtml = items.length
       ? items
           .map(function (s) {
@@ -309,8 +355,15 @@
                   "</div>"
                 : '<div class="text-[11.5px] text-slate-700 bg-white rounded border border-slate-200 px-2 py-1.5 mt-1">' +
                   esc(s.work_note || "") + "</div>";
+            const pending = s.review_status === "PENDING_REVIEW" && !s.superseded_at;
+            const mine = viewer && String(s.submitted_by || "").toLowerCase() === viewer;
+            const supersededHtml = s.superseded_at
+              ? '<div class="text-[11px] text-amber-800">The citizen disputed this ticket after this was sent, so it no longer counts.</div>'
+              : "";
             const reviewBtns =
-              s.review_status === "PENDING_REVIEW"
+              pending && mine
+                ? '<div class="text-[11.5px] font-medium text-amber-800 mt-1">Another officer must review this.</div>'
+                : pending
                 ? '<div class="flex gap-1.5 mt-2">' +
                   '<button data-ev-review="APPROVED" data-ev-id="' + esc(s.submission_id) + '" ' +
                   'class="px-2.5 py-1 rounded bg-emerald-700 text-white text-[11px] font-medium hover:opacity-90">Approve</button>' +
@@ -323,29 +376,22 @@
               '<div class="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 space-y-1">' +
               '<div class="flex flex-wrap items-center justify-between gap-1.5">' +
               '<span class="font-mono text-[11px] font-semibold text-slate-800">' + esc(s.submission_id) +
-              " · " + esc(s.evidence_mode) + "</span>" +
+              " · " + (s.evidence_mode === "before_after" ? "photos" : "work note") + "</span>" +
               '<div class="flex items-center gap-1">' +
               '<span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ' + statusBadgeClass(s.assessment) + '">' +
               esc(s.assessment) + "</span>" +
               '<span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ' + statusBadgeClass(s.review_status) + '">' +
-              esc(s.review_status) + "</span></div></div>" +
+              esc(REVIEW_LABELS[s.review_status] || s.review_status) + "</span></div></div>" +
               '<div class="text-[10.5px] text-slate-500">Uploaded by: ' + esc(s.submitted_by || "—") +
               (s.reviewed_by ? " · Reviewed by: " + esc(s.reviewed_by) : "") + "</div>" +
-              photosHtml + reasonHtml + reviewBtns +
+              photosHtml + reasonHtml + supersededHtml + reviewBtns +
               "</div>"
             );
           })
           .join("")
       : '<div class="text-[12px] text-slate-500">No evidence uploaded yet.</div>';
 
-    el.innerHTML =
-      '<div class="space-y-2.5">' +
-      '<div class="flex items-center justify-between">' +
-      '<h4 class="text-[12px] font-semibold text-slate-800 uppercase tracking-wide">Field Evidence (E04)</h4>' +
-      '<span class="text-[11px] text-slate-500">' + items.length + " submission(s)</span></div>" +
-      '<div data-ev-error class="hidden rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11.5px] text-red-700"></div>' +
-      '<div class="space-y-2">' + cardsHtml + "</div>" +
-      '<div class="rounded-lg border border-dashed border-slate-300 bg-white p-2.5 space-y-2">' +
+    const photoForm =
       '<div class="text-[11px] font-semibold text-slate-700">Upload Before / After Photos</div>' +
       '<div class="grid grid-cols-2 gap-1.5 text-[11px]">' +
       '<label class="space-y-0.5"><span class="text-slate-600">Before</span>' +
@@ -353,18 +399,39 @@
       '<label class="space-y-0.5"><span class="text-slate-600">After</span>' +
       '<input data-ev-after type="file" accept="image/jpeg,image/png,image/webp" class="w-full text-[11px]"></label>' +
       "</div>" +
-      '<button data-ev-upload="photos" class="px-3 py-1 rounded bg-slate-900 text-white text-[11.5px] font-medium hover:opacity-90">Upload Photos</button>' +
-      '<div class="border-t border-slate-100 pt-2 space-y-1.5">' +
-      '<div class="text-[11px] font-semibold text-slate-700">Or Submit Work Note</div>' +
+      '<div class="text-[10.5px] text-slate-500">JPEG, PNG or WEBP, up to 5 MB each.</div>' +
+      '<button data-ev-upload="photos" class="px-3 py-1 rounded bg-slate-900 text-white text-[11.5px] font-medium hover:opacity-90">Upload Photos</button>';
+    const noteForm =
+      '<div class="text-[11px] font-semibold text-slate-700">Submit Work Note</div>' +
       '<input data-ev-note type="text" placeholder="Describe work completed..." class="w-full rounded border border-slate-300 px-2 py-1 text-[12px]">' +
-      '<button data-ev-upload="note" class="px-3 py-1 rounded border border-slate-300 bg-white text-[11.5px] font-medium hover:bg-slate-50">Submit Work Note</button>' +
-      "</div></div></div>";
+      '<button data-ev-upload="note" class="px-3 py-1 rounded border border-slate-300 bg-white text-[11.5px] font-medium hover:bg-slate-50">Submit Work Note</button>';
+    // The policy decides: show only the form that counts, or both when nothing is required.
+    const formsHtml =
+      needed === "before_after"
+        ? photoForm
+        : needed === "officer_note"
+        ? noteForm
+        : photoForm + '<div class="border-t border-slate-100 pt-2 space-y-1.5">' + noteForm + "</div>";
+
+    el.innerHTML =
+      '<div class="space-y-2.5">' +
+      '<div class="flex items-center justify-between">' +
+      '<h4 class="text-[12px] font-semibold text-slate-800 uppercase tracking-wide">Field Evidence (E04)</h4>' +
+      '<span class="text-[11px] text-slate-500">' + items.length + " submission(s)</span></div>" +
+      '<div data-ev-needed="' + esc(needed) + '" class="rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11.5px] text-sky-900">' +
+      esc(NEEDED_LABELS[needed] || NEEDED_LABELS.none) + "</div>" +
+      '<div data-ev-error class="hidden rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11.5px] text-red-700"></div>' +
+      '<div class="space-y-2">' + cardsHtml + "</div>" +
+      '<div class="rounded-lg border border-dashed border-slate-300 bg-white p-2.5 space-y-2">' +
+      formsHtml +
+      "</div></div>";
 
     const errBox = el.querySelector("[data-ev-error]");
     function showErr(msg) {
       if (!errBox) return;
       errBox.textContent = String(msg || "Action failed.");
       errBox.classList.remove("hidden");
+      errBox.scrollIntoView({ block: "nearest" });
     }
 
     // Load authenticated side-by-side images safely via object URLs.

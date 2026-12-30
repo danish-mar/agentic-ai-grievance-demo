@@ -10,7 +10,7 @@ from ..config import Settings
 from ..db import GrievanceDB
 from .contracts import ExtensionRegistry
 from .operations.e03 import TaskService, TaskValidationError
-from .operations.e04 import EvidenceService, EvidenceValidationError
+from .operations.e04 import MAX_EVIDENCE_REQUEST_BYTES, EvidenceService, EvidenceValidationError
 
 
 @dataclass
@@ -76,6 +76,14 @@ def _build_module_blueprint(module_name: str, flag_codes: tuple[str, ...]) -> Bl
     return bp
 
 
+def _yes_no(body: dict[str, Any], key: str, default: bool) -> bool:
+    """Read a JSON true/false. Text such as "false" would otherwise count as true."""
+    value = body.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be true or false.")
+    return value
+
+
 def _register_e03_routes(bp: Blueprint) -> None:
     def _service_or_503() -> tuple[TaskService | None, Any]:
         ctx = get_extension_context()
@@ -114,13 +122,17 @@ def _register_e03_routes(bp: Blueprint) -> None:
         body = request.get_json(silent=True) or {}
         officer_id = ctx.authenticated_officer() or "duty_officer"
         try:
+            required = _yes_no(body, "required", True)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        try:
             with ctx.lock:
                 task = svc.create_task(
                     grievance_id=grievance_id,
                     title=str(body.get("title") or ""),
                     department_id=str(body.get("department_id") or ""),
                     assignee=str(body.get("assignee") or ""),
-                    required=bool(body.get("required", True)),
+                    required=required,
                     depends_on=body.get("depends_on") if isinstance(body.get("depends_on"), list) else [],
                     notes=str(body.get("notes") or ""),
                     officer_id=officer_id,
@@ -142,13 +154,17 @@ def _register_e03_routes(bp: Blueprint) -> None:
         body = request.get_json(silent=True) or {}
         officer_id = ctx.authenticated_officer() or "duty_officer"
         try:
+            unfreeze = _yes_no(body, "unfreeze", False)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        try:
             with ctx.lock:
                 task = svc.update_task_status(
                     task_id,
                     str(body.get("status") or ""),
                     notes=str(body.get("notes") or ""),
                     officer_id=officer_id,
-                    unfreeze=bool(body.get("unfreeze", False)),
+                    unfreeze=unfreeze,
                     senior_officers=ctx.settings.senior_officers,
                 )
         except PermissionError as exc:
@@ -192,12 +208,16 @@ def _register_e03_routes(bp: Blueprint) -> None:
         body = request.get_json(silent=True) or {}
         officer_id = ctx.authenticated_officer() or "duty_officer"
         try:
+            progress_made = _yes_no(body, "progress_made", False)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        try:
             with ctx.lock:
                 out = svc.transfer_task(
                     task_id,
                     str(body.get("to_department_id") or ""),
                     to_assignee=str(body.get("to_assignee") or ""),
-                    progress_made=bool(body.get("progress_made", False)),
+                    progress_made=progress_made,
                     reason=str(body.get("reason") or ""),
                     officer_id=officer_id,
                 )
@@ -230,7 +250,15 @@ def _register_e04_routes(bp: Blueprint) -> None:
         assert svc is not None
         with ctx.lock:
             items = svc.list_submissions(grievance_id)
-        return jsonify({"grievance_id": grievance_id, "items": items})
+            needed = svc.needed_evidence(grievance_id)
+        return jsonify(
+            {
+                "grievance_id": grievance_id,
+                "items": items,
+                "needed": needed,
+                "viewer": ctx.authenticated_officer(),
+            }
+        )
 
     @bp.post("/grievances/<grievance_id>/evidence")
     def submit_grievance_evidence(grievance_id: str):
@@ -243,6 +271,7 @@ def _register_e04_routes(bp: Blueprint) -> None:
             return err
         assert svc is not None
         officer_id = ctx.authenticated_officer() or "duty_officer"
+        request.max_content_length = MAX_EVIDENCE_REQUEST_BYTES
         if request.content_type and "multipart/form-data" in request.content_type:
             mode = (request.form.get("evidence_mode") or "").strip() or None
             work_note = request.form.get("work_note") or ""

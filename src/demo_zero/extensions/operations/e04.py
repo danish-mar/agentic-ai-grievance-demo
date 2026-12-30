@@ -12,10 +12,14 @@ from typing import Any
 import imagehash
 from PIL import Image, UnidentifiedImageError
 
-from ..contracts import ClosureGateResult, ExtensionRegistry
+from ..contracts import ClosureGateResult, ExtensionRegistry, HookResult
 from ..migrations import ExtensionMigration, register_migration, run_extension_migrations
 
 MAX_PHOTO_BYTES = 5 * 1024 * 1024  # 5 MB
+# Two full-size photos plus the form around them.
+MAX_EVIDENCE_REQUEST_BYTES = 2 * MAX_PHOTO_BYTES + 256 * 1024
+# Large enough for a 64-megapixel phone camera; stops tiny files that unpack to gigabytes.
+MAX_PHOTO_PIXELS = 65_000_000
 ALLOWED_IMAGE_FORMATS: frozenset[str] = frozenset({"JPEG", "PNG", "WEBP"})
 FORMAT_TO_EXT_MIME: dict[str, tuple[str, str]] = {
     "JPEG": ("jpg", "image/jpeg"),
@@ -125,6 +129,26 @@ E04_SEQ_NUM_MIGRATION = ExtensionMigration(
 register_migration(E04_SEQ_NUM_MIGRATION)
 
 
+def _apply_e04_superseded_migration(conn: Any, is_postgres: bool) -> None:
+    if is_postgres:
+        conn.execute("ALTER TABLE evidence_submissions ADD COLUMN IF NOT EXISTS superseded_at TEXT")
+        return
+    existing = {
+        str(r["name"] if hasattr(r, "keys") else r[1])
+        for r in conn.execute("PRAGMA table_info(evidence_submissions)").fetchall()
+    }
+    if "superseded_at" not in existing:
+        conn.execute("ALTER TABLE evidence_submissions ADD COLUMN superseded_at TEXT")
+
+
+E04_SUPERSEDED_MIGRATION = ExtensionMigration(
+    migration_id="operations_005_e04_superseded_at",
+    module="operations",
+    apply=_apply_e04_superseded_migration,
+)
+register_migration(E04_SUPERSEDED_MIGRATION)
+
+
 def _rational_to_float(val: Any) -> float:
     if isinstance(val, tuple) and len(val) == 2:
         num, den = float(val[0]), float(val[1])
@@ -171,18 +195,23 @@ def _parse_exif_dt(raw: str | None) -> datetime | None:
 def inspect_photo_bytes(raw_bytes: bytes, filename: str = "photo") -> dict[str, Any]:
     """Validate image size/format and extract sha256, phash, and optional EXIF date/GPS."""
     if not raw_bytes:
-        raise EvidenceValidationError(f"Empty image file: {filename}")
+        raise EvidenceValidationError(f"Photo file is empty: {filename}")
     if len(raw_bytes) > MAX_PHOTO_BYTES:
         raise EvidenceValidationError(
-            f"Image {filename!r} exceeds maximum allowed size ({MAX_PHOTO_BYTES // (1024 * 1024)} MB)."
+            f"Photo {filename!r} exceeds maximum allowed size ({MAX_PHOTO_BYTES // (1024 * 1024)} MB)."
         )
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
             fmt = (img.format or "").upper()
             if fmt not in ALLOWED_IMAGE_FORMATS:
                 raise EvidenceValidationError(
-                    f"Unsupported image format {fmt or 'unknown'} for {filename!r}; allowed: JPEG, PNG, WEBP."
+                    f"Unsupported photo format {fmt or 'unknown'} for {filename!r}; allowed: JPEG, PNG, WEBP."
                 )
+            if img.width * img.height > MAX_PHOTO_PIXELS:
+                raise EvidenceValidationError(
+                    f"Photo {filename!r} has too many pixels ({img.width} x {img.height}). Please send a smaller one."
+                )
+            img.load()  # Reads the whole picture, so a half-uploaded file fails here.
             phash_str = str(imagehash.phash(img))
             exif_info: dict[str, Any] = {}
             try:
@@ -200,8 +229,18 @@ def inspect_photo_bytes(raw_bytes: bytes, filename: str = "photo") -> dict[str, 
                             exif_info["lon"] = round(lon, 6)
             except Exception:
                 exif_info = {}
+    except EvidenceValidationError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise EvidenceValidationError(
+            f"Photo {filename!r} has too many pixels. Please send a smaller one."
+        ) from exc
     except UnidentifiedImageError as exc:
-        raise EvidenceValidationError(f"Invalid or corrupted image file: {filename!r}") from exc
+        raise EvidenceValidationError(f"{filename!r} is not a photo we can open. Use JPEG, PNG or WEBP.") from exc
+    except Exception as exc:  # Pillow raises many different errors for damaged files.
+        raise EvidenceValidationError(
+            f"Photo {filename!r} is damaged or incomplete. Please upload it again."
+        ) from exc
 
     return {
         "sha256": hashlib.sha256(raw_bytes).hexdigest(),
@@ -311,6 +350,11 @@ class EvidenceService:
         _, mode = self._effective_policy(grievance_id)
         return mode
 
+    def needed_evidence(self, grievance_id: str) -> str:
+        """What an officer must add before closing: ``none``, ``officer_note`` or ``before_after``."""
+        required, mode = self._effective_policy(grievance_id)
+        return mode if required else "none"
+
     def list_submissions(self, grievance_id: str) -> list[dict[str, Any]]:
         rows = self.db.conn.execute(
             "SELECT * FROM evidence_submissions WHERE grievance_id = ? ORDER BY seq_num ASC, created_at ASC, submission_id ASC",
@@ -356,6 +400,14 @@ class EvidenceService:
                         break
         return reasons
 
+    def _resubmitted_after_photo(self, grievance_id: str, after_sha256: str) -> str | None:
+        """Return the earlier submission on this ticket whose refused 'after' photo is being sent again."""
+        for sub in reversed(self.list_submissions(grievance_id)):
+            refused = str(sub["review_status"]).upper() == "REJECTED" or sub.get("superseded_at")
+            if refused and sub["after_sha256"] == after_sha256:
+                return str(sub["submission_id"])
+        return None
+
     def submit_evidence(
         self,
         grievance_id: str,
@@ -379,7 +431,9 @@ class EvidenceService:
         requested_mode = evidence_mode.strip().lower() if evidence_mode else None
         if ev_required and requested_mode and requested_mode != policy_mode:
             raise EvidenceValidationError(
-                f"Active policy requires evidence_mode={policy_mode!r}; cannot substitute {requested_mode!r}."
+                "This ticket needs before and after photos. A work note cannot replace them."
+                if policy_mode == "before_after"
+                else "This ticket needs a work note, not photos."
             )
         mode = policy_mode if ev_required else (requested_mode or policy_mode)
         if mode not in {"before_after", "officer_note"}:
@@ -416,6 +470,9 @@ class EvidenceService:
             suspicious_reasons.extend(
                 self._compare_against_existing(grievance_id, before_meta, after_meta)
             )
+            resubmitted = self._resubmitted_after_photo(grievance_id, after_meta["sha256"])
+            if resubmitted:
+                suspicious_reasons.append(f"RESUBMITTED_AFTER_PHOTO:{resubmitted}")
 
             b_exif = before_meta["exif"]
             a_exif = after_meta["exif"]
@@ -564,6 +621,10 @@ class EvidenceService:
         reviewer = officer_id.strip().lower()
         if uploader and uploader == reviewer:
             raise PermissionError("Another officer must review this evidence submission.")
+        if sub.get("superseded_at"):
+            raise EvidenceValidationError(
+                "The citizen disputed this ticket after this evidence was sent. New evidence is needed."
+            )
 
         now_iso = self._now_iso()
         clean_note = note.strip() or None
@@ -615,9 +676,16 @@ class EvidenceService:
         ev_required, mode = self._effective_policy(grievance_id)
         if not ev_required:
             return ClosureGateResult(allowed=True)
-        subs = [s for s in self.list_submissions(grievance_id) if str(s.get("evidence_mode") or "").lower() == mode]
+        matching = [s for s in self.list_submissions(grievance_id) if str(s.get("evidence_mode") or "").lower() == mode]
+        subs = [s for s in matching if not s.get("superseded_at")]
         if not subs:
             needed = "2 paired photos (before_after)" if mode == "before_after" else "a work note (officer_note)"
+            if matching:
+                return ClosureGateResult(
+                    allowed=False,
+                    reasons=(f"The citizen disputed the earlier work. New evidence is needed: {needed}.",),
+                    requires_evidence=True,
+                )
             return ClosureGateResult(
                 allowed=False,
                 reasons=(f"Missing required evidence: {needed}.",),
@@ -649,6 +717,26 @@ class EvidenceService:
             requires_evidence=True,
         )
 
+    def on_ticket_event(
+        self,
+        event_type: str,
+        grievance_id: str,
+        payload: dict[str, Any],
+        conn: Any = None,
+    ) -> HookResult:
+        """A dispute says the work is not done, so evidence sent before it no longer counts.
+
+        Runs inside the caller's transaction and never commits. Nothing is deleted.
+        """
+        if event_type != "DISPUTED" or conn is None:
+            return HookResult(ok=True, handled=False)
+        now_iso = str(payload.get("timestamp") or self._now_iso())
+        conn.execute(
+            "UPDATE evidence_submissions SET superseded_at = ? WHERE grievance_id = ? AND superseded_at IS NULL",
+            (now_iso, grievance_id),
+        )
+        return HookResult(ok=True, handled=True, actions=("EVIDENCE_SUPERSEDED",))
+
 
 def register_e04(registry: ExtensionRegistry, db: Any) -> EvidenceService:
     """Ensure E04 schema exists and register its closure gate onto the shared registry."""
@@ -656,8 +744,14 @@ def register_e04(registry: ExtensionRegistry, db: Any) -> EvidenceService:
     run_extension_migrations(
         db.conn,
         is_postgres=is_pg,
-        extra_migrations=[E04_MIGRATION, E04_PHOTO_PATHS_MIGRATION, E04_SEQ_NUM_MIGRATION],
+        extra_migrations=[
+            E04_MIGRATION,
+            E04_PHOTO_PATHS_MIGRATION,
+            E04_SEQ_NUM_MIGRATION,
+            E04_SUPERSEDED_MIGRATION,
+        ],
     )
     service = EvidenceService(db, registry=registry)
     registry.register_can_close(service.can_close, ext_code="E04")
+    registry.register_on_ticket_event(service.on_ticket_event, ext_code="E04")
     return service
