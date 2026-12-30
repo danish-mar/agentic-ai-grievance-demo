@@ -613,6 +613,18 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             if body.get("recovery_nonce"):
                 ext_extra["recovery_nonce"] = str(body["recovery_nonce"]).strip()
 
+        e05_svc = app.extensions.get("axiom_e05_service")
+        if idem_key and e05_svc is not None:
+            from .extensions.governance.idempotency import IdempotencyConflictError
+
+            try:
+                with lock:
+                    replayed = e05_svc.check_or_replay(idem_key, ext_extra["idempotency_payload"])
+                if replayed is not None:
+                    return jsonify(replayed), 200
+            except IdempotencyConflictError as exc:
+                return jsonify({"error": str(exc)}), 409
+
         try:
             out = _process_confirmed(
                 raw_text=raw_text,
@@ -629,6 +641,8 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             )
             return jsonify(serialize_citizen_submission(out)), 201
         except Exception as exc:
+            if type(exc).__name__ == "IdempotencyConflictError":
+                return jsonify({"error": str(exc)}), 409
             req_id = uuid.uuid4().hex[:8]
             logger.warning("create_grievance failed req_id=%s err_type=%s", req_id, type(exc).__name__)
             return jsonify({"error": "Failed to process grievance.", "request_id": req_id}), 500
