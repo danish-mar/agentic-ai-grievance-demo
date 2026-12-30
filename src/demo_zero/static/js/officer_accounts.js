@@ -656,7 +656,108 @@
     loadList();
   }
 
+  function formatMediaBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+    return `${n} B`;
+  }
+
+  function mountConsoleCitizenMedia() {
+    const drIdEl = document.getElementById("drId");
+    const drBody = document.getElementById("drBody");
+    if (!drIdEl || !drBody || drIdEl.dataset.mediaBound === "1") return;
+    drIdEl.dataset.mediaBound = "1";
+
+    let lastLoadedGid = "";
+    async function loadForTicket(gid) {
+      if (!gid || !/^GRV-\d+$/i.test(gid) || gid === lastLoadedGid) return;
+      lastLoadedGid = gid;
+      const rightCol = drBody.parentElement?.querySelector(".lg\\:col-span-5") || drBody.parentElement;
+      if (!rightCol) return;
+
+      let card = document.getElementById("axiomConsoleCitizenMedia");
+      if (!card) {
+        card = document.createElement("div");
+        card.id = "axiomConsoleCitizenMedia";
+        card.className = "bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 space-y-3 text-[12.5px]";
+        rightCol.appendChild(card);
+      }
+      card.innerHTML = `
+        <div class="flex items-center justify-between">
+          <div class="text-[11px] font-bold uppercase tracking-wider text-slate-600">Citizen Media</div>
+          <span class="text-[11px] text-slate-400">Loading…</span>
+        </div>
+      `;
+
+      try {
+        const res = await fetch(`/api/grievances/${encodeURIComponent(gid)}/videos`, {
+          credentials: "same-origin",
+        });
+        if (!res.ok) {
+          card.innerHTML = `
+            <div class="text-[11px] font-bold uppercase tracking-wider text-slate-600">Citizen Media</div>
+            <p class="text-[12px] text-slate-500">Sign in to view citizen attachments.</p>
+          `;
+          return;
+        }
+        const data = await res.json();
+        const items = data.items || [];
+        if (!items.length) {
+          card.innerHTML = `
+            <div class="flex items-center justify-between">
+              <div class="text-[11px] font-bold uppercase tracking-wider text-slate-600">Citizen Media</div>
+              <span class="text-[11px] text-slate-400">0 files</span>
+            </div>
+            <p class="text-[12px] text-slate-500">No photos or videos were attached by the citizen.</p>
+          `;
+          return;
+        }
+        card.innerHTML = `
+          <div class="flex items-center justify-between">
+            <div class="text-[11px] font-bold uppercase tracking-wider text-slate-600">Citizen Media</div>
+            <span class="text-[11px] text-slate-500 tabular">${items.length} file${items.length === 1 ? "" : "s"}</span>
+          </div>
+          <div class="space-y-3">
+            ${items
+              .map((v) => {
+                const isPhoto = v.kind === "photo" || (v.mime_type || "").startsWith("image/");
+                const mediaEl = isPhoto
+                  ? `<a href="${esc(v.url)}" target="_blank" rel="noopener noreferrer" class="block">
+                      <img src="${esc(v.url)}" alt="${esc(v.original_filename)}" class="w-full max-h-64 object-contain rounded-xl bg-slate-50 border border-slate-200" />
+                    </a>`
+                  : `<video src="${esc(v.url)}" controls playsinline preload="metadata" class="w-full max-h-64 rounded-xl bg-black"></video>`;
+                return `
+                  <div class="space-y-1.5">
+                    <div class="flex items-center justify-between gap-2 text-[11.5px]">
+                      <span class="font-medium text-slate-800 truncate">${esc(v.original_filename)}</span>
+                      <span class="font-mono text-slate-400 shrink-0 tabular">${esc((v.format || "").toUpperCase())} · ${esc(formatMediaBytes(v.size_bytes))}</span>
+                    </div>
+                    ${mediaEl}
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        `;
+      } catch (_) {
+        card.innerHTML = `
+          <div class="text-[11px] font-bold uppercase tracking-wider text-slate-600">Citizen Media</div>
+          <p class="text-[12px] text-red-600">Could not load citizen attachments.</p>
+        `;
+      }
+    }
+
+    const obs = new MutationObserver(() => {
+      const gid = (drIdEl.textContent || "").trim();
+      loadForTicket(gid);
+    });
+    obs.observe(drIdEl, { childList: true, characterData: true, subtree: true });
+    loadForTicket((drIdEl.textContent || "").trim());
+  }
+
   async function boot() {
+    mountConsoleCitizenMedia();
     // Immediately put up the opaque gate so zero console data flashes before /api/auth/me returns
     try {
       const me = await api("/api/auth/me");

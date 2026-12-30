@@ -51,6 +51,9 @@
 
   function getSavedToken(gid) {
     if (!gid) return "";
+    if (window.currentTicketToken && document.getElementById("resTicketId")?.textContent?.trim() === gid) {
+      return window.currentTicketToken;
+    }
     const map = window.ticketTokens || {};
     if (map[gid]) return map[gid];
     try {
@@ -514,11 +517,18 @@
     syncTrackSection();
 
     const resIdEl = document.getElementById("resTicketId");
+    const resSection = document.getElementById("resultSection");
     if (resIdEl) {
       new MutationObserver(() => syncResultSection()).observe(resIdEl, {
         childList: true,
         characterData: true,
         subtree: true,
+      });
+    }
+    if (resSection) {
+      new MutationObserver(() => syncResultSection()).observe(resSection, {
+        attributes: true,
+        attributeFilter: ["class"],
       });
     }
     const trackResult = document.getElementById("trackResult");
