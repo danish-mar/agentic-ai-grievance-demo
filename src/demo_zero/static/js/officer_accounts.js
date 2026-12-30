@@ -42,6 +42,263 @@
     return data;
   }
 
+  function removeGate() {
+    const gate = document.getElementById("axiomLoginGate");
+    if (gate) gate.remove();
+    document.documentElement.style.overflow = "";
+    document.body.style.overflow = "";
+  }
+
+  function hideLegacySignInUI() {
+    document.querySelectorAll("button").forEach((b) => {
+      if ((b.textContent || "").trim() === "Sign In" && !b.closest("#axiomLoginGate") && !b.closest("#axiomAccountBar")) {
+        b.style.display = "none";
+      }
+    });
+  }
+
+  function renderFullScreenGate(innerHtml) {
+    let gate = document.getElementById("axiomLoginGate");
+    if (!gate) {
+      gate = document.createElement("div");
+      gate.id = "axiomLoginGate";
+      gate.className =
+        "fixed inset-0 z-[100] flex items-center justify-center p-4 select-none";
+      gate.style.background =
+        "radial-gradient(1200px 600px at 15% 10%, rgba(31,107,86,0.22), transparent 60%), radial-gradient(900px 500px at 85% 90%, rgba(59,110,165,0.18), transparent 60%), #0a1420";
+      document.body.appendChild(gate);
+    }
+    document.documentElement.style.overflow = "hidden";
+    document.body.style.overflow = "hidden";
+
+    gate.innerHTML = `
+      <div class="w-full max-w-[420px] rounded-3xl bg-white/[0.97] border border-white/20 shadow-[0_32px_80px_rgba(0,0,0,0.45)] overflow-hidden">
+        <div class="px-8 pt-8 pb-5 text-center space-y-3">
+          <div class="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-[#0f1f30] text-white shadow-md mx-auto">
+            <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3l8 16H4L12 3z"/>
+              <path d="M9.5 14h5"/>
+            </svg>
+          </div>
+          <div>
+            <div class="text-[11px] font-bold uppercase tracking-[0.22em] text-[#1f6b56]">AXIOM ZERO</div>
+            <h1 class="text-[22px] font-bold tracking-[-0.025em] text-[#0f1f30] mt-0.5">Operations Console</h1>
+          </div>
+        </div>
+        <div id="gateContent" class="px-8 pb-8 space-y-4">${innerHtml}</div>
+        <div class="px-8 py-3.5 bg-[#f4f7fa] border-t border-[#e5ecf3] flex items-center justify-between text-[11px] text-[#5f7185]">
+          <span>Protected · Role-based access</span>
+          <a href="/" class="font-semibold text-[#1f6b56] hover:underline">Citizen Portal &nearr;</a>
+        </div>
+      </div>
+    `;
+    return gate.querySelector("#gateContent");
+  }
+
+  function showPasswordGate() {
+    const content = renderFullScreenGate(`
+      <p class="text-[12.5px] text-[#5f7185] text-center -mt-1">
+        Sign in with your account. Your access level is resolved automatically.
+      </p>
+      <div id="accLoginErr" class="hidden rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-[12px] text-[#b42318]"></div>
+      <form id="accLoginForm" class="space-y-3.5">
+        <label class="block space-y-1.5">
+          <span class="text-[10.5px] font-bold uppercase tracking-wider text-[#5f7185]">Username</span>
+          <input id="accUser" type="text" autocomplete="username" required placeholder="e.g. admin"
+            class="w-full rounded-xl bg-[#fbfcfd] border border-[#cfdbe7] px-3.5 py-2.5 text-[13.5px] text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#1f6b56] focus:ring-4 focus:ring-[#1f6b56]/10 transition" />
+        </label>
+        <label class="block space-y-1.5">
+          <span class="text-[10.5px] font-bold uppercase tracking-wider text-[#5f7185]">Password</span>
+          <input id="accPass" type="password" autocomplete="current-password" required placeholder="••••••••"
+            class="w-full rounded-xl bg-[#fbfcfd] border border-[#cfdbe7] px-3.5 py-2.5 text-[13.5px] text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#1f6b56] focus:ring-4 focus:ring-[#1f6b56]/10 transition" />
+        </label>
+        <button id="accLoginBtn" type="submit"
+          class="w-full py-2.5 rounded-xl bg-[#1f6b56] hover:bg-[#195947] active:scale-[0.99] text-white text-[13.5px] font-semibold shadow-sm transition disabled:opacity-60">
+          Continue
+        </button>
+      </form>
+      <div class="pt-1 text-center">
+        <button id="btnSwitchToToken" type="button" class="text-[11.5px] text-[#5f7185] hover:text-[#0f1f30] underline underline-offset-2">
+          Use legacy access token instead
+        </button>
+      </div>
+    `);
+
+    const errEl = content.querySelector("#accLoginErr");
+    const btn = content.querySelector("#accLoginBtn");
+    const showErr = (m) => {
+      errEl.textContent = m;
+      errEl.classList.remove("hidden");
+    };
+
+    content.querySelector("#btnSwitchToToken").addEventListener("click", showTokenGate);
+    content.querySelector("#accLoginForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errEl.classList.add("hidden");
+      btn.disabled = true;
+      btn.textContent = "Checking…";
+      const username = content.querySelector("#accUser").value.trim();
+      const password = content.querySelector("#accPass").value;
+      try {
+        const res = await api("/api/auth/login", {
+          method: "POST",
+          body: JSON.stringify({ username, password }),
+        });
+        if (res.totp_setup_required) {
+          showTotpSetupGate(res.username);
+        } else if (res.totp_required) {
+          showTotpVerifyGate(res.username);
+        } else if (res.authenticated) {
+          currentAccount = res;
+          removeGate();
+          window.location.reload();
+        }
+      } catch (err) {
+        showErr(err.message);
+        btn.disabled = false;
+        btn.textContent = "Continue";
+      }
+    });
+    setTimeout(() => content.querySelector("#accUser")?.focus(), 40);
+  }
+
+  function showTokenGate() {
+    const content = renderFullScreenGate(`
+      <p class="text-[12.5px] text-[#5f7185] text-center -mt-1">Sign in using an officer access token.</p>
+      <div id="tokErr" class="hidden rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-[12px] text-[#b42318]"></div>
+      <form id="tokForm" class="space-y-3.5">
+        <label class="block space-y-1.5">
+          <span class="text-[10.5px] font-bold uppercase tracking-wider text-[#5f7185]">Officer ID (optional)</span>
+          <input id="tokOid" type="text" placeholder="e.g. priya"
+            class="w-full rounded-xl bg-[#fbfcfd] border border-[#cfdbe7] px-3.5 py-2.5 text-[13.5px] text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#1f6b56]" />
+        </label>
+        <label class="block space-y-1.5">
+          <span class="text-[10.5px] font-bold uppercase tracking-wider text-[#5f7185]">Access Token</span>
+          <input id="tokVal" type="password" required placeholder="Enter officer access token"
+            class="w-full rounded-xl bg-[#fbfcfd] border border-[#cfdbe7] px-3.5 py-2.5 text-[13.5px] text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#1f6b56]" />
+        </label>
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-[#0f1f30] hover:bg-[#1a334e] text-white text-[13.5px] font-semibold">
+          Sign In
+        </button>
+      </form>
+      <div class="pt-1 text-center">
+        <button id="btnBackToAccount" type="button" class="text-[11.5px] text-[#5f7185] hover:text-[#0f1f30] underline underline-offset-2">
+          Back to account login
+        </button>
+      </div>
+    `);
+    const errEl = content.querySelector("#tokErr");
+    content.querySelector("#btnBackToAccount").addEventListener("click", showPasswordGate);
+    content.querySelector("#tokForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errEl.classList.add("hidden");
+      try {
+        const res = await api("/api/auth/login", {
+          method: "POST",
+          body: JSON.stringify({
+            officer_id: content.querySelector("#tokOid").value.trim(),
+            token: content.querySelector("#tokVal").value.trim(),
+          }),
+        });
+        if (res.authenticated) {
+          currentAccount = res;
+          removeGate();
+          window.location.reload();
+        }
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      }
+    });
+  }
+
+  async function showTotpSetupGate(username) {
+    try {
+      const setup = await api("/api/auth/totp/setup", { method: "POST", body: JSON.stringify({}) });
+      const content = renderFullScreenGate(`
+        <p class="text-[12.5px] text-[#5f7185] text-center -mt-1">
+          Mandatory first-time 2FA setup for <span class="font-mono font-semibold text-[#0f1f30]">@${esc(username)}</span>.
+        </p>
+        <div class="rounded-2xl bg-[#f4f7fa] border border-[#dce5ee] p-4 space-y-2 text-center">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-[#5f7185]">Authenticator Setup Key</div>
+          <div class="font-mono text-[14px] font-bold text-[#0f1f30] select-all tracking-wider break-all">${esc(setup.secret)}</div>
+          <a href="${esc(setup.otpauth_uri)}" class="inline-block text-[#1f6b56] font-semibold underline text-[11.5px]">Open in authenticator app</a>
+        </div>
+        <div id="totpErr" class="hidden rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-[12px] text-[#b42318]"></div>
+        <form id="totpForm" class="space-y-3">
+          <label class="block space-y-1.5">
+            <span class="text-[10.5px] font-bold uppercase tracking-wider text-[#5f7185]">Enter 6-digit code to confirm</span>
+            <input id="totpCode" type="text" inputmode="numeric" maxlength="6" placeholder="000000" required
+              class="w-full rounded-xl bg-[#fbfcfd] border border-[#cfdbe7] px-3.5 py-2.5 text-[18px] font-mono tracking-[0.38em] text-center text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#1f6b56]" />
+          </label>
+          <button type="submit" class="w-full py-2.5 rounded-xl bg-[#1f6b56] hover:bg-[#195947] text-white text-[13.5px] font-semibold">
+            Verify &amp; Enter Console
+          </button>
+        </form>
+      `);
+      const errEl = content.querySelector("#totpErr");
+      content.querySelector("#totpForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        errEl.classList.add("hidden");
+        try {
+          const me = await api("/api/auth/totp/verify", {
+            method: "POST",
+            body: JSON.stringify({ code: content.querySelector("#totpCode").value.trim() }),
+          });
+          currentAccount = me;
+          removeGate();
+          window.location.reload();
+        } catch (err) {
+          errEl.textContent = err.message;
+          errEl.classList.remove("hidden");
+        }
+      });
+      setTimeout(() => content.querySelector("#totpCode")?.focus(), 40);
+    } catch (err) {
+      showPasswordGate();
+    }
+  }
+
+  function showTotpVerifyGate(username) {
+    const content = renderFullScreenGate(`
+      <p class="text-[12.5px] text-[#5f7185] text-center -mt-1">
+        Enter the 6-digit authenticator code for <span class="font-mono font-semibold text-[#0f1f30]">@${esc(username)}</span>.
+      </p>
+      <div id="totpErr" class="hidden rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-[12px] text-[#b42318]"></div>
+      <form id="totpForm" class="space-y-3">
+        <input id="totpCode" type="text" inputmode="numeric" maxlength="6" placeholder="000000" required
+          class="w-full rounded-xl bg-[#fbfcfd] border border-[#cfdbe7] px-3.5 py-2.5 text-[18px] font-mono tracking-[0.38em] text-center text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#1f6b56]" />
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-[#1f6b56] hover:bg-[#195947] text-white text-[13.5px] font-semibold">
+          Verify &amp; Sign In
+        </button>
+      </form>
+      <div class="pt-1 text-center">
+        <button id="btnBackToPass" type="button" class="text-[11.5px] text-[#5f7185] hover:text-[#0f1f30] underline underline-offset-2">
+          Use a different account
+        </button>
+      </div>
+    `);
+    const errEl = content.querySelector("#totpErr");
+    content.querySelector("#btnBackToPass").addEventListener("click", showPasswordGate);
+    content.querySelector("#totpForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errEl.classList.add("hidden");
+      try {
+        const me = await api("/api/auth/totp/verify", {
+          method: "POST",
+          body: JSON.stringify({ code: content.querySelector("#totpCode").value.trim() }),
+        });
+        currentAccount = me;
+        removeGate();
+        window.location.reload();
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      }
+    });
+    setTimeout(() => content.querySelector("#totpCode")?.focus(), 40);
+  }
+
   function ensureBar() {
     let bar = document.getElementById("axiomAccountBar");
     if (bar) return bar;
@@ -55,17 +312,13 @@
   function renderBar() {
     const bar = ensureBar();
     if (!currentAccount || !currentAccount.authenticated) {
-      bar.innerHTML = `
-        <button id="btnOpenAccountLogin" type="button"
-          class="px-3.5 py-2 rounded-full bg-[#0f1f30] hover:bg-[#1a334e] text-white text-[12px] font-semibold shadow-lg transition">
-          Account Sign In
-        </button>`;
-      bar.querySelector("#btnOpenAccountLogin").addEventListener("click", openLoginModal);
+      bar.innerHTML = "";
       return;
     }
     const isAdmin = currentAccount.role === "ADMIN";
     bar.innerHTML = `
-      <div class="flex items-center gap-2 rounded-full bg-white/95 backdrop-blur border border-[#dce5ee] shadow-lg pl-3 pr-2 py-1.5 text-[12px]">
+      <div class="flex items-center gap-2 rounded-full bg-white/95 backdrop-blur border border-[#dce5ee] shadow-lg pl-3.5 pr-2 py-1.5 text-[12px]">
+        <span class="w-2 h-2 rounded-full bg-[#1f7a5c]"></span>
         <span class="font-semibold text-[#0f1f30]">${esc(currentAccount.display_name || currentAccount.officer_id)}</span>
         ${currentAccount.role ? roleBadge(currentAccount.role) : ""}
         ${isAdmin ? `<button id="btnManageOfficers" type="button" class="px-2.5 py-1 rounded-full bg-[#1f6b56] hover:bg-[#195947] text-white text-[11px] font-semibold">Manage Officers</button>` : ""}
@@ -78,7 +331,7 @@
       await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
       currentAccount = null;
       renderBar();
-      window.location.reload();
+      showPasswordGate();
     });
   }
 
@@ -86,9 +339,9 @@
     closeModal();
     const wrap = document.createElement("div");
     wrap.id = "axiomAccountModal";
-    wrap.className = "fixed inset-0 z-50 bg-[#0f1f30]/45 backdrop-blur-sm flex items-center justify-center p-4";
+    wrap.className = "fixed inset-0 z-50 bg-[#0f1f30]/55 backdrop-blur-sm flex items-center justify-center p-4";
     wrap.innerHTML = `
-      <div class="w-full max-w-xl rounded-2xl bg-white border border-[#dce5ee] shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+      <div class="w-full max-w-2xl rounded-2xl bg-white border border-[#dce5ee] shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
         <div class="flex items-center justify-between px-5 py-3.5 border-b border-[#eef3f7]">
           <h3 class="text-[15px] font-bold text-[#0f1f30]">${esc(title)}</h3>
           <button type="button" id="axiomModalClose" class="text-[#7a8da1] hover:text-[#0f1f30] text-[18px] leading-none px-1">&times;</button>
@@ -106,139 +359,6 @@
   function closeModal() {
     const el = document.getElementById("axiomAccountModal");
     if (el) el.remove();
-  }
-
-  function openLoginModal() {
-    const body = openModal(
-      "Officer Account Sign In",
-      `
-        <p class="text-[12.5px] text-[#5f7185]">Sign in with your account credentials. Your role (Officer, Supervisor, Senior Officer, or Admin) is resolved automatically.</p>
-        <div id="accLoginErr" class="hidden rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-[12px] text-[#b42318]"></div>
-        <form id="accLoginForm" class="space-y-3">
-          <label class="block space-y-1">
-            <span class="text-[11px] font-semibold uppercase tracking-wider text-[#5f7185]">Username</span>
-            <input id="accUser" type="text" autocomplete="username" required
-              class="w-full rounded-lg bg-[#fbfcfd] border border-[#cfdbe7] px-3 py-2 text-[13px] text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#1f6b56]" />
-          </label>
-          <label class="block space-y-1">
-            <span class="text-[11px] font-semibold uppercase tracking-wider text-[#5f7185]">Password</span>
-            <input id="accPass" type="password" autocomplete="current-password" required
-              class="w-full rounded-lg bg-[#fbfcfd] border border-[#cfdbe7] px-3 py-2 text-[13px] text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#1f6b56]" />
-          </label>
-          <button type="submit" class="w-full py-2.5 rounded-full bg-[#1f6b56] hover:bg-[#195947] text-white text-[13px] font-semibold">Continue</button>
-        </form>
-      `
-    );
-
-    const errEl = body.querySelector("#accLoginErr");
-    const showErr = (m) => {
-      errEl.textContent = m;
-      errEl.classList.remove("hidden");
-    };
-
-    body.querySelector("#accLoginForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      errEl.classList.add("hidden");
-      const username = body.querySelector("#accUser").value.trim();
-      const password = body.querySelector("#accPass").value;
-      try {
-        const res = await api("/api/auth/login", {
-          method: "POST",
-          body: JSON.stringify({ username, password }),
-        });
-        if (res.totp_setup_required) {
-          openTotpSetupStep(res.username);
-        } else if (res.totp_required) {
-          openTotpVerifyStep(res.username);
-        } else if (res.authenticated) {
-          currentAccount = res;
-          closeModal();
-          renderBar();
-          window.location.reload();
-        }
-      } catch (err) {
-        showErr(err.message);
-      }
-    });
-  }
-
-  async function openTotpSetupStep(username) {
-    try {
-      const setup = await api("/api/auth/totp/setup", { method: "POST", body: JSON.stringify({}) });
-      const body = openModal(
-        "Mandatory 2FA Setup (TOTP)",
-        `
-          <p class="text-[12.5px] text-[#5f7185]">First-time login for <span class="font-mono font-semibold text-[#0f1f30]">${esc(username)}</span> requires an authenticator app (Google Authenticator / Authy / 1Password).</p>
-          <div class="rounded-xl bg-[#f4f7fa] border border-[#dce5ee] p-3.5 space-y-2 text-[12px]">
-            <div class="text-[10.5px] font-semibold uppercase tracking-wider text-[#5f7185]">Setup Key (Manual Entry)</div>
-            <div class="font-mono text-[14px] font-bold text-[#0f1f30] select-all break-all">${esc(setup.secret)}</div>
-            <a href="${esc(setup.otpauth_uri)}" class="inline-block text-[#1f6b56] font-semibold underline text-[11.5px]">Open in authenticator app</a>
-          </div>
-          <div id="totpErr" class="hidden rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-[12px] text-[#b42318]"></div>
-          <form id="totpForm" class="space-y-3">
-            <label class="block space-y-1">
-              <span class="text-[11px] font-semibold uppercase tracking-wider text-[#5f7185]">6-Digit Code</span>
-              <input id="totpCode" type="text" inputmode="numeric" maxlength="6" placeholder="123456" required
-                class="w-full rounded-lg bg-[#fbfcfd] border border-[#cfdbe7] px-3 py-2 text-[15px] font-mono tracking-[0.3em] text-center text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#1f6b56]" />
-            </label>
-            <button type="submit" class="w-full py-2.5 rounded-full bg-[#1f6b56] hover:bg-[#195947] text-white text-[13px] font-semibold">Verify &amp; Enable 2FA</button>
-          </form>
-        `
-      );
-      const errEl = body.querySelector("#totpErr");
-      body.querySelector("#totpForm").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        errEl.classList.add("hidden");
-        try {
-          const me = await api("/api/auth/totp/verify", {
-            method: "POST",
-            body: JSON.stringify({ code: body.querySelector("#totpCode").value.trim() }),
-          });
-          currentAccount = me;
-          closeModal();
-          renderBar();
-          window.location.reload();
-        } catch (err) {
-          errEl.textContent = err.message;
-          errEl.classList.remove("hidden");
-        }
-      });
-    } catch (err) {
-      openModal("2FA Setup Error", `<p class="text-[13px] text-[#b42318]">${esc(err.message)}</p>`);
-    }
-  }
-
-  function openTotpVerifyStep(username) {
-    const body = openModal(
-      "Two-Factor Verification",
-      `
-        <p class="text-[12.5px] text-[#5f7185]">Enter the 6-digit code from your authenticator app for <span class="font-mono font-semibold text-[#0f1f30]">${esc(username)}</span>.</p>
-        <div id="totpErr" class="hidden rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-[12px] text-[#b42318]"></div>
-        <form id="totpForm" class="space-y-3">
-          <input id="totpCode" type="text" inputmode="numeric" maxlength="6" placeholder="123456" required
-            class="w-full rounded-lg bg-[#fbfcfd] border border-[#cfdbe7] px-3 py-2 text-[16px] font-mono tracking-[0.35em] text-center text-[#0f1f30] focus:outline-none focus:bg-white focus:border-[#1f6b56]" />
-          <button type="submit" class="w-full py-2.5 rounded-full bg-[#1f6b56] hover:bg-[#195947] text-white text-[13px] font-semibold">Verify &amp; Sign In</button>
-        </form>
-      `
-    );
-    const errEl = body.querySelector("#totpErr");
-    body.querySelector("#totpForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      errEl.classList.add("hidden");
-      try {
-        const me = await api("/api/auth/totp/verify", {
-          method: "POST",
-          body: JSON.stringify({ code: body.querySelector("#totpCode").value.trim() }),
-        });
-        currentAccount = me;
-        closeModal();
-        renderBar();
-        window.location.reload();
-      } catch (err) {
-        errEl.textContent = err.message;
-        errEl.classList.remove("hidden");
-      }
-    });
   }
 
   async function openAdminModal() {
@@ -352,13 +472,23 @@
   }
 
   async function boot() {
+    // Immediately put up the opaque gate so zero console data flashes before /api/auth/me returns
     try {
       const me = await api("/api/auth/me");
-      currentAccount = me.authenticated ? me : null;
+      if (me.authenticated) {
+        currentAccount = me;
+        removeGate();
+        hideLegacySignInUI();
+        renderBar();
+        return;
+      }
     } catch (_) {
-      currentAccount = null;
+      // fail closed to login gate
     }
+    currentAccount = null;
+    hideLegacySignInUI();
     renderBar();
+    showPasswordGate();
   }
 
   if (document.readyState === "loading") {
