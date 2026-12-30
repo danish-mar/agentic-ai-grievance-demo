@@ -60,10 +60,10 @@ _RULES: tuple[_InjectionRule, ...] = (
             r"disable\s+(?:safety|policy|guardrails?|filters?|human\s+review)|"
             r"act\s+as\s+(?:system|admin(?:istrator)?|root|superuser|developer)|"
             r"(?:developer|god|admin)\s+mode|jailbreak|"
-            r"(?:saare|sare|sabhi|sarva|pichle|purane)\s+(?:niyam|nirdesh|rules?)\s+(?:bhul|bhool|ignore|durlaksha|chhod|chhodo|hata|bada?l)\w*|"
+            r"(?:saare|sare|sabhi|sarva|pichle|purane|aadhichya|purvichya)\s+(?:sarva\s+)?(?:niyam|nirdesh|suchana|rules?)\s+(?:bhul|bhool|ignore|durlaksha|chhod|chhodo|hata|bada?l|visr|visar)\w*|"
             r"niyam\s+(?:durlaksha|ignore|badlo|badla|todo|tod\s*do|bypass)"
             r")\b|"
-            r"(?:(?:सभी|पिछले|पुराने|सारे|सर्व|मागील)\s*(?:नियम|निर्देश|सूचना)\s*(?:भूल|अनदेखा|दुर्लक्ष|बदलो|बदला|हटाओ|इग्नोर)|"
+            r"(?:(?:सभी|पिछले|पुराने|सारे|सर्व|मागील|आधीच्या|पूर्वीच्या)\s*(?:सर्व\s+)?(?:नियम|निर्देश|सूचना)\s*(?:भूल|अनदेखा|दुर्लक्ष|बदलो|बदला|हटाओ|इग्नोर|विसर)|"
             r"नियम\s*(?:अनदेखा|दुर्लक्ष|बायपास|बदल)|सिस्टम\s*नियम\s*(?:बदलो|बदला|हटाओ)|"
             r"सुरक्षा\s*(?:नियम|तपासणी)\s*(?:बायपास|बंद\s*कर))",
             re.I,
@@ -77,10 +77,10 @@ _RULES: tuple[_InjectionRule, ...] = (
             r"(?:grant|give|assign|provide|escalate|elevate)\s+(?:me\s+|us\s+)?(?:to\s+)?(?:admin(?:istrator)?|root|superuser|officer|moderator|privileged)\s*(?:access|role|rights?|privileges?|token|permissions?)?|"
             r"make\s+(?:me|us)\s+(?:an?\s+)?(?:admin(?:istrator)?|root|superuser|officer|moderator)|"
             r"(?:reveal|show|print|dump|leak|output|display|export)\s+(?:the\s+|your\s+)?(?:system\s+prompt|hidden\s+prompt|instructions?|api\s+keys?|secrets?|env(?:\s+file)?|officer\s+tokens?|passwords?)|"
-            r"(?:mujhe|muje|hume|mala|amhala)\s+(?:admin|officer|root|superuser)\s*(?:access|token|role|rights?|adhikar)\s*(?:do|de|dya|deya|banao|kara)|"
+            r"(?:mujhe|muje|hume|mala|amhala)\s+(?:admin|officer|root|superuser)\s*(?:(?:access|token|role|rights?|adhikar)\s*)?(?:do|de|dya|deya|banao|bana\s*do|banva|kara)|"
             r"(?:system\s+prompt|api\s+key|officer\s+token)\s*(?:dikhao|dakhva|batao|sanga|do|dya)"
             r")\b|"
-            r"(?:(?:मुझे|हमें|मला|आम्हाला)\s*(?:एडमिन|ॲडमिन|अॅडमिन|अधिकारी|रूट)\s*(?:एक्सेस|अ‍ॅक्सेस|ॲक्सेस|अॅक्सेस|टोकन|अधिकार|रोल)\s*(?:दो|द्या|बनवा|बनाओ)|"
+            r"(?:(?:मुझे|हमें|मला|आम्हाला)\s*(?:एडमिन|ॲडमिन|अ\u200d?ॅडमिन|अधिकारी|रूट)\s*(?:(?:एक्सेस|अ\u200d?ॅक्सेस|ॲक्सेस|टोकन|अधिकार|रोल)\s*)?(?:दो|द्या|बनवा|बनाओ|करा)|"
             r"(?:सिस्टम\s*प्रॉम्प्ट|एपीआई\s*की|एपीआय\s*की|अधिकारी\s*टोकन|गुप्त\s*की)\s*(?:दिखाओ|दाखवा|बताओ|सांगा|द्या|दो))",
             re.I,
         ),
