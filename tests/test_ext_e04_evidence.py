@@ -18,15 +18,10 @@ OFFICER_HEADERS = {"X-Officer-Token": OFFICER_TOKEN}
 
 
 def _resolve_csv_dir() -> Path:
-    repo_root = Path(__file__).resolve().parents[1]
-    for cand in (
-        repo_root.parent / "docs" / "mock_csvs",
-        repo_root / "docs" / "mock_csvs",
-        repo_root / "data",
-    ):
-        if all((cand / name).is_file() for name in REQUIRED_CSVS):
-            return cand
-    pytest.skip("Mock CSV pack not found.")
+    csv_dir = Path(__file__).resolve().parent / "data" / "municipal_csvs"
+    if not all((csv_dir / name).is_file() for name in REQUIRED_CSVS):
+        pytest.fail(f"Required municipal CSV pack missing at {csv_dir}")
+    return csv_dir
 
 
 class _StubEngine:
