@@ -572,8 +572,11 @@
         </div>
         <button onclick="closeDrawer()" class="text-slate-400 hover:text-slate-700 text-xl leading-none px-1">×</button>
       </div>
-      <div id="drBody" class="flex-1 overflow-y-auto p-5 space-y-4 text-[13px]"></div>
-      <div id="ext-officer-ticket-slot" data-ext-slot="officer-ticket" class="hidden border-t border-slate-200 px-5 py-3 space-y-3 bg-white"></div>
+      <!-- Ticket details and extension parts scroll together, so long parts never squeeze out the complaint. -->
+      <div id="drScroll" class="flex-1 min-h-0 overflow-y-auto">
+        <div id="drBody" class="p-5 space-y-4 text-[13px]"></div>
+        <div id="ext-officer-ticket-slot" data-ext-slot="officer-ticket" class="hidden border-t border-slate-200 px-5 py-3 space-y-3 bg-white"></div>
+      </div>
       <div id="drActions" class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2"></div>
     </div>
   </div>
@@ -1110,6 +1113,7 @@
       if (!res.ok) { alert('Unable to load ticket details.'); return; }
       const t = await res.json();
       const isUnclassified = !t.category_id || !t.department_id;
+      if (document.getElementById('drId').textContent !== t.grievance_id) document.getElementById('drScroll').scrollTop = 0;
       document.getElementById('drId').textContent = t.grievance_id;
       document.getElementById('drSub').textContent = isUnclassified
         ? 'Pending manual classification → Unassigned'

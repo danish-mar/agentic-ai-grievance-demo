@@ -88,6 +88,15 @@ def _parse_deps(raw: str | None) -> list[str]:
     return []
 
 
+def _unmet(depends_on: list[str], tasks_by_id: dict[str, dict[str, Any]]) -> list[str]:
+    """Prerequisites still to be finished. A cancelled task will never finish, so nobody waits for it."""
+    return [d for d in depends_on if tasks_by_id.get(d, {}).get("status") not in CLOSED_TASK_STATUSES]
+
+
+def _task_names(task_ids: list[str], tasks_by_id: dict[str, dict[str, Any]], separator: str = ", ") -> str:
+    return separator.join(str(tasks_by_id.get(t, {}).get("title") or t) for t in task_ids)
+
+
 def _format_task(row: Any) -> dict[str, Any]:
     d = dict(row)
     d["depends_on"] = _parse_deps(d.get("depends_on_json"))
@@ -205,9 +214,11 @@ class TaskService:
         graph = {t["task_id"]: t["depends_on"] for t in existing}
         cycle = _detect_cycle(graph, task_id, deps)
         if cycle:
-            raise TaskValidationError(f"Circular task dependency rejected: {' -> '.join(cycle)}")
+            raise TaskValidationError(
+                f"Circular task dependency rejected: {_task_names(cycle, existing_map, ' -> ')}"
+            )
 
-        unmet = [d for d in deps if existing_map[d]["status"] != "DONE"]
+        unmet = _unmet(deps, existing_map)
         status = "BLOCKED" if unmet else "OPEN"
         now_iso = self._now_iso()
         clean_assignee = assignee.strip() or f"{department_id}_officer"
@@ -273,7 +284,7 @@ class TaskService:
         for dep_id in new_deps:
             if dep_id == task_id:
                 raise TaskValidationError(
-                    f"Circular task dependency rejected: {task_id} -> {task_id}"
+                    f"Circular task dependency rejected: {_task_names([task_id, task_id], sib_map, ' -> ')}"
                 )
             if dep_id not in sib_map:
                 raise TaskValidationError(
@@ -283,11 +294,13 @@ class TaskService:
         graph = {t["task_id"]: t["depends_on"] for t in siblings}
         cycle = _detect_cycle(graph, task_id, new_deps)
         if cycle:
-            raise TaskValidationError(f"Circular task dependency rejected: {' -> '.join(cycle)}")
+            raise TaskValidationError(
+                f"Circular task dependency rejected: {_task_names(cycle, sib_map, ' -> ')}"
+            )
 
-        unmet = [d for d in new_deps if sib_map[d]["status"] != "DONE"]
+        unmet = _unmet(new_deps, sib_map)
         new_status = task["status"]
-        if task["status"] == "OPEN" and unmet:
+        if task["status"] in {"OPEN", "IN_PROGRESS"} and unmet:
             new_status = "BLOCKED"
         elif task["status"] == "BLOCKED" and not unmet:
             new_status = "OPEN"
@@ -353,17 +366,21 @@ class TaskService:
         siblings = self.list_tasks(grievance_id, conn=conn)
         sib_map = {t["task_id"]: t for t in siblings}
 
-        if target in {"IN_PROGRESS", "DONE"}:
-            unmet = [d for d in task["depends_on"] if sib_map.get(d, {}).get("status") != "DONE"]
-            if unmet:
-                raise TaskValidationError(
-                    f"Task {task_id} is blocked by unfinished prerequisite(s): {', '.join(unmet)}"
-                )
+        unmet = _unmet(task["depends_on"], sib_map)
+        if unmet and (target in {"IN_PROGRESS", "DONE"} or (target == "OPEN" and task["status"] == "BLOCKED")):
+            raise TaskValidationError(
+                f"\"{task['title']}\" is blocked by unfinished prerequisite(s): {_task_names(unmet, sib_map)}"
+            )
+        if unmet and target == "OPEN":
+            # Reopened or unfrozen while an earlier task is unfinished: it still has to wait.
+            target = "BLOCKED"
 
         now_iso = self._now_iso()
         frozen_reason = None if unfreeze and target != "FROZEN" else task.get("frozen_reason")
         merged_notes = notes.strip() if notes.strip() else task.get("notes")
         unblocked_ids: list[str] = []
+        reblocked_ids: list[str] = []
+        after = {**sib_map, task_id: {**task, "status": target}}
 
         try:
             conn.execute(
@@ -374,23 +391,21 @@ class TaskService:
                 """,
                 (target, frozen_reason, merged_notes, now_iso, task_id),
             )
-            if target == "DONE":
-                for sib in siblings:
-                    if sib["task_id"] == task_id or sib["status"] != "BLOCKED":
-                        continue
-                    deps = sib["depends_on"]
-                    if not deps:
-                        continue
-                    all_done = all(
-                        (target == "DONE" if d == task_id else sib_map.get(d, {}).get("status") == "DONE")
-                        for d in deps
-                    )
-                    if all_done:
-                        conn.execute(
-                            "UPDATE ticket_tasks SET status = 'OPEN', updated_at = ? WHERE task_id = ?",
-                            (now_iso, sib["task_id"]),
-                        )
-                        unblocked_ids.append(sib["task_id"])
+            for sib in siblings:
+                if sib["task_id"] == task_id or task_id not in sib["depends_on"]:
+                    continue
+                must_wait = bool(_unmet(sib["depends_on"], after))
+                if sib["status"] == "BLOCKED" and not must_wait:
+                    sib_status, changed_ids = "OPEN", unblocked_ids
+                elif sib["status"] in {"OPEN", "IN_PROGRESS"} and must_wait:
+                    sib_status, changed_ids = "BLOCKED", reblocked_ids
+                else:
+                    continue
+                conn.execute(
+                    "UPDATE ticket_tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                    (sib_status, now_iso, sib["task_id"]),
+                )
+                changed_ids.append(sib["task_id"])
 
             conn.execute(
                 """
@@ -400,7 +415,8 @@ class TaskService:
                 (
                     grievance_id,
                     f"[officer={officer_id}] Task {task_id}: {task['status']} -> {target}"
-                    + (f" (unblocked: {', '.join(unblocked_ids)})" if unblocked_ids else ""),
+                    + (f" (unblocked: {', '.join(unblocked_ids)})" if unblocked_ids else "")
+                    + (f" (blocked again: {', '.join(reblocked_ids)})" if reblocked_ids else ""),
                     now_iso,
                 ),
             )
@@ -412,6 +428,7 @@ class TaskService:
         updated = self.get_task(task_id, conn=conn)
         assert updated is not None
         updated["unblocked_task_ids"] = unblocked_ids
+        updated["reblocked_task_ids"] = reblocked_ids
         return updated
 
     def transfer_task(
@@ -588,7 +605,7 @@ class TaskService:
         if not blocking:
             return ClosureGateResult(allowed=True)
         ids = tuple(t["task_id"] for t in blocking)
-        summary = ", ".join(f"{t['task_id']} ({t['status']})" for t in blocking)
+        summary = ", ".join(f"{t['title']} [{t['task_id']}] ({t['status']})" for t in blocking)
         return ClosureGateResult(
             allowed=False,
             reasons=(f"Unfinished required task(s): {summary}",),

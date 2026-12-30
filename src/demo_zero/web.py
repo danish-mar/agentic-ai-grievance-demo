@@ -170,6 +170,8 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
 
     @app.errorhandler(413)
     def too_large(_err):
+        if request.path.startswith("/api/operations/"):
+            return jsonify({"error": "These photos are too large. Each photo can be up to 5 MB."}), 413
         return jsonify({"error": "Audio file too large (max 10 MB)."}), 413
 
     @app.after_request
