@@ -125,19 +125,40 @@
       "</tbody>" +
       "</table>" +
       "</div>" +
-      '<div class="rounded-xl border border-slate-200 bg-white p-4 space-y-3">' +
-      '<div>' +
-      '<div class="text-[13px] font-semibold text-slate-900">Validate &amp; Activate Policy Snapshot (Zero Restart)</div>' +
-      '<div class="text-[12px] text-slate-500">Paste a JSON snapshot with <code>version_id</code>, <code>departments</code>, <code>categories</code>, <code>local_rules</code>, and <code>fields</code>. Invalid snapshots are rejected without modifying the active policy.</div>' +
+      '<div class="rounded-xl border border-slate-200 bg-white p-4 space-y-4">' +
+      "<div>" +
+      '<div class="text-[13px] font-semibold text-slate-900">Upload &amp; Activate Policy CSVs (Zero Restart)</div>' +
+      '<div class="text-[12px] text-slate-500">Pick all 4 CSV files from a policy folder (e.g. <code>V2</code>, <code>V3</code>, <code>V4</code>, or test <code>invalid_V3</code>). Invalid packs are rejected without modifying the active policy.</div>' +
       "</div>" +
-      '<textarea data-d5-json rows="6" placeholder=\'{"version_id":"V4","departments":[...],"categories":[...],"local_rules":[...],"fields":[...]}\' class="w-full rounded-lg border border-slate-300 bg-slate-50 p-2.5 font-mono text-[12px] text-slate-800 focus:border-slate-500 focus:bg-white focus:outline-none"></textarea>' +
+      '<label class="block text-[11.5px] font-semibold text-slate-700">Policy Version ID' +
+      '<input data-d5-version type="text" placeholder="e.g. V2, V3, V4" class="mt-1 w-full sm:w-56 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 font-mono text-[12px] text-slate-800 focus:border-slate-500 focus:bg-white focus:outline-none" />' +
+      "</label>" +
+      '<div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">' +
+      '<label class="block rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11.5px] font-semibold text-slate-700">department_directory.csv' +
+      '<input data-d5-csv="departments" type="file" accept=".csv,text/csv" class="mt-1.5 block w-full text-[11px] font-normal text-slate-600" />' +
+      "</label>" +
+      '<label class="block rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11.5px] font-semibold text-slate-700">grievance_category_master.csv' +
+      '<input data-d5-csv="categories" type="file" accept=".csv,text/csv" class="mt-1.5 block w-full text-[11px] font-normal text-slate-600" />' +
+      "</label>" +
+      '<label class="block rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11.5px] font-semibold text-slate-700">local_rules.csv' +
+      '<input data-d5-csv="local_rules" type="file" accept=".csv,text/csv" class="mt-1.5 block w-full text-[11px] font-normal text-slate-600" />' +
+      "</label>" +
+      '<label class="block rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-[11.5px] font-semibold text-slate-700">fields.csv' +
+      '<input data-d5-csv="fields" type="file" accept=".csv,text/csv" class="mt-1.5 block w-full text-[11px] font-normal text-slate-600" />' +
+      "</label>" +
+      "</div>" +
       '<div class="flex flex-wrap items-center gap-2">' +
-      '<button type="button" data-d5-activate class="rounded-lg bg-slate-900 px-3.5 py-1.5 text-[12px] font-semibold text-white hover:bg-slate-800">' +
-      "Validate &amp; Activate" +
-      "</button>" +
+      '<button type="button" data-d5-activate-csv class="rounded-lg bg-slate-900 px-4 py-1.5 text-[12px] font-semibold text-white hover:bg-slate-800">Validate &amp; Activate CSVs</button>' +
       '<span data-d5-status class="text-[12px] text-slate-500"></span>' +
       "</div>" +
       '<div data-d5-feedback class="hidden"></div>' +
+      '<details class="pt-1 border-t border-slate-100">' +
+      '<summary class="cursor-pointer select-none text-[11.5px] font-medium text-slate-500 hover:text-slate-800">Advanced: paste raw JSON snapshot instead</summary>' +
+      '<div class="mt-2.5 space-y-2">' +
+      '<textarea data-d5-json rows="5" placeholder=\'{"version_id":"V4","departments":[...],"categories":[...],"local_rules":[...],"fields":[...]}\' class="w-full rounded-lg border border-slate-300 bg-slate-50 p-2.5 font-mono text-[12px] text-slate-800 focus:border-slate-500 focus:bg-white focus:outline-none"></textarea>' +
+      '<button type="button" data-d5-activate class="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-[12px] font-semibold text-slate-700 hover:bg-slate-50">Activate JSON</button>' +
+      "</div>" +
+      "</details>" +
       "</div>" +
       "</div>";
 
@@ -149,15 +170,171 @@
     }
 
     const activateBtn = container.querySelector("[data-d5-activate]");
+    const activateCsvBtn = container.querySelector("[data-d5-activate-csv]");
+    const versionInput = container.querySelector("[data-d5-version]");
     const jsonBox = container.querySelector("[data-d5-json]");
     const statusEl = container.querySelector("[data-d5-status]");
     const feedbackEl = container.querySelector("[data-d5-feedback]");
+
+    function parseCsvWithBom(rawText) {
+      const text = String(rawText || "").replace(/^\uFEFF/, "");
+      const rows = [];
+      let row = [];
+      let field = "";
+      let inQuotes = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        const next = text[i + 1];
+        if (inQuotes) {
+          if (ch === '"' && next === '"') {
+            field += '"';
+            i++;
+          } else if (ch === '"') {
+            inQuotes = false;
+          } else {
+            field += ch;
+          }
+        } else {
+          if (ch === '"') {
+            inQuotes = true;
+          } else if (ch === ",") {
+            row.push(field);
+            field = "";
+          } else if (ch === "\r" && next === "\n") {
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = "";
+            i++;
+          } else if (ch === "\n" || ch === "\r") {
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = "";
+          } else {
+            field += ch;
+          }
+        }
+      }
+      if (field.length || row.length) {
+        row.push(field);
+        rows.push(row);
+      }
+      if (!rows.length) return [];
+      const headers = rows[0].map(function (h) {
+        return String(h || "").trim();
+      });
+      const out = [];
+      for (let r = 1; r < rows.length; r++) {
+        const vals = rows[r];
+        if (!vals.some(function (v) { return String(v || "").trim() !== ""; })) continue;
+        const obj = {};
+        headers.forEach(function (h, idx) {
+          if (h) obj[h] = vals[idx] !== undefined ? String(vals[idx]).trim() : "";
+        });
+        out.push(obj);
+      }
+      return out;
+    }
+
+    async function submitSnapshot(parsed, triggerBtn) {
+      if (!statusEl || !feedbackEl) return;
+      feedbackEl.classList.add("hidden");
+      feedbackEl.innerHTML = "";
+      if (triggerBtn) triggerBtn.disabled = true;
+      statusEl.textContent = "Validating & activating…";
+      try {
+        const res = await Ext.api("/api/governance/policies/activate", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify(parsed),
+        });
+        if (ctx.isStale()) return;
+        feedbackEl.className =
+          "rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[12px] text-emerald-800";
+        feedbackEl.innerHTML =
+          "<strong>Activated " +
+          esc(res.version_id) +
+          "</strong> — " +
+          esc(res.departments_upserted ?? 0) +
+          " depts, " +
+          esc(res.categories_upserted ?? 0) +
+          " categories, " +
+          esc(res.open_tickets_reevaluated ?? 0) +
+          " open checked (" +
+          esc(res.open_tickets_updated ?? 0) +
+          " updated, " +
+          esc(res.held_tickets_preserved ?? 0) +
+          " held preserved)." +
+          (res.reloaded_categories ? " Classifier reloaded live." : "");
+        feedbackEl.classList.remove("hidden");
+        statusEl.textContent = "Done.";
+        if (ctx && typeof ctx.refresh === "function") {
+          setTimeout(function () {
+            if (!ctx.isStale()) ctx.refresh();
+          }, 300);
+        }
+      } catch (err) {
+        if (ctx.isStale()) return;
+        const vErrs =
+          err && err.data && Array.isArray(err.data.validation_errors)
+            ? err.data.validation_errors
+            : [];
+        let html =
+          "<strong>Rejected:</strong> " +
+          esc(err && err.message ? err.message : String(err));
+        if (vErrs.length) {
+          html +=
+            '<ul class="mt-1.5 list-disc pl-5 space-y-0.5">' +
+            vErrs
+              .map(function (item) {
+                return "<li>" + esc(item) + "</li>";
+              })
+              .join("") +
+            "</ul>";
+        }
+        feedbackEl.className =
+          "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
+        feedbackEl.innerHTML = html;
+        feedbackEl.classList.remove("hidden");
+        statusEl.textContent = "Active policy unchanged.";
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    }
+
+    if (activateCsvBtn && statusEl && feedbackEl) {
+      activateCsvBtn.addEventListener("click", async function () {
+        const versionId = ((versionInput && versionInput.value) || "").trim();
+        if (!versionId) {
+          feedbackEl.className =
+            "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
+          feedbackEl.innerHTML = "Please enter a Policy Version ID (e.g. V2, V3, V4).";
+          feedbackEl.classList.remove("hidden");
+          return;
+        }
+        const payload = { version_id: versionId, source_label: "csv-upload" };
+        const keys = ["departments", "categories", "local_rules", "fields"];
+        for (const k of keys) {
+          const inp = container.querySelector('[data-d5-csv="' + k + '"]');
+          const file = inp && inp.files && inp.files[0];
+          if (!file) {
+            feedbackEl.className =
+              "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
+            feedbackEl.innerHTML = "Please select all 4 CSV files (missing <code>" + esc(k) + "</code>).";
+            feedbackEl.classList.remove("hidden");
+            return;
+          }
+          payload[k] = parseCsvWithBom(await file.text());
+        }
+        await submitSnapshot(payload, activateCsvBtn);
+      });
+    }
 
     if (activateBtn && jsonBox && statusEl && feedbackEl) {
       activateBtn.addEventListener("click", async function () {
         feedbackEl.classList.add("hidden");
         feedbackEl.innerHTML = "";
-
         let parsed = null;
         try {
           parsed = JSON.parse(jsonBox.value || "");
@@ -175,67 +352,7 @@
           feedbackEl.classList.remove("hidden");
           return;
         }
-
-        activateBtn.disabled = true;
-        statusEl.textContent = "Validating & activating…";
-        try {
-          const res = await Ext.api("/api/governance/policies/activate", {
-            method: "POST",
-            headers: authHeaders(),
-            body: JSON.stringify(parsed),
-          });
-          if (ctx.isStale()) return;
-          feedbackEl.className =
-            "rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[12px] text-emerald-800";
-          feedbackEl.innerHTML =
-            "<strong>Activated " +
-            esc(res.version_id) +
-            "</strong> — " +
-            esc(res.departments_upserted ?? 0) +
-            " depts, " +
-            esc(res.categories_upserted ?? 0) +
-            " categories, " +
-            esc(res.open_tickets_reevaluated ?? 0) +
-            " open checked (" +
-            esc(res.open_tickets_updated ?? 0) +
-            " updated, " +
-            esc(res.held_tickets_preserved ?? 0) +
-            " held preserved)." +
-            (res.reloaded_categories ? " Classifier reloaded live." : "");
-          feedbackEl.classList.remove("hidden");
-          statusEl.textContent = "Done.";
-          if (ctx && typeof ctx.refresh === "function") {
-            setTimeout(function () {
-              if (!ctx.isStale()) ctx.refresh();
-            }, 300);
-          }
-        } catch (err) {
-          if (ctx.isStale()) return;
-          const vErrs =
-            err && err.data && Array.isArray(err.data.validation_errors)
-              ? err.data.validation_errors
-              : [];
-          let html =
-            "<strong>Rejected:</strong> " +
-            esc(err && err.message ? err.message : String(err));
-          if (vErrs.length) {
-            html +=
-              '<ul class="mt-1.5 list-disc pl-5 space-y-0.5">' +
-              vErrs
-                .map(function (item) {
-                  return "<li>" + esc(item) + "</li>";
-                })
-                .join("") +
-              "</ul>";
-          }
-          feedbackEl.className =
-            "rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700";
-          feedbackEl.innerHTML = html;
-          feedbackEl.classList.remove("hidden");
-          statusEl.textContent = "Active policy unchanged.";
-        } finally {
-          activateBtn.disabled = false;
-        }
+        await submitSnapshot(parsed, activateBtn);
       });
     }
   }

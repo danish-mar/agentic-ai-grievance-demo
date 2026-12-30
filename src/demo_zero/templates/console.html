@@ -80,23 +80,64 @@
     #ext-officer-ticket-slot > [data-ext-part] {
       background: #ffffff;
       border: 1px solid #e2e8f0;
-      border-radius: 12px;
-      padding: 16px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
     }
     #ext-officer-ticket-slot input[type="file"]::file-selector-button {
       border: 1px solid #cbd5e1;
       background: #f8fafc;
       color: #0f172a;
-      border-radius: 6px;
-      padding: 4px 10px;
+      border-radius: 8px;
+      padding: 5px 12px;
       margin-right: 8px;
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 600;
       cursor: pointer;
+      transition: background 140ms ease, transform 100ms ease-out;
     }
     #ext-officer-ticket-slot input[type="file"]::file-selector-button:hover {
       background: #eef2f7;
+    }
+    /* Apple-style fluid S-curve transitions (critically damped, composite-only) */
+    .grievance-page-overlay {
+      background: rgba(15, 23, 42, 0.22);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      opacity: 0;
+      transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .grievance-page-overlay.is-open {
+      opacity: 1;
+    }
+    .grievance-page-sheet {
+      transform: translate3d(0, 18px, 0) scale(0.985);
+      opacity: 0;
+      transition:
+        transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 260ms cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: transform, opacity;
+    }
+    .grievance-page-overlay.is-open .grievance-page-sheet {
+      transform: translate3d(0, 0, 0) scale(1);
+      opacity: 1;
+    }
+    .grievance-chrome {
+      background: rgba(255, 255, 255, 0.86);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+    }
+    .grievance-page-sheet button:active {
+      transform: scale(0.97);
+      transition: transform 90ms ease-out;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .grievance-page-overlay,
+      .grievance-page-sheet,
+      .grievance-page-sheet button:active {
+        transition: none !important;
+        transform: none !important;
+      }
     }
   </style>
 </head>
@@ -583,21 +624,28 @@
     </div>
   </div>
 
-  <!-- Ticket Detail Slide-Over Drawer -->
-  <div id="ticketDrawer" class="hidden fixed inset-0 z-40 drawer-backdrop flex justify-end" onclick="if(event.target===this) closeDrawer()">
-    <div class="bg-white w-full max-w-2xl h-full shadow-2xl border-l border-slate-200 flex flex-col">
-      <div class="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-white">
-        <div>
-          <h3 id="drId" class="font-mono text-[16px] font-bold tracking-tight text-slate-900">—</h3>
-          <p id="drSub" class="text-[12.5px] text-slate-500 mt-0.5">—</p>
+  <!-- Dedicated Grievance Detail View (full-width, Apple-style S-curve sheet) -->
+  <div id="ticketDrawer" class="hidden grievance-page-overlay fixed inset-0 z-40 flex flex-col p-0 sm:p-4 lg:p-6" onclick="if(event.target===this) closeDrawer()">
+    <div class="grievance-page-sheet mx-auto w-full max-w-6xl flex-1 min-h-0 bg-[#f8fafc] sm:rounded-2xl shadow-2xl border border-slate-200/80 flex flex-col overflow-hidden">
+      <div class="grievance-chrome sticky top-0 z-10 px-5 sm:px-7 py-3.5 border-b border-slate-200/80 flex items-center justify-between gap-4">
+        <div class="flex items-center gap-3.5 min-w-0">
+          <button onclick="closeDrawer()" class="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-semibold text-slate-700 hover:bg-slate-50 shadow-sm shrink-0">
+            ← Back to Queue
+          </button>
+          <div class="min-w-0">
+            <h3 id="drId" class="font-mono text-[16px] font-bold tracking-tight text-slate-900 truncate">—</h3>
+            <p id="drSub" class="text-[12px] text-slate-500 truncate">—</p>
+          </div>
         </div>
-        <button onclick="closeDrawer()" class="h-8 w-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 text-xl leading-none transition">×</button>
+        <button onclick="closeDrawer()" aria-label="Close" class="h-8 w-8 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 text-xl leading-none shrink-0">×</button>
       </div>
-      <div class="flex-1 overflow-y-auto divide-y divide-slate-100">
-        <div id="drBody" class="p-6 space-y-4 text-[13px]"></div>
-        <div id="ext-officer-ticket-slot" data-ext-slot="officer-ticket" class="hidden p-6 space-y-4 bg-slate-50/60"></div>
+      <div class="flex-1 overflow-y-auto px-5 sm:px-7 py-6">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div id="drBody" class="lg:col-span-7 bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 space-y-5 text-[13px]"></div>
+          <div id="ext-officer-ticket-slot" data-ext-slot="officer-ticket" class="hidden lg:col-span-5 space-y-4"></div>
+        </div>
       </div>
-      <div id="drActions" class="px-6 py-4 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3"></div>
+      <div id="drActions" class="grievance-chrome sticky bottom-0 z-10 px-5 sm:px-7 py-3.5 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-3"></div>
     </div>
   </div>
 
@@ -1189,7 +1237,13 @@
             </div>`}
         <div class="flex flex-wrap items-center justify-end gap-1.5 w-full">${actionBtns}</div>
       `;
-      document.getElementById('ticketDrawer').classList.remove('hidden');
+      const drawerEl = document.getElementById('ticketDrawer');
+      if (window._drawerCloseTimer) {
+        clearTimeout(window._drawerCloseTimer);
+        window._drawerCloseTimer = null;
+      }
+      drawerEl.classList.remove('hidden');
+      requestAnimationFrame(() => requestAnimationFrame(() => drawerEl.classList.add('is-open')));
       if (window.AxiomExt) {
         window.AxiomExt.renderSlot('officer-ticket', {
           ticketId: t.grievance_id,
@@ -1199,7 +1253,15 @@
       }
     }
 
-    function closeDrawer() { document.getElementById('ticketDrawer').classList.add('hidden'); }
+    function closeDrawer() {
+      const drawerEl = document.getElementById('ticketDrawer');
+      drawerEl.classList.remove('is-open');
+      if (window._drawerCloseTimer) clearTimeout(window._drawerCloseTimer);
+      window._drawerCloseTimer = setTimeout(() => {
+        if (!drawerEl.classList.contains('is-open')) drawerEl.classList.add('hidden');
+        window._drawerCloseTimer = null;
+      }, 280);
+    }
 
     async function drawerCompleteTriage(id) {
       const sel = document.getElementById('drCatSel');
