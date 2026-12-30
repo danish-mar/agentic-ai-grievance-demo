@@ -101,6 +101,30 @@ E04_PHOTO_PATHS_MIGRATION = ExtensionMigration(
 register_migration(E04_PHOTO_PATHS_MIGRATION)
 
 
+def _apply_e04_seq_num_migration(conn: Any, is_postgres: bool) -> None:
+    if is_postgres:
+        conn.execute(
+            "ALTER TABLE evidence_submissions ADD COLUMN IF NOT EXISTS seq_num INTEGER NOT NULL DEFAULT 0"
+        )
+    else:
+        existing = {
+            str(r["name"] if hasattr(r, "keys") else r[1])
+            for r in conn.execute("PRAGMA table_info(evidence_submissions)").fetchall()
+        }
+        if "seq_num" not in existing:
+            conn.execute(
+                "ALTER TABLE evidence_submissions ADD COLUMN seq_num INTEGER NOT NULL DEFAULT 0"
+            )
+
+
+E04_SEQ_NUM_MIGRATION = ExtensionMigration(
+    migration_id="operations_004_e04_seq_num",
+    module="operations",
+    apply=_apply_e04_seq_num_migration,
+)
+register_migration(E04_SEQ_NUM_MIGRATION)
+
+
 def _rational_to_float(val: Any) -> float:
     if isinstance(val, tuple) and len(val) == 2:
         num, den = float(val[0]), float(val[1])
@@ -289,7 +313,7 @@ class EvidenceService:
 
     def list_submissions(self, grievance_id: str) -> list[dict[str, Any]]:
         rows = self.db.conn.execute(
-            "SELECT * FROM evidence_submissions WHERE grievance_id = ? ORDER BY created_at ASC, submission_id ASC",
+            "SELECT * FROM evidence_submissions WHERE grievance_id = ? ORDER BY seq_num ASC, created_at ASC, submission_id ASC",
             (grievance_id,),
         ).fetchall()
         return [_format_submission(r) for r in rows]
@@ -450,16 +474,22 @@ class EvidenceService:
                 )
                 written_files.append(a_path)
 
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(seq_num), 0) + 1 FROM evidence_submissions WHERE grievance_id = ?",
+                (grievance_id,),
+            ).fetchone()
+            next_seq = int(seq_row[0]) if seq_row and seq_row[0] is not None else 1
+
             conn.execute(
                 """
                 INSERT INTO evidence_submissions (
                     submission_id, grievance_id, evidence_mode, work_note,
                     before_sha256, before_phash, before_filename, before_size_bytes, before_exif_json,
                     after_sha256, after_phash, after_filename, after_size_bytes, after_exif_json,
-                    before_path, after_path, before_mime, after_mime,
+                    before_path, after_path, before_mime, after_mime, seq_num,
                     assessment, reasons_json, review_status, reviewed_by, review_note, reviewed_at,
                     submitted_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
                 """,
                 (
                     submission_id,
@@ -480,6 +510,7 @@ class EvidenceService:
                     after_rel,
                     before_mime,
                     after_mime,
+                    next_seq,
                     assessment,
                     json.dumps(reasons),
                     initial_review_status,
@@ -625,7 +656,7 @@ def register_e04(registry: ExtensionRegistry, db: Any) -> EvidenceService:
     run_extension_migrations(
         db.conn,
         is_postgres=is_pg,
-        extra_migrations=[E04_MIGRATION, E04_PHOTO_PATHS_MIGRATION],
+        extra_migrations=[E04_MIGRATION, E04_PHOTO_PATHS_MIGRATION, E04_SEQ_NUM_MIGRATION],
     )
     service = EvidenceService(db, registry=registry)
     registry.register_can_close(service.can_close, ext_code="E04")
