@@ -167,7 +167,7 @@
       '<path data-d5-pipe="local_rules" class="d5-pipe" d="" />' +
       '<path data-d5-pipe="fields" class="d5-pipe" d="" />' +
       "</svg>" +
-      '<div class="relative z-[2] grid grid-cols-2 md:grid-cols-4 gap-3">' +
+      '<div class="relative z-[2] grid grid-cols-2 gap-6 max-w-2xl mx-auto">' +
       '<label data-d5-card="departments" class="d5-drop-card block text-slate-200">' +
       '<input data-d5-csv="departments" type="file" accept=".csv,text/csv" class="hidden" />' +
       '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">departments.csv</span><span data-d5-badge="departments" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
@@ -178,18 +178,8 @@
       '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">categories.csv</span><span data-d5-badge="categories" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
       '<div data-d5-meta="categories" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
       "</label>" +
-      '<label data-d5-card="local_rules" class="d5-drop-card block text-slate-200">' +
-      '<input data-d5-csv="local_rules" type="file" accept=".csv,text/csv" class="hidden" />' +
-      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">local_rules.csv</span><span data-d5-badge="local_rules" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
-      '<div data-d5-meta="local_rules" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
-      "</label>" +
-      '<label data-d5-card="fields" class="d5-drop-card block text-slate-200">' +
-      '<input data-d5-csv="fields" type="file" accept=".csv,text/csv" class="hidden" />' +
-      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">fields.csv</span><span data-d5-badge="fields" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
-      '<div data-d5-meta="fields" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
-      "</label>" +
       "</div>" +
-      '<div class="h-12 hidden sm:block"></div>' +
+      '<div class="h-10 hidden sm:block"></div>' +
       '<div data-d5-core class="d5-brew-core text-center">' +
       '<div data-d5-liquid class="d5-liquid"></div>' +
       '<div class="d5-bubbles">' +
@@ -202,8 +192,21 @@
       '<div class="relative z-[2] space-y-1">' +
       '<div class="text-[10.5px] font-mono font-bold uppercase tracking-widest text-emerald-300">RAG · Policy Core</div>' +
       '<div data-d5-stage class="font-mono text-[12px] font-semibold text-white">Waiting for 4 CSV pipes (0/4)</div>' +
-      '<div class="text-[10px] font-mono text-slate-400">All 4 flow downward → validate → brew live</div>' +
+      '<div class="text-[10px] font-mono text-slate-400">2 top + 2 bottom conduits → validate → brew live</div>' +
       "</div>" +
+      "</div>" +
+      '<div class="h-10 hidden sm:block"></div>' +
+      '<div class="relative z-[2] grid grid-cols-2 gap-6 max-w-2xl mx-auto">' +
+      '<label data-d5-card="local_rules" class="d5-drop-card block text-slate-200">' +
+      '<input data-d5-csv="local_rules" type="file" accept=".csv,text/csv" class="hidden" />' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">local_rules.csv</span><span data-d5-badge="local_rules" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
+      '<div data-d5-meta="local_rules" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
+      "</label>" +
+      '<label data-d5-card="fields" class="d5-drop-card block text-slate-200">' +
+      '<input data-d5-csv="fields" type="file" accept=".csv,text/csv" class="hidden" />' +
+      '<div class="flex items-center justify-between gap-1.5"><span class="font-mono text-[10.5px] font-bold truncate">fields.csv</span><span data-d5-badge="fields" class="text-[9.5px] font-mono text-slate-400 shrink-0">DROP</span></div>' +
+      '<div data-d5-meta="fields" class="mt-1 text-[10px] text-slate-400 truncate">Click or drop CSV</div>' +
+      "</label>" +
       "</div>" +
       "</div>" +
       '<div class="space-y-1.5">' +
@@ -357,20 +360,26 @@
       if (!svgRect.width || !svgRect.height) return;
       const coreRect = coreEl.getBoundingClientRect();
       const coreTop = coreRect.top - svgRect.top;
+      const coreBottom = coreRect.bottom - svgRect.top;
       const coreLeft = coreRect.left - svgRect.left;
       const coreWidth = coreRect.width;
-      const slots = [0.2, 0.4, 0.6, 0.8];
-      csvKeys.forEach(function (k, idx) {
+      const cfg = {
+        departments: { edge: "top", slot: 0.3 },
+        categories: { edge: "top", slot: 0.7 },
+        local_rules: { edge: "bottom", slot: 0.3 },
+        fields: { edge: "bottom", slot: 0.7 },
+      };
+      csvKeys.forEach(function (k) {
         const card = container.querySelector('[data-d5-card="' + k + '"]');
         const pipe = container.querySelector('[data-d5-pipe="' + k + '"]');
         if (!card || !pipe) return;
         const r = card.getBoundingClientRect();
+        const c = cfg[k];
         const x1 = r.left + r.width / 2 - svgRect.left;
-        const y1 = r.bottom - svgRect.top;
-        const x2 = coreLeft + coreWidth * slots[idx];
-        const y2 = coreTop;
+        const y1 = (c.edge === "top" ? r.bottom : r.top) - svgRect.top;
+        const x2 = coreLeft + coreWidth * c.slot;
+        const y2 = c.edge === "top" ? coreTop : coreBottom;
         const midY = (y1 + y2) / 2;
-        // Crisp modern Brewing-Stand orthogonal-rounded conduit
         pipe.setAttribute(
           "d",
           "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
