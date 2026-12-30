@@ -18,6 +18,8 @@ from .config import Settings
 from .db import GrievanceDB, InvalidStatusTransitionError, allowed_transitions_for
 from .decision import DecisionEngine, build_decision_engine
 from .embeddings import EmbeddingProvider
+from .extensions import ExtensionRegistry
+from .extensions.http import ExtensionAppContext, register_extension_blueprints
 from .intake import IntakeIncompleteError, XKiroIntake
 from .observability import TraceRecorder, mask_value, redact_unrelated_ticket_refs
 from .policy import scrub_pii
@@ -858,6 +860,17 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
                 },
             }
         )
+
+    ext_ctx = ExtensionAppContext(
+        db=db,
+        lock=lock,
+        settings=settings,
+        registry=ExtensionRegistry(),
+        require_officer=_require_officer,
+        authenticated_officer=_authenticated_officer,
+        require_ticket_or_officer=_require_ticket_or_officer,
+    )
+    register_extension_blueprints(app, ext_ctx)
 
     return app
 
