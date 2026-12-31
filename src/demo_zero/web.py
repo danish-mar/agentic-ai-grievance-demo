@@ -203,8 +203,27 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
         database_url=settings.database_url,
         vector_store=vector_store,
     )
-    seeded = db.seed_from_csvs(settings.csv_dir)
-    db.ensure_embeddings()
+    def _should_auto_seed() -> bool:
+        env_flag = os.getenv("AUTO_SEED_ON_START", "true").strip().lower()
+        if env_flag in {"0", "false", "no", "off"}:
+            return False
+        try:
+            row = db.conn.execute(
+                "SELECT summary_json FROM policy_versions ORDER BY activated_at DESC, version_id DESC LIMIT 1"
+            ).fetchone()
+            if row and row[0]:
+                summ = json.loads(str(row[0]))
+                if str(summ.get("event") or "").upper() == "CLEAR_ALL":
+                    return False
+        except Exception:
+            pass
+        return True
+
+    if _should_auto_seed():
+        seeded = db.seed_from_csvs(settings.csv_dir)
+        db.ensure_embeddings()
+    else:
+        seeded = {"departments": 0, "categories": 0, "history": 0, "skipped": 1}
     categories = db.get_categories()
     known_areas = db.get_known_localities()
     lock = threading.Lock()
@@ -996,10 +1015,27 @@ def create_app(settings: Settings | None = None, decision_engine_override: Decis
             account_store=account_store,
         )
     )
+    def _refresh_reference_cache() -> None:
+        fresh_cats = db.get_categories()
+        if isinstance(categories, list):
+            categories[:] = fresh_cats
+        elif isinstance(categories, dict):
+            categories.clear()
+            categories.update(fresh_cats)
+        fresh_areas = db.get_known_localities()
+        if isinstance(known_areas, list):
+            known_areas[:] = fresh_areas
+        elif isinstance(known_areas, set):
+            known_areas.clear()
+            known_areas.update(fresh_areas)
+
     app.register_blueprint(
         create_admin_officers_blueprint(
             account_store=account_store,
             authenticated_officer=_authenticated_officer,
+            db=db,
+            csv_dir=settings.csv_dir,
+            on_reseed=_refresh_reference_cache,
         )
     )
     from .exports import create_export_blueprint

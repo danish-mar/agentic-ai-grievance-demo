@@ -12,48 +12,105 @@
   function renderVersionRows(versions) {
     if (!versions || !versions.length) {
       return (
-        '<tr><td colspan="6" class="px-3 py-3 text-[12px] text-slate-500 text-center">' +
-        "No live policy versions activated yet." +
+        '<tr><td colspan="7" class="px-4 py-5 text-[12px] text-slate-500 text-center">' +
+        "No live policy or seed versions recorded yet." +
         "</td></tr>"
       );
     }
     return versions
-      .map(function (v) {
+      .map(function (v, idx) {
         const s = v.summary && typeof v.summary === "object" ? v.summary : {};
-        const isActive = String(v.status || "").toUpperCase() === "ACTIVE";
+        const status = String(v.status || "UNKNOWN").toUpperCase();
+        const eventType = String(s.event || "").toUpperCase();
+        const isActive = status === "ACTIVE";
+        const isReset = status === "RESET" || eventType === "RESET_LIVE" || eventType === "CLEAR_ALL";
+        const isSeed = eventType === "SEED";
+        const isFirst = idx === 0;
+        const isLast = idx === versions.length - 1;
+
         const badgeCls = isActive
           ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-          : "bg-slate-50 text-slate-600 border-slate-200";
+          : isReset
+            ? "bg-red-50 text-red-700 border-red-200"
+            : isSeed
+              ? "bg-teal-50 text-teal-700 border-teal-200"
+              : "bg-slate-50 text-slate-600 border-slate-200";
+        const badgeLabel = isActive ? "ACTIVE" : isReset ? (eventType === "CLEAR_ALL" ? "CLEARED" : "RESET") : isSeed ? "SEED" : status;
+
+        const nodeCls = isActive
+          ? "bg-emerald-500 ring-4 ring-emerald-100 border-emerald-600"
+          : isReset
+            ? "bg-white border-2 border-red-500"
+            : isSeed
+              ? "bg-teal-500 border-teal-600"
+              : "bg-slate-400 border-slate-500";
+
+        let countsHtml = "-";
+        let ticketsHtml = "-";
+        if (eventType === "CLEAR_ALL") {
+          countsHtml = "Full wipe (incl. seeds)";
+          ticketsHtml = esc(s.deleted_tickets ?? 0) + " deleted · " + esc((s.cleared_qdrant_collections || []).length) + " qdrant";
+        } else if (eventType === "RESET_LIVE") {
+          countsHtml = "Live reset";
+          ticketsHtml = esc(s.deleted_tickets ?? 0) + " deleted · " + esc(s.remaining_seeded ?? 0) + " kept";
+        } else if (isSeed) {
+          countsHtml = esc(s.departments ?? 0) + " / " + esc(s.categories ?? 0) + " / " + esc(s.history ?? 0) + " seed";
+          ticketsHtml = esc(s.embeddings_indexed ?? 0) + " embeddings indexed";
+        } else {
+          countsHtml = esc(s.departments ?? "-") + " / " + esc(s.categories ?? "-") + " / " + esc(s.local_rules ?? "-");
+          ticketsHtml =
+            esc(s.open_reevaluated ?? 0) +
+            " checked · " +
+            esc(s.open_updated ?? 0) +
+            " updated · " +
+            esc(s.held_preserved ?? 0) +
+            " held";
+        }
+
+        const railTop = isFirst ? "top-1/2" : "top-0";
+        const railBot = isLast ? "bottom-1/2" : "bottom-0";
+        const graphCell =
+          '<td class="relative w-10 px-0 py-0 align-middle">' +
+          (versions.length > 1
+            ? '<span class="absolute left-1/2 -translate-x-1/2 ' + railTop + " " + railBot + ' w-[2px] bg-slate-200"></span>'
+            : "") +
+          '<span class="relative z-[1] mx-auto block w-3 h-3 rounded-full border ' + nodeCls + '"></span>' +
+          "</td>";
+
+        const actions =
+          '<div class="inline-flex items-center gap-1.5">' +
+          (!isActive && !isReset
+            ? '<button type="button" data-d5-checkout="' + esc(v.version_id) + '" class="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100">Switch</button>'
+            : "") +
+          '<button type="button" data-d5-delete="' + esc(v.version_id) + '" class="rounded-md border border-red-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-red-700 hover:bg-red-50">Delete</button>' +
+          "</div>";
+
         return (
           '<tr class="border-t border-slate-100 hover:bg-slate-50/70">' +
-          '<td class="px-3 py-2 font-mono text-[12px] font-semibold text-slate-800">' +
+          graphCell +
+          '<td class="px-3 py-2.5 font-mono text-[12px] font-semibold text-slate-800 whitespace-nowrap">' +
           esc(v.version_id) +
+          (s.parent_version ? '<div class="text-[10px] font-normal text-slate-400">↳ ' + esc(s.parent_version) + "</div>" : "") +
           "</td>" +
-          '<td class="px-3 py-2">' +
-          '<span class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ' +
+          '<td class="px-3 py-2.5">' +
+          '<span class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-semibold ' +
           badgeCls +
           '">' +
-          esc(v.status || "UNKNOWN") +
+          esc(badgeLabel) +
           "</span></td>" +
-          '<td class="px-3 py-2 text-[12px] text-slate-600">' +
-          esc(s.departments ?? "-") +
-          " / " +
-          esc(s.categories ?? "-") +
-          " / " +
-          esc(s.local_rules ?? "-") +
+          '<td class="px-3 py-2.5 text-[12px] text-slate-600">' +
+          countsHtml +
           "</td>" +
-          '<td class="px-3 py-2 text-[12px] text-slate-600">' +
-          esc(s.open_reevaluated ?? 0) +
-          " checked · " +
-          esc(s.open_updated ?? 0) +
-          " updated · " +
-          esc(s.held_preserved ?? 0) +
-          " held</td>" +
-          '<td class="px-3 py-2 text-[12px] text-slate-500">' +
+          '<td class="px-3 py-2.5 text-[12px] text-slate-600">' +
+          ticketsHtml +
+          "</td>" +
+          '<td class="px-3 py-2.5 text-[12px] text-slate-500">' +
           esc(v.source_label || "-") +
-          "</td>" +
-          '<td class="px-3 py-2 font-mono text-[11px] text-slate-500">' +
+          '<div class="font-mono text-[10.5px] text-slate-400">' +
           esc(v.activated_at || "-") +
+          "</div></td>" +
+          '<td class="px-3 py-2.5 text-right whitespace-nowrap">' +
+          actions +
           "</td>" +
           "</tr>"
         );
@@ -108,16 +165,21 @@
       "</button>" +
       "</div>" +
       '<div class="overflow-x-auto rounded-xl border border-slate-200 bg-white">' +
-      '<div class="border-b border-slate-100 px-4 py-2.5 text-[12px] font-semibold text-slate-700">Version History</div>' +
+      '<div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-2.5">' +
+      '<span class="text-[12px] font-semibold text-slate-700">Version History · GitGraph</span>' +
+      '<span class="text-[11px] text-slate-400">Persists across full resets · switch HEAD or delete versions</span>' +
+      "</div>" +
+      '<div data-d5-ver-msg class="hidden mx-4 mt-2.5 rounded-lg px-3 py-2 text-[12px]"></div>' +
       '<table class="w-full border-collapse text-left">' +
       '<thead class="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">' +
       "<tr>" +
+      '<th class="w-10 px-0 py-2"></th>' +
       '<th class="px-3 py-2">Version</th>' +
       '<th class="px-3 py-2">Status</th>' +
-      '<th class="px-3 py-2">Depts / Cats / Rules</th>' +
-      '<th class="px-3 py-2">Open Tickets</th>' +
-      '<th class="px-3 py-2">Source</th>' +
-      '<th class="px-3 py-2">Activated</th>' +
+      '<th class="px-3 py-2">Snapshot / Event</th>' +
+      '<th class="px-3 py-2">Tickets / Vectors</th>' +
+      '<th class="px-3 py-2">Source &amp; Time</th>' +
+      '<th class="px-3 py-2 text-right">Actions</th>' +
       "</tr>" +
       "</thead>" +
       "<tbody>" +
@@ -247,6 +309,50 @@
         if (ctx && typeof ctx.refresh === "function") ctx.refresh();
       });
     }
+
+    const verMsgEl = container.querySelector("[data-d5-ver-msg]");
+    const showVerMsg = function (msg, isErr) {
+      if (!verMsgEl) return;
+      verMsgEl.textContent = msg;
+      verMsgEl.className = isErr
+        ? "mx-4 mt-2.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700"
+        : "mx-4 mt-2.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[12px] text-emerald-700";
+    };
+
+    container.querySelectorAll("[data-d5-checkout]").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const vid = btn.getAttribute("data-d5-checkout");
+        btn.disabled = true;
+        try {
+          await Ext.api("/api/governance/policies/" + encodeURIComponent(vid) + "/checkout", {
+            method: "POST",
+            headers: authHeaders(),
+          });
+          if (ctx && typeof ctx.refresh === "function") ctx.refresh();
+        } catch (err) {
+          showVerMsg(err && err.message ? err.message : String(err), true);
+          btn.disabled = false;
+        }
+      });
+    });
+
+    container.querySelectorAll("[data-d5-delete]").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const vid = btn.getAttribute("data-d5-delete");
+        if (!window.confirm("Delete version '" + vid + "' from version history?")) return;
+        btn.disabled = true;
+        try {
+          await Ext.api("/api/governance/policies/" + encodeURIComponent(vid), {
+            method: "DELETE",
+            headers: authHeaders(),
+          });
+          if (ctx && typeof ctx.refresh === "function") ctx.refresh();
+        } catch (err) {
+          showVerMsg(err && err.message ? err.message : String(err), true);
+          btn.disabled = false;
+        }
+      });
+    });
 
     const activateBtn = container.querySelector("[data-d5-activate]");
     const activateCsvBtn = container.querySelector("[data-d5-activate-csv]");

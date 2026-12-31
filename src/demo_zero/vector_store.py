@@ -196,3 +196,22 @@ class QdrantVectorStore:
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise
+
+    def clear_collections(self) -> list[str]:
+        """Delete all Qdrant collections matching this store's collection_prefix."""
+        prefix = _SAFE_NAME_RE.sub("_", (self.collection_prefix or "axiom_grievances").lower()).strip("_") or "axiom_grievances"
+        deleted: list[str] = []
+        resp = self._request("GET", "/collections")
+        collections = ((resp.get("result") or {}).get("collections") or [])
+        for entry in collections:
+            name = str(entry.get("name") or "")
+            if not name or not (name == prefix or name.startswith(f"{prefix}_")):
+                continue
+            try:
+                self._request("DELETE", f"/collections/{name}")
+                self._ensured.discard(name)
+                deleted.append(name)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
+        return deleted

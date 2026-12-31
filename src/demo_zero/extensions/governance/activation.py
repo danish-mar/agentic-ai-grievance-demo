@@ -85,6 +85,122 @@ class PolicyActivationService:
             )
         return out
 
+    def record_event_version(
+        self,
+        *,
+        version_id: str,
+        status: str,
+        source_label: str,
+        summary: dict[str, Any],
+        make_active: bool = False,
+    ) -> dict[str, Any]:
+        """Log a seed/reset/clear event in policy_versions so the gitgraph survives wipes."""
+        from datetime import datetime, timezone
+
+        parent = self.get_active_version()
+        payload = dict(summary)
+        if parent and "parent_version" not in payload:
+            payload["parent_version"] = parent
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        if make_active:
+            self.db.conn.execute(
+                "UPDATE policy_versions SET status = 'SUPERSEDED' WHERE status = 'ACTIVE'"
+            )
+            status = "ACTIVE"
+        self.db.conn.execute(
+            "INSERT INTO policy_versions (version_id, status, source_label, activated_at, summary_json) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (version_id) DO UPDATE SET status = EXCLUDED.status, "
+            "source_label = EXCLUDED.source_label, activated_at = EXCLUDED.activated_at, "
+            "summary_json = EXCLUDED.summary_json",
+            (version_id, status, source_label, now_iso, json.dumps(payload)),
+        )
+        self.db.conn.commit()
+        return {
+            "version_id": version_id,
+            "status": status,
+            "source_label": source_label,
+            "activated_at": now_iso,
+            "summary": payload,
+        }
+
+    def checkout_version(self, version_id: str) -> dict[str, Any]:
+        """Switch the active policy version pointer to an existing non-reset version."""
+        vid = version_id.strip()
+        row = self.db.conn.execute(
+            "SELECT version_id, status, source_label, activated_at, summary_json "
+            "FROM policy_versions WHERE version_id = ?",
+            (vid,),
+        ).fetchone()
+        if not row:
+            raise LookupError(f"Policy version '{vid}' not found.")
+        status = str(row[1] or "").upper()
+        summary: dict[str, Any] = {}
+        if row[4]:
+            try:
+                summary = json.loads(str(row[4]))
+            except json.JSONDecodeError:
+                summary = {}
+        if status == "RESET" or str(summary.get("event") or "").upper() in {"RESET_LIVE", "CLEAR_ALL"}:
+            raise ValueError(f"Cannot switch to reset marker '{vid}'.")
+        self.db.conn.execute(
+            "UPDATE policy_versions SET status = 'SUPERSEDED' WHERE status = 'ACTIVE'"
+        )
+        self.db.conn.execute(
+            "UPDATE policy_versions SET status = 'ACTIVE' WHERE version_id = ?",
+            (vid,),
+        )
+        self.db.conn.commit()
+        return {
+            "active_version": vid,
+            "previous_status": status,
+            "versions": self.list_versions(),
+        }
+
+    def delete_version(self, version_id: str) -> dict[str, Any]:
+        """Delete a version entry and its child policy rows; promote latest valid version if active."""
+        vid = version_id.strip()
+        row = self.db.conn.execute(
+            "SELECT version_id, status FROM policy_versions WHERE version_id = ?",
+            (vid,),
+        ).fetchone()
+        if not row:
+            raise LookupError(f"Policy version '{vid}' not found.")
+        was_active = str(row[1] or "").upper() == "ACTIVE"
+        for tbl in ("policy_local_rules", "policy_field_definitions", "policy_category_meta"):
+            self.db.conn.execute(f"DELETE FROM {tbl} WHERE version_id = ?", (vid,))
+        self.db.conn.execute("DELETE FROM policy_versions WHERE version_id = ?", (vid,))
+        new_active: str | None = None
+        if was_active:
+            cand = self.db.conn.execute(
+                "SELECT version_id, status, summary_json FROM policy_versions "
+                "ORDER BY activated_at DESC, version_id DESC"
+            ).fetchall()
+            for c in cand:
+                st = str(c[1] or "").upper()
+                summ: dict[str, Any] = {}
+                if c[2]:
+                    try:
+                        summ = json.loads(str(c[2]))
+                    except json.JSONDecodeError:
+                        summ = {}
+                if st == "RESET" or str(summ.get("event") or "").upper() in {"RESET_LIVE", "CLEAR_ALL"}:
+                    continue
+                new_active = str(c[0])
+                self.db.conn.execute(
+                    "UPDATE policy_versions SET status = 'ACTIVE' WHERE version_id = ?",
+                    (new_active,),
+                )
+                break
+        else:
+            new_active = self.get_active_version()
+        self.db.conn.commit()
+        return {
+            "deleted": vid,
+            "active_version": new_active,
+            "versions": self.list_versions(),
+        }
+
     def load_active_snapshot(self) -> PolicySnapshot | None:
         vid = self.get_active_version()
         if not vid:

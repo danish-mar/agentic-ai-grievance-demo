@@ -411,6 +411,40 @@ def _register_e01_routes(bp: Blueprint) -> None:
             )
         return jsonify(res.__dict__)
 
+    @bp.post("/policies/<version_id>/checkout")
+    def checkout_policy(version_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _e01_service_or_err()
+        if err:
+            return err
+        try:
+            with ctx.lock:
+                res = svc.checkout_version(version_id)
+        except LookupError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(res)
+
+    @bp.delete("/policies/<version_id>")
+    def delete_policy(version_id: str):
+        ctx = get_extension_context()
+        denied = ctx.require_officer()
+        if denied:
+            return denied
+        svc, err = _e01_service_or_err()
+        if err:
+            return err
+        try:
+            with ctx.lock:
+                res = svc.delete_version(version_id)
+        except LookupError as exc:
+            return jsonify({"error": str(exc)}), 404
+        return jsonify(res)
+
     @bp.get("/intake/schema")
     def get_intake_schema():
         svc, err = _e01_service_or_err()
