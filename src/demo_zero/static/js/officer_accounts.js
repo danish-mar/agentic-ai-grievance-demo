@@ -468,14 +468,65 @@
   }
 
   async function openAdminModal() {
-    const body = openModal(
-      "Admin Settings",
-      "Manage officer accounts, hierarchy roles, and two-factor authentication.",
-      `
-        <div id="admMsg" class="hidden mx-6 mt-4 rounded-xl px-3.5 py-2.5 text-[12.5px]"></div>
+    ensureStyles();
+    // Locate main console content area so Admin Settings renders as a real full-width PAGE (not a dialog)
+    const mainArea =
+      document.querySelector("main") ||
+      document.querySelector("#view-overview")?.parentElement;
+    if (!mainArea) return;
+
+    // Hide all sibling console views cleanly while Admin Settings page is open
+    Array.from(mainArea.children).forEach((child) => {
+      if (child.id === "axiomAdminSettingsPage") return;
+      if (child.dataset.admPrevHidden === undefined) {
+        child.dataset.admPrevHidden = child.classList.contains("hidden") ? "1" : "0";
+      }
+      child.classList.add("hidden");
+    });
+
+    // Clicking any other sidebar nav item closes Admin Settings page & restores console views
+    document.querySelectorAll("aside nav button, aside nav a").forEach((navEl) => {
+      if (navEl.dataset.admCloseBound === "1") return;
+      navEl.dataset.admCloseBound = "1";
+      navEl.addEventListener("click", () => closeAdminSettingsPage());
+    });
+
+    let page = document.getElementById("axiomAdminSettingsPage");
+    if (!page) {
+      page = document.createElement("section");
+      page.id = "axiomAdminSettingsPage";
+      page.className = "axiom-modal-panel p-6 sm:p-8 max-w-5xl space-y-6";
+      mainArea.appendChild(page);
+    }
+    page.classList.remove("hidden");
+
+    page.innerHTML = `
+      <div class="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 class="text-[22px] font-bold tracking-[-0.02em] text-[#0f1f30]">Admin Settings</h1>
+          <p class="text-[13px] text-[#5f7185] mt-0.5">Manage officer accounts, hierarchy roles, two-factor access, and demo data.</p>
+        </div>
+        <button type="button" id="admBackBtn"
+          class="axiom-press px-4 py-2 rounded-xl bg-white border border-[#d5dfe9] hover:border-[#0f1f30] text-[12.5px] font-semibold text-[#0f1f30]">
+          &larr; Back to Console
+        </button>
+      </div>
+
+      <div id="admMsg" class="hidden rounded-xl px-4 py-3 text-[12.5px]"></div>
+
+      <!-- Officer Accounts Card -->
+      <div class="bg-white rounded-2xl border border-[#dce5ee] shadow-sm overflow-hidden">
+        <div class="px-6 py-4 border-b border-[#edf1f5] flex items-center justify-between">
+          <div>
+            <h2 class="text-[15px] font-semibold text-[#0f1f30]">Officer Accounts</h2>
+            <p class="text-[12px] text-[#5f7185]">Assign Level 0–2 hierarchy roles or create new Admin accounts.</p>
+          </div>
+          <span id="admCount" class="text-[12px] font-mono text-[#7a8da1] tabular"></span>
+        </div>
+
         <form id="admCreateForm" class="px-6 py-5 bg-[#f7f9fb] border-b border-[#edf1f5] space-y-3.5">
           <div class="text-[12px] font-semibold text-[#33465a]">Add an account</div>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <label class="block space-y-1">
               <span class="text-[11.5px] font-medium text-[#4b5d70]">Username</span>
               <input name="username" placeholder="e.g. ravi.k" required class="axiom-field" autocomplete="off" />
@@ -494,7 +545,7 @@
             </label>
           </div>
           <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-0.5">
-            <label class="block space-y-1 sm:w-60">
+            <label class="block space-y-1 sm:w-64">
               <span class="text-[11.5px] font-medium text-[#4b5d70]">Role</span>
               <select name="role" class="axiom-field">
                 ${ROLES.map((r) => `<option value="${r.value}">${esc(r.label)}</option>`).join("")}
@@ -506,35 +557,79 @@
             </button>
           </div>
         </form>
+
         <div class="px-6 py-4">
-          <div class="flex items-center justify-between mb-2">
-            <span class="text-[12px] font-semibold text-[#33465a]">Active roster</span>
-            <span id="admCount" class="text-[11.5px] text-[#7a8da1] tabular"></span>
-          </div>
           <div id="admList" class="divide-y divide-[#edf1f5]">Loading accounts…</div>
         </div>
-        <div class="px-6 py-4 bg-[#f7f9fb] border-t border-[#edf1f5] space-y-2.5">
-          <div class="text-[12px] font-semibold text-[#33465a]">Access hierarchy</div>
-          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-            <div class="rounded-lg bg-white border border-[#e5ecf3] px-2.5 py-2"><div class="font-semibold text-[#1f6b56]">Officer · L0</div><div class="text-[#5f7185] mt-0.5">Queue &amp; resolve</div></div>
-            <div class="rounded-lg bg-white border border-[#e5ecf3] px-2.5 py-2"><div class="font-semibold text-amber-800">Supervisor · L1</div><div class="text-[#5f7185] mt-0.5">Reassign &amp; disputes</div></div>
-            <div class="rounded-lg bg-white border border-[#e5ecf3] px-2.5 py-2"><div class="font-semibold text-indigo-800">Senior · L2</div><div class="text-[#5f7185] mt-0.5">Sensitive &amp; policy</div></div>
-            <div class="rounded-lg bg-white border border-[#e5ecf3] px-2.5 py-2"><div class="font-semibold text-[#0f1f30]">Admin</div><div class="text-[#5f7185] mt-0.5">Full account control</div></div>
-          </div>
-        </div>
-      `
-    );
+      </div>
 
-    const msgEl = body.querySelector("#admMsg");
-    const listEl = body.querySelector("#admList");
-    const countEl = body.querySelector("#admCount");
+      <!-- Access Hierarchy Card -->
+      <div class="bg-white rounded-2xl border border-[#dce5ee] shadow-sm p-6 space-y-3">
+        <h2 class="text-[15px] font-semibold text-[#0f1f30]">Access Hierarchy</h2>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[12px]">
+          <div class="rounded-xl bg-[#f7f9fb] border border-[#e5ecf3] p-3.5"><div class="font-semibold text-[#1f6b56]">Officer · L0</div><div class="text-[#5f7185] mt-1">View queue, triage, add tasks/evidence, resolve tickets.</div></div>
+          <div class="rounded-xl bg-[#f7f9fb] border border-[#e5ecf3] p-3.5"><div class="font-semibold text-amber-800">Supervisor · L1</div><div class="text-[#5f7185] mt-1">Reassign tickets, review evidence, handle L1 escalations.</div></div>
+          <div class="rounded-xl bg-[#f7f9fb] border border-[#e5ecf3] p-3.5"><div class="font-semibold text-indigo-800">Senior · L2</div><div class="text-[#5f7185] mt-1">Cross-dept view, sensitive cases, policy activation.</div></div>
+          <div class="rounded-xl bg-[#f7f9fb] border border-[#e5ecf3] p-3.5"><div class="font-semibold text-[#0f1f30]">Admin</div><div class="text-[#5f7185] mt-1">Full account management, 2FA resets &amp; demo reset.</div></div>
+        </div>
+      </div>
+
+      <!-- Database Seed & Embeddings Card -->
+      <div class="bg-white rounded-2xl border border-[#dce5ee] shadow-sm p-6 space-y-4">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 class="text-[15px] font-semibold text-[#0f1f30]">Seed Database &amp; Embeddings</h2>
+            <p class="text-[12.5px] text-[#5f7185] mt-1">
+              Loads departments, categories, and historical CSV precedents, then builds vector embeddings in the active database and Qdrant (if configured).
+            </p>
+          </div>
+          <button id="admSeedBtn" type="button"
+            class="axiom-press px-5 py-2.5 rounded-xl bg-[#1f6b56] hover:bg-[#195947] text-white text-[13px] font-semibold shadow-sm disabled:opacity-50 shrink-0">
+            Seed database &amp; embeddings
+          </button>
+        </div>
+        <div id="admSeedMsg" class="hidden rounded-xl px-4 py-3 text-[12.5px]"></div>
+      </div>
+
+      <!-- Danger Zone: Reset Demo Tickets / Clear Everything -->
+      <div class="bg-white rounded-2xl border border-red-200 shadow-sm p-6 space-y-4">
+        <div>
+          <h2 class="text-[15px] font-semibold text-[#b42318]">Danger Zone · Reset &amp; Clear Data</h2>
+          <p class="text-[12.5px] text-[#5f7185] mt-1">
+            <strong class="text-[#0f1f30]">Reset live demo data</strong> removes only live test tickets and keeps seeded CSV precedents.
+            <strong class="text-[#0f1f30]">Clear everything</strong> wipes <em>all</em> tickets, seeded precedents, categories, departments, SQL/Postgres embeddings, Qdrant collections, and uploaded media. Officer accounts are always kept.
+          </p>
+        </div>
+        <form id="admResetForm" class="flex flex-col sm:flex-row sm:items-end gap-3 flex-wrap">
+          <label class="block space-y-1 sm:w-56">
+            <span class="text-[11.5px] font-medium text-[#b42318]">Type <code class="font-mono font-bold">RESET</code> to confirm</span>
+            <input id="admResetConfirm" type="text" placeholder="RESET" autocomplete="off" required class="axiom-field font-mono" />
+          </label>
+          <button id="admResetBtn" type="submit" data-scope="live"
+            class="axiom-press px-4 py-2.5 rounded-xl bg-white border border-red-300 hover:bg-red-50 text-[#b42318] text-[13px] font-semibold disabled:opacity-50">
+            Reset live demo data
+          </button>
+          <button id="admClearAllBtn" type="button" data-scope="all"
+            class="axiom-press px-5 py-2.5 rounded-xl bg-[#b42318] hover:bg-red-800 text-white text-[13px] font-semibold shadow-sm disabled:opacity-50">
+            Clear everything (incl. seeds &amp; embeddings)
+          </button>
+        </form>
+        <div id="admResetMsg" class="hidden rounded-xl px-4 py-3 text-[12.5px]"></div>
+      </div>
+    `;
+
+    page.querySelector("#admBackBtn").addEventListener("click", closeAdminSettingsPage);
+
+    const msgEl = page.querySelector("#admMsg");
+    const listEl = page.querySelector("#admList");
+    const countEl = page.querySelector("#admCount");
     const selfUsername = (currentAccount && currentAccount.officer_id) || "";
 
     const showMsg = (m, isErr) => {
       msgEl.textContent = m;
       msgEl.className = isErr
-        ? "mx-6 mt-4 rounded-xl px-3.5 py-2.5 text-[12.5px] bg-red-50 border border-red-200 text-[#b42318]"
-        : "mx-6 mt-4 rounded-xl px-3.5 py-2.5 text-[12.5px] bg-[#e6f4ee] border border-[#1f6b56]/25 text-[#1f6b56]";
+        ? "rounded-xl px-4 py-3 text-[12.5px] bg-red-50 border border-red-200 text-[#b42318]"
+        : "rounded-xl px-4 py-3 text-[12.5px] bg-[#e6f4ee] border border-[#1f6b56]/25 text-[#1f6b56]";
     };
 
     async function loadList() {
@@ -633,7 +728,7 @@
       }
     }
 
-    body.querySelector("#admCreateForm").addEventListener("submit", async (e) => {
+    page.querySelector("#admCreateForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
       const payload = {
@@ -653,7 +748,110 @@
       }
     });
 
+    const refreshConsoleData = () => {
+      if (typeof window.loadSummary === "function") {
+        try { window.loadSummary(); } catch (_) {}
+      }
+      if (typeof window.loadOverview === "function") {
+        try { window.loadOverview(); } catch (_) {}
+      }
+    };
+
+    const seedBtn = page.querySelector("#admSeedBtn");
+    const seedMsgEl = page.querySelector("#admSeedMsg");
+    seedBtn.addEventListener("click", async () => {
+      const origLabel = seedBtn.textContent;
+      seedBtn.disabled = true;
+      seedBtn.textContent = "Seeding…";
+      seedMsgEl.className = "hidden";
+      try {
+        const res = await api("/api/admin/seed-demo", {
+          method: "POST",
+          body: JSON.stringify({ force: false }),
+        });
+        const text = res.cached
+          ? `Already seeded (${res.departments} depts, ${res.categories} categories, ${res.history} precedents). Indexed ${res.embeddings_indexed} missing embedding(s).`
+          : `Seed complete — loaded ${res.departments} depts, ${res.categories} categories, ${res.history} precedents, and indexed ${res.embeddings_indexed} embedding(s).`;
+        seedMsgEl.textContent = text;
+        seedMsgEl.className = "rounded-xl px-4 py-3 text-[12.5px] bg-[#e6f4ee] border border-[#1f6b56]/25 text-[#1f6b56]";
+        showMsg(text, false);
+        refreshConsoleData();
+      } catch (err) {
+        seedMsgEl.textContent = err.message;
+        seedMsgEl.className = "rounded-xl px-4 py-3 text-[12.5px] bg-red-50 border border-red-200 text-[#b42318]";
+        showMsg(err.message, true);
+      } finally {
+        seedBtn.disabled = false;
+        seedBtn.textContent = origLabel;
+      }
+    });
+
+    async function runReset(scope, triggerBtn) {
+      const confirmVal = (page.querySelector("#admResetConfirm").value || "").trim();
+      const liveBtn = page.querySelector("#admResetBtn");
+      const allBtn = page.querySelector("#admClearAllBtn");
+      const resetMsgEl = page.querySelector("#admResetMsg");
+      if (confirmVal.toUpperCase() !== "RESET") {
+        const msg = "Type RESET in the confirmation box first.";
+        resetMsgEl.textContent = msg;
+        resetMsgEl.className = "rounded-xl px-4 py-3 text-[12.5px] bg-red-50 border border-red-200 text-[#b42318]";
+        return;
+      }
+      const origLabel = triggerBtn.textContent;
+      liveBtn.disabled = true;
+      allBtn.disabled = true;
+      triggerBtn.textContent = scope === "all" ? "Clearing everything…" : "Resetting…";
+      resetMsgEl.className = "hidden";
+      try {
+        const res = await api("/api/admin/reset-demo", {
+          method: "POST",
+          body: JSON.stringify({ confirm: confirmVal, scope }),
+        });
+        page.querySelector("#admResetConfirm").value = "";
+        const qCount = (res.cleared_qdrant_collections || []).length;
+        const text =
+          scope === "all"
+            ? `Full wipe complete — deleted all ${res.deleted_tickets} ticket(s) (including seeds), categories, departments, embeddings${qCount ? `, and ${qCount} Qdrant collection(s)` : ""}. Click "Seed database & embeddings" to re-seed.`
+            : `Reset complete — deleted ${res.deleted_tickets} live demo ticket(s); ${res.remaining_seeded} seeded precedent(s) kept intact.`;
+        resetMsgEl.textContent = text;
+        resetMsgEl.className = "rounded-xl px-4 py-3 text-[12.5px] bg-[#e6f4ee] border border-[#1f6b56]/25 text-[#1f6b56]";
+        showMsg(text, false);
+        refreshConsoleData();
+      } catch (err) {
+        resetMsgEl.textContent = err.message;
+        resetMsgEl.className = "rounded-xl px-4 py-3 text-[12.5px] bg-red-50 border border-red-200 text-[#b42318]";
+        showMsg(err.message, true);
+      } finally {
+        liveBtn.disabled = false;
+        allBtn.disabled = false;
+        triggerBtn.textContent = origLabel;
+      }
+    }
+
+    page.querySelector("#admResetForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await runReset("live", page.querySelector("#admResetBtn"));
+    });
+    page.querySelector("#admClearAllBtn").addEventListener("click", async () => {
+      await runReset("all", page.querySelector("#admClearAllBtn"));
+    });
+
     loadList();
+  }
+
+  function closeAdminSettingsPage() {
+    const page = document.getElementById("axiomAdminSettingsPage");
+    if (!page || page.classList.contains("hidden")) return;
+    page.classList.add("hidden");
+    const mainArea = page.parentElement;
+    if (!mainArea) return;
+    Array.from(mainArea.children).forEach((child) => {
+      if (child.id === "axiomAdminSettingsPage") return;
+      if (child.dataset.admPrevHidden === "0") {
+        child.classList.remove("hidden");
+      }
+      delete child.dataset.admPrevHidden;
+    });
   }
 
   function formatMediaBytes(bytes) {

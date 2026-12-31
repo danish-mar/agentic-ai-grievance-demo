@@ -232,9 +232,12 @@ def create_admin_officers_blueprint(
     *,
     account_store: AccountStore,
     authenticated_officer: Callable[[], str | None],
+    db: Any | None = None,
+    csv_dir: Any | None = None,
+    on_reseed: Callable[[], None] | None = None,
 ) -> Blueprint:
-    """ADMIN-only `/api/admin/officers` RBAC blueprint."""
-    bp = Blueprint("admin_officers", __name__, url_prefix="/api/admin/officers")
+    """ADMIN-only `/api/admin/*` RBAC blueprint."""
+    bp = Blueprint("admin_officers", __name__, url_prefix="/api/admin")
 
     def _require_admin() -> tuple[dict[str, Any] | None, Any]:
         oid = authenticated_officer()
@@ -247,14 +250,14 @@ def create_admin_officers_blueprint(
             return None, (jsonify({"error": "Forbidden: ADMIN role required."}), 403)
         return pub, None
 
-    @bp.get("")
+    @bp.get("/officers")
     def list_officers():
         _admin, err = _require_admin()
         if err is not None:
             return err
         return jsonify({"items": account_store.list_public()})
 
-    @bp.post("")
+    @bp.post("/officers")
     def create_officer():
         _admin, err = _require_admin()
         if err is not None:
@@ -275,7 +278,7 @@ def create_admin_officers_blueprint(
             return jsonify({"error": str(exc)}), status
         return jsonify(created), 201
 
-    @bp.patch("/<username>")
+    @bp.patch("/officers/<username>")
     def update_officer(username: str):
         admin, err = _require_admin()
         if err is not None:
@@ -308,5 +311,265 @@ def create_admin_officers_blueprint(
         if updated is None:
             return jsonify({"error": "Account not found."}), 404
         return jsonify(updated)
+
+    @bp.post("/reset-demo")
+    def reset_demo_tickets():
+        _admin, err = _require_admin()
+        if err is not None:
+            return err
+        if db is None:
+            return jsonify({"error": "Database handle not configured."}), 500
+        body = request.get_json(silent=True) or {}
+        if str(body.get("confirm") or "").strip().upper() != "RESET":
+            return jsonify({"error": "Type RESET in 'confirm' to clear data."}), 400
+        scope = str(body.get("scope") or "live").strip().lower()
+        if scope not in {"live", "all"}:
+            return jsonify({"error": "Invalid scope. Use 'live' or 'all'."}), 400
+
+        conn = db.conn
+        is_pg = getattr(db, "backend", "sqlite") == "postgres"
+
+        def _existing_tables() -> set[str]:
+            if is_pg:
+                rows = conn.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+                ).fetchall()
+                return {str(r[0]) for r in rows}
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+            return {str(r[0]) for r in rows}
+
+        existing = _existing_tables()
+
+        # Child tables ordered before parent grievances (exact table names from schema/extensions)
+        linked_tables = (
+            "task_transfers",
+            "ticket_tasks",
+            "evidence_submissions",
+            "follow_up_reminders",
+            "escalation_events",
+            "security_events",
+            "idempotency_keys",
+            "citizen_videos",
+            "grievance_embeddings_v2",
+            "grievance_embeddings",
+            "work_orders",
+            "notifications",
+            "audit_logs",
+        )
+        cleared_tables: list[str] = []
+        cleared_qdrant: list[str] = []
+
+        def _log_version_event(prefix: str, *, status: str, source_label: str, summary: dict[str, Any], make_active: bool) -> dict[str, Any] | None:
+            try:
+                from datetime import datetime, timezone
+                from flask import current_app
+
+                svc = current_app.extensions.get("axiom_e01_service")
+                if svc is None or not hasattr(svc, "record_event_version"):
+                    return None
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                return svc.record_event_version(
+                    version_id=f"{prefix}-{stamp}",
+                    status=status,
+                    source_label=source_label,
+                    summary=summary,
+                    make_active=make_active,
+                )
+            except Exception:
+                return None
+
+        if scope == "all":
+            total_row = conn.execute("SELECT COUNT(*) AS cnt FROM grievances").fetchone()
+            deleted_count = int(total_row[0]) if total_row else 0
+
+            # Best-effort remove ALL uploaded media files
+            if "citizen_videos" in existing:
+                try:
+                    from flask import current_app
+                    from .video_uploads import LocalVideoStorage, _resolve_video_dir
+
+                    storage = LocalVideoStorage(_resolve_video_dir(current_app))
+                    vrows = conn.execute("SELECT stored_filename FROM citizen_videos").fetchall()
+                    for vr in vrows:
+                        storage.delete(str(vr[0]))
+                except Exception:
+                    pass
+
+            for tbl in (
+                *linked_tables,
+                "grievance_drafts",
+                "hotspot_proposals",
+                "grievances",
+                "incident_groups",
+                "categories",
+                "departments",
+            ):
+                if tbl not in existing:
+                    continue
+                conn.execute(f"DELETE FROM {tbl}")
+                cleared_tables.append(tbl)
+            conn.commit()
+
+            # Clear Qdrant vector collections if configured
+            vstore = getattr(db, "vector_store", None)
+            if vstore is not None and hasattr(vstore, "clear_collections"):
+                try:
+                    cleared_qdrant = vstore.clear_collections()
+                except Exception:
+                    cleared_qdrant = []
+
+            if on_reseed is not None:
+                try:
+                    on_reseed()
+                except Exception:
+                    pass
+
+            logged_ver = _log_version_event(
+                "clear-all",
+                status="RESET",
+                source_label="admin-clear-all",
+                summary={
+                    "event": "CLEAR_ALL",
+                    "deleted_tickets": deleted_count,
+                    "cleared_tables": cleared_tables,
+                    "cleared_qdrant_collections": cleared_qdrant,
+                },
+                make_active=False,
+            )
+
+            return jsonify(
+                {
+                    "reset": True,
+                    "scope": "all",
+                    "deleted_tickets": deleted_count,
+                    "remaining_seeded": 0,
+                    "cleared_tables": cleared_tables,
+                    "cleared_qdrant_collections": cleared_qdrant,
+                    "version_event": logged_ver,
+                }
+            )
+
+        live_rows = conn.execute(
+            "SELECT grievance_id FROM grievances WHERE data_origin = 'LIVE_DEMO'"
+        ).fetchall()
+        live_ids = [str(r[0]) for r in live_rows]
+
+        # Best-effort remove uploaded media files for deleted live tickets
+        if live_ids and "citizen_videos" in existing:
+            try:
+                from flask import current_app
+                from .video_uploads import LocalVideoStorage, _resolve_video_dir
+
+                storage = LocalVideoStorage(_resolve_video_dir(current_app))
+                placeholders = ",".join("?" for _ in live_ids)
+                vrows = conn.execute(
+                    f"SELECT stored_filename FROM citizen_videos WHERE grievance_id IN ({placeholders})",
+                    tuple(live_ids),
+                ).fetchall()
+                for vr in vrows:
+                    storage.delete(str(vr[0]))
+            except Exception:
+                pass
+
+        if live_ids:
+            placeholders = ",".join("?" for _ in live_ids)
+            params = tuple(live_ids)
+            for tbl in linked_tables:
+                if tbl not in existing:
+                    continue
+                conn.execute(f"DELETE FROM {tbl} WHERE grievance_id IN ({placeholders})", params)
+                cleared_tables.append(tbl)
+            conn.execute(
+                f"DELETE FROM grievances WHERE grievance_id IN ({placeholders})",
+                params,
+            )
+
+        # Clean up empty/orphaned incident groups
+        if "incident_groups" in existing:
+            conn.execute(
+                "DELETE FROM incident_groups WHERE group_id NOT IN ("
+                "SELECT DISTINCT incident_group_id FROM grievances WHERE incident_group_id IS NOT NULL)"
+            )
+        conn.commit()
+
+        remaining = conn.execute("SELECT COUNT(*) AS cnt FROM grievances").fetchone()
+        remaining_cnt = int(remaining[0]) if remaining else 0
+        logged_ver = _log_version_event(
+            "reset-live",
+            status="RESET",
+            source_label="admin-reset-live",
+            summary={
+                "event": "RESET_LIVE",
+                "deleted_tickets": len(live_ids),
+                "remaining_seeded": remaining_cnt,
+            },
+            make_active=False,
+        )
+        return jsonify(
+            {
+                "reset": True,
+                "scope": "live",
+                "deleted_tickets": len(live_ids),
+                "remaining_seeded": remaining_cnt,
+                "cleared_tables": cleared_tables,
+                "version_event": logged_ver,
+            }
+        )
+
+    @bp.post("/seed-demo")
+    def seed_demo_data():
+        _admin, err = _require_admin()
+        if err is not None:
+            return err
+        if db is None:
+            return jsonify({"error": "Database handle not configured."}), 500
+        if csv_dir is None:
+            return jsonify({"error": "CSV seed directory not configured."}), 500
+        body = request.get_json(silent=True) or {}
+        force = bool(body.get("force", False))
+        counts = db.seed_from_csvs(csv_dir, force=force)
+        embeddings_indexed = db.ensure_embeddings()
+        if on_reseed is not None:
+            try:
+                on_reseed()
+            except Exception:
+                pass
+        logged_ver = None
+        try:
+            from datetime import datetime, timezone
+            from flask import current_app
+
+            svc = current_app.extensions.get("axiom_e01_service")
+            if svc is not None and hasattr(svc, "record_event_version"):
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                logged_ver = svc.record_event_version(
+                    version_id=f"seed-{stamp}",
+                    status="ACTIVE",
+                    source_label="admin-seed",
+                    summary={
+                        "event": "SEED",
+                        "departments": int(counts.get("departments", 0)),
+                        "categories": int(counts.get("categories", 0)),
+                        "history": int(counts.get("history", 0)),
+                        "embeddings_indexed": int(embeddings_indexed),
+                        "cached": bool(counts.get("cached", 0)),
+                    },
+                    make_active=True,
+                )
+        except Exception:
+            logged_ver = None
+        return jsonify(
+            {
+                "seeded": True,
+                "departments": int(counts.get("departments", 0)),
+                "categories": int(counts.get("categories", 0)),
+                "history": int(counts.get("history", 0)),
+                "cached": bool(counts.get("cached", 0)),
+                "embeddings_indexed": int(embeddings_indexed),
+                "version_event": logged_ver,
+            }
+        )
 
     return bp

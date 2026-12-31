@@ -1274,6 +1274,147 @@
       }
     }
 
+    function renderPolicyGateFlow(raw, reviewQueue) {
+      const text = String(raw || '').trim();
+      if (!text) return '<div class="text-[12px] text-slate-400">No policy gate data.</div>';
+      const labels = {
+        POLICY_REQUIRE_REVIEW: { title: 'Policy rule requires review', group: 'Policy', stage: 'Review', tone: 'amber' },
+        SENSITIVE_FLAG: { title: 'Sensitive complaint detected', group: 'Safety', stage: 'Safety', tone: 'red' },
+        IDENTITY_HIDING: { title: 'Identity masked across queue & logs', group: 'Privacy', stage: 'Safety', tone: 'slate' },
+        AUTO_RES_DISABLED: { title: 'Category disallows auto-resolution', group: 'Category', stage: 'Review', tone: 'amber' },
+        CRITICAL_OR_WIDE_SCOPE: { title: 'High urgency or wide scope', group: 'Scope', stage: 'Scope', tone: 'red' },
+        LOW_CONFIDENCE: { title: 'Confidence below threshold', group: 'Model', stage: 'Confidence', tone: 'amber' },
+        NO_GROUNDING_PRECEDENT: { title: 'No matching precedent found', group: 'Memory', stage: 'Confidence', tone: 'amber' },
+        MULTILINGUAL_TERM_SCREEN: { title: 'Safety term screen triggered', group: 'Safety', stage: 'Safety', tone: 'red' },
+        SENSITIVE_NEIGHBOR_GUARD: { title: 'Sensitive neighbor guard', group: 'Safety', stage: 'Safety', tone: 'red' },
+        RAG_SENSITIVE_GUARD: { title: 'RAG sensitive guard', group: 'Safety', stage: 'Safety', tone: 'red' },
+        PROTECTED_TRIAGE_HOLD: { title: 'Protected triage hold', group: 'Policy', stage: 'Review', tone: 'amber' },
+        MISSING_INFO: { title: 'Missing required details', group: 'Intake', stage: 'Intake', tone: 'amber' },
+        AUTO_PASS: { title: 'All safety guards passed', group: 'Pass', stage: 'Pass', tone: 'emerald' },
+      };
+      const dotColors = {
+        red: 'bg-[#d03b3b]',
+        amber: 'bg-[#c97a16]',
+        emerald: 'bg-[#1f6b56]',
+        slate: 'bg-slate-400',
+      };
+      const steps = text.split('|').map(s => s.trim()).filter(Boolean).map(seg => {
+        const idx = seg.indexOf(':');
+        const code = idx > 0 ? seg.slice(0, idx).trim() : '';
+        const detail = idx > 0 ? seg.slice(idx + 1).trim() : seg;
+        const meta = labels[code] || {
+          title: code ? code.replace(/_/g, ' ').toLowerCase().replace(/^\w/, c => c.toUpperCase()) : 'Guard check',
+          group: 'Policy',
+          stage: 'Review',
+          tone: /AUTO|PASS/i.test(code) ? 'emerald' : /SENSITIVE|CRITICAL|TERM/i.test(code) ? 'red' : 'amber',
+        };
+        return { code, detail, ...meta };
+      });
+      const isAuto = String(reviewQueue || '').toUpperCase() === 'AUTO_RESOLVED';
+      const stageCounts = { Safety: 0, Scope: 0, Confidence: 0, Review: 0 };
+      steps.forEach(s => { if (stageCounts[s.stage] !== undefined) stageCounts[s.stage] += 1; });
+      const stageDot = (name) => {
+        if (!stageCounts[name]) return 'bg-slate-200 text-slate-400';
+        const hasRed = steps.some(s => s.stage === name && s.tone === 'red');
+        return hasRed ? 'bg-[#0f1f30] text-white' : 'bg-slate-800/80 text-white';
+      };
+      const arrow = '<span class="text-slate-300 text-[11px] select-none">&rarr;</span>';
+      const pill = (name) => `<span class="inline-flex items-center gap-1 text-[11px] font-medium ${stageCounts[name] ? 'text-slate-900' : 'text-slate-400'}">
+        <span class="w-4 h-4 rounded-full text-[9.5px] font-mono font-bold inline-flex items-center justify-center ${stageDot(name)}">${stageCounts[name]}</span>
+        <span>${name}</span>
+      </span>`;
+
+      const rows = steps.map(st => `
+        <div class="flex items-start justify-between gap-3 px-4 py-2.5 hover:bg-slate-50/70 transition-colors">
+          <div class="flex items-start gap-2.5 min-w-0">
+            <span class="mt-[6px] w-[7px] h-[7px] rounded-full shrink-0 ${dotColors[st.tone] || dotColors.slate}"></span>
+            <div class="min-w-0">
+              <div class="text-[12.5px] font-medium text-[#0f1f30] leading-snug">${esc(st.title)}</div>
+              <div class="text-[11.5px] text-slate-500 leading-snug mt-0.5">${esc(st.detail)}</div>
+            </div>
+          </div>
+          <span class="text-[10.5px] font-medium text-slate-400 shrink-0 pt-0.5">${esc(st.group)}</span>
+        </div>
+      `).join('');
+
+      return `<div class="rounded-xl border border-slate-200/90 bg-white overflow-hidden">
+        <div class="px-4 py-3 bg-[#f8fafc] border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="text-[10.5px] font-bold uppercase tracking-[0.12em] text-slate-400">Policy Gate</span>
+            <span class="text-slate-300">·</span>
+            <span class="text-[12px] font-semibold text-[#0f1f30]">${steps.length} check${steps.length === 1 ? '' : 's'}</span>
+          </div>
+          <span class="inline-flex items-center gap-1.5 text-[11px] font-semibold ${isAuto ? 'text-[#1f6b56]' : 'text-[#b42318]'}">
+            <span class="w-1.5 h-1.5 rounded-full ${isAuto ? 'bg-[#1f6b56]' : 'bg-[#d03b3b]'}"></span>
+            ${isAuto ? 'Auto-Resolved' : 'Human Review'}
+          </span>
+        </div>
+        <div class="px-4 py-2.5 border-b border-slate-100 flex flex-wrap items-center gap-2 bg-white">
+          <span class="text-[11px] font-medium text-slate-400">Intake</span>
+          ${arrow}
+          ${pill('Safety')}
+          ${arrow}
+          ${pill('Scope')}
+          ${arrow}
+          ${pill('Confidence')}
+          ${arrow}
+          ${pill('Review')}
+          ${arrow}
+          <span class="text-[11px] font-semibold ${isAuto ? 'text-[#1f6b56]' : 'text-[#0f1f30]'}">${isAuto ? 'Confirm' : 'Officer'}</span>
+        </div>
+        <div class="divide-y divide-slate-100">${rows}</div>
+        <details class="border-t border-slate-100 bg-[#f8fafc]/60 px-4 py-2 text-[11px] text-slate-400">
+          <summary class="cursor-pointer select-none hover:text-slate-600 font-medium">Raw policy trace</summary>
+          <p class="mt-1.5 font-mono text-[10.5px] text-slate-500 leading-relaxed break-words">${esc(text)}</p>
+        </details>
+      </div>`;
+    }
+
+    function renderSlaRiskCard(raw) {
+      const text = String(raw || '').trim();
+      if (!text) return '<div class="text-[12px] text-slate-400">—</div>';
+      const m = text.match(/^([^:]+):\s*([0-9.]+d)\s+vs\s+([0-9.]+d)\s*SLA\s*\(([^)]+)\)/i);
+      if (!m) {
+        return `<p class="text-[12px] text-slate-700">${esc(text)}</p>`;
+      }
+      const mode = m[1].trim();
+      const p75 = m[2];
+      const target = m[3];
+      const parts = m[4].split(',').map(p => p.trim()).filter(Boolean);
+      const kv = {};
+      parts.forEach(p => {
+        if (p.includes('=')) {
+          const [k, v] = p.split('=');
+          kv[k.trim().toLowerCase()] = v.trim();
+        } else if (p.toLowerCase().includes('breach')) {
+          kv['breach'] = p.replace(/breach/i, '').trim();
+        }
+      });
+      const overrunNum = parseFloat(kv.overrun || '1');
+      const breachNum = parseFloat(kv.breach || '0');
+      const warn = overrunNum > 1.2 || breachNum >= 30;
+      const chip = (label, val, hi) => `<div class="rounded-lg border ${hi ? 'border-amber-200 bg-amber-50' : 'border-slate-200 bg-slate-50'} px-2.5 py-1.5">
+        <div class="text-[9.5px] uppercase tracking-wider text-slate-400 font-semibold">${esc(label)}</div>
+        <div class="text-[12.5px] font-mono font-semibold ${hi ? 'text-amber-800' : 'text-slate-800'}">${esc(val || '—')}</div>
+      </div>`;
+      return `<div class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">SLA Risk Estimate</span>
+          <span class="text-[10.5px] font-mono font-semibold px-2 py-0.5 rounded-full ${warn ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'bg-slate-100 text-slate-600'}">${esc(mode)}</span>
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+          ${chip('Est. P75', p75, warn)}
+          ${chip('SLA Target', target, false)}
+          ${chip('Breach Rate', kv.breach || '0.0%', breachNum >= 30)}
+          ${chip('Overrun', kv.overrun || '1.00x', overrunNum > 1.2)}
+          ${chip('Samples', kv.n != null ? `n=${kv.n}` : '—', false)}
+          ${chip('Cat Overdue', kv.cat_overdue ?? '0', Number(kv.cat_overdue || 0) > 0)}
+          ${chip('Dept Load', kv.dept_load || '0.00x', parseFloat(kv.dept_load || '0') > 1)}
+          ${chip('Recurrence', kv.recurrence ?? '0', Number(kv.recurrence || 0) > 0)}
+        </div>
+      </div>`;
+    }
+
     async function openTicketDrawer(id) {
       if (!getOfficerToken()) { openOfficerModal(); return; }
       const res = await fetch(`/api/grievances/${encodeURIComponent(id)}`, { headers: officerHeaders() });
@@ -1304,8 +1445,8 @@
           <div><span class="text-slate-400 block">Confidence</span><span class="font-mono">${t.confidence != null ? (t.confidence * 100).toFixed(1) + '%' : '—'}</span></div>
           <div><span class="text-slate-400 block">SLA Due</span><span class="font-mono">${esc(t.due_date || '—')}</span></div>
         </div>
-        <div><div class="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-1">Policy Gate</div><p class="text-[12px] text-slate-700">${esc(t.policy_rule_applied || '—')}</p></div>
-        <div><div class="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-1">SLA Risk Reason</div><p class="text-[12px] text-slate-700">${esc(t.sla_risk_reason || '—')}</p></div>
+        ${renderPolicyGateFlow(t.policy_rule_applied, t.review_queue)}
+        ${renderSlaRiskCard(t.sla_risk_reason)}
         <div><div class="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-1">Langfuse Trace</div>${traceHtml}</div>
         <div><div class="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-1">Notifications</div><ul class="list-disc pl-4 space-y-1">${notifs}</ul></div>
         <div class="space-y-2"><div class="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Audit History</div>${audits}</div>

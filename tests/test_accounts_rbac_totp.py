@@ -31,6 +31,8 @@ def _has_csv_pack(csv_dir: Path) -> bool:
 @pytest.fixture
 def rbac_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setenv("OFFICER_API_TOKEN", "legacy-secret-token")
+    monkeypatch.setenv("REQUIRE_TOTP", "true")
+    monkeypatch.setenv("ENABLE_EXT_01_LIVE_POLICY", "true")
     monkeypatch.setenv("BOOTSTRAP_ADMIN_USER", "rootadmin")
     monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "AdminPass!123")
     monkeypatch.setenv("BOOTSTRAP_ADMIN_NAME", "Chief Admin")
@@ -195,3 +197,119 @@ def test_legacy_header_token_remains_backward_compatible(rbac_app: dict[str, Any
     client = rbac_app["client"]
     assert client.get("/api/queue", headers={"X-Officer-Token": "legacy-secret-token"}).status_code == 200
     assert client.get("/api/admin/officers", headers={"X-Officer-Token": "legacy-secret-token"}).status_code == 403
+
+
+def test_admin_reset_demo_clears_live_keeps_seeded_and_enforces_rbac(rbac_app: dict[str, Any]) -> None:
+    client = rbac_app["client"]
+    # Unauth and legacy non-admin token blocked
+    assert client.post("/api/admin/reset-demo", json={"confirm": "RESET"}).status_code == 401
+    assert (
+        client.post(
+            "/api/admin/reset-demo",
+            json={"confirm": "RESET"},
+            headers={"X-Officer-Token": "legacy-secret-token"},
+        ).status_code
+        == 403
+    )
+
+    # Admin signs in with mandatory TOTP setup
+    _login_with_totp_enroll(client, "rootadmin", "AdminPass!123")
+
+    # Wrong/missing confirmation rejected
+    assert client.post("/api/admin/reset-demo", json={"confirm": "no"}).status_code == 400
+
+    # Create one live demo ticket via API
+    cr = client.post(
+        "/api/grievances",
+        json={
+            "raw_text": "Pothole near main gate.",
+            "normalized_english": "Pothole near main gate.",
+            "language": "en",
+            "broad_location_taluka": "Campus Zone",
+            "broad_location_locality": "Gate 1",
+        },
+    )
+    assert cr.status_code == 201
+    live_gid = cr.get_json()["grievance_id"]
+
+    res = client.post("/api/admin/reset-demo", json={"confirm": "RESET"})
+    assert res.status_code == 200, res.get_data(as_text=True)
+    body = res.get_json()
+    assert body["reset"] is True
+    assert body["deleted_tickets"] >= 1
+    assert body["remaining_seeded"] > 0
+
+    # Live ticket gone; seeded precedents & admin account intact
+    assert client.get(f"/api/grievances/{live_gid}").status_code == 404
+    assert rbac_app["store"].get_public("rootadmin") is not None
+
+
+def test_admin_clear_all_wipes_seeds_embeddings_and_reseeds(rbac_app: dict[str, Any]) -> None:
+    client = rbac_app["client"]
+    # Unauth & non-admin blocked on seed-demo too
+    assert client.post("/api/admin/seed-demo").status_code == 401
+    assert (
+        client.post(
+            "/api/admin/seed-demo",
+            headers={"X-Officer-Token": "legacy-secret-token"},
+        ).status_code
+        == 403
+    )
+
+    _login_with_totp_enroll(client, "rootadmin", "AdminPass!123")
+
+    # Full clear wipes everything (including seeds & embeddings), keeps admin account
+    res = client.post("/api/admin/reset-demo", json={"confirm": "RESET", "scope": "all"})
+    assert res.status_code == 200, res.get_data(as_text=True)
+    body = res.get_json()
+    assert body["reset"] is True
+    assert body["scope"] == "all"
+    assert body["deleted_tickets"] > 0
+    assert body["remaining_seeded"] == 0
+    assert "grievance_embeddings" in body["cleared_tables"]
+    assert "categories" in body["cleared_tables"]
+    assert "departments" in body["cleared_tables"]
+    assert rbac_app["store"].get_public("rootadmin") is not None
+
+    # Re-seed restores departments, categories, seeded history, and embeddings
+    seed_res = client.post("/api/admin/seed-demo", json={"force": False})
+    assert seed_res.status_code == 200, seed_res.get_data(as_text=True)
+    seed_body = seed_res.get_json()
+    assert seed_body["seeded"] is True
+    assert seed_body["cached"] is False
+    assert seed_body["departments"] > 0
+    assert seed_body["categories"] > 0
+    assert seed_body["history"] > 0
+    assert seed_body["embeddings_indexed"] > 0
+
+
+def test_policy_versions_gitgraph_survives_clear_checkout_and_delete(rbac_app: dict[str, Any]) -> None:
+    client = rbac_app["client"]
+    _login_with_totp_enroll(client, "rootadmin", "AdminPass!123")
+
+    # Seed creates an ACTIVE seed version
+    s1 = client.post("/api/admin/seed-demo", json={"force": False})
+    assert s1.status_code == 200
+    seed_ver = s1.get_json()["version_event"]["version_id"]
+
+    # Clear all creates a RESET marker while keeping the seed version in gitgraph
+    c1 = client.post("/api/admin/reset-demo", json={"confirm": "RESET", "scope": "all"})
+    assert c1.status_code == 200
+    clear_ver = c1.get_json()["version_event"]["version_id"]
+
+    listed = client.get("/api/governance/policies")
+    assert listed.status_code == 200
+    ids = [v["version_id"] for v in listed.get_json()["versions"]]
+    assert seed_ver in ids
+    assert clear_ver in ids
+
+    # Cannot checkout a RESET marker
+    assert client.post(f"/api/governance/policies/{clear_ver}/checkout").status_code == 400
+
+    # Can checkout the seed version and delete the reset marker
+    assert client.post(f"/api/governance/policies/{seed_ver}/checkout").status_code == 200
+    del_res = client.delete(f"/api/governance/policies/{clear_ver}")
+    assert del_res.status_code == 200
+    remaining_ids = [v["version_id"] for v in del_res.get_json()["versions"]]
+    assert clear_ver not in remaining_ids
+    assert seed_ver in remaining_ids
